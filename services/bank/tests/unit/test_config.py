@@ -1,8 +1,9 @@
 """Unit tests for Bank Service configuration loading."""
 
 import pytest
+from pydantic import SecretStr, ValidationError
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 
 
 def _clear_bank_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -13,12 +14,19 @@ def _clear_bank_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "FINGUARD_BANK_ENVIRONMENT",
         "FINGUARD_BANK_DEBUG",
         "FINGUARD_BANK_LOG_LEVEL",
+        "FINGUARD_BANK_DATABASE_URL",
+        "FINGUARD_BANK_DB_POOL_SIZE",
+        "FINGUARD_BANK_DB_MAX_OVERFLOW",
+        "FINGUARD_BANK_DB_POOL_TIMEOUT",
+        "FINGUARD_BANK_DB_POOL_RECYCLE",
+        "FINGUARD_BANK_DB_POOL_PRE_PING",
+        "FINGUARD_BANK_DB_ECHO",
     ):
         monkeypatch.delenv(var_name, raising=False)
 
 
 def test_default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Settings should provide safe development defaults when env vars are absent."""
+    """Settings should provide safe defaults with no hardcoded database credentials."""
     _clear_bank_env(monkeypatch)
 
     settings = get_settings()
@@ -28,6 +36,13 @@ def test_default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.environment == "development"
     assert settings.debug is False
     assert settings.log_level == "INFO"
+    assert settings.database_url is None
+    assert settings.db_pool_size == 5
+    assert settings.db_max_overflow == 5
+    assert settings.db_pool_timeout == 30
+    assert settings.db_pool_recycle == 1800
+    assert settings.db_pool_pre_ping is True
+    assert settings.db_echo is False
 
 
 def test_environment_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -37,6 +52,16 @@ def test_environment_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("FINGUARD_BANK_ENVIRONMENT", "staging")
     monkeypatch.setenv("FINGUARD_BANK_DEBUG", "true")
     monkeypatch.setenv("FINGUARD_BANK_LOG_LEVEL", "WARNING")
+    monkeypatch.setenv(
+        "FINGUARD_BANK_DATABASE_URL",
+        "postgresql+psycopg://bank_app:test-secret@localhost:5432/finguard",
+    )
+    monkeypatch.setenv("FINGUARD_BANK_DB_POOL_SIZE", "8")
+    monkeypatch.setenv("FINGUARD_BANK_DB_MAX_OVERFLOW", "4")
+    monkeypatch.setenv("FINGUARD_BANK_DB_POOL_TIMEOUT", "15")
+    monkeypatch.setenv("FINGUARD_BANK_DB_POOL_RECYCLE", "900")
+    monkeypatch.setenv("FINGUARD_BANK_DB_POOL_PRE_PING", "false")
+    monkeypatch.setenv("FINGUARD_BANK_DB_ECHO", "true")
 
     settings = get_settings()
 
@@ -44,6 +69,38 @@ def test_environment_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None
     assert settings.environment == "staging"
     assert settings.debug is True
     assert settings.log_level == "WARNING"
+    assert settings.database_url is not None
+    assert (
+        settings.database_url.get_secret_value()
+        == "postgresql+psycopg://bank_app:test-secret@localhost:5432/finguard"
+    )
+    assert settings.db_pool_size == 8
+    assert settings.db_max_overflow == 4
+    assert settings.db_pool_timeout == 15
+    assert settings.db_pool_recycle == 900
+    assert settings.db_pool_pre_ping is False
+    assert settings.db_echo is True
+
+
+def test_database_url_credentials_are_masked_in_string_representations() -> None:
+    """Printing or logging Settings must never expose database credentials."""
+    settings = Settings(
+        database_url=SecretStr(
+            "postgresql+psycopg://bank_app:super-secret-password@localhost:5432/finguard"
+        )
+    )
+
+    assert "super-secret-password" not in repr(settings)
+    assert "super-secret-password" not in str(settings)
+
+
+def test_blank_database_url_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blank FINGUARD_BANK_DATABASE_URL values should fail validation."""
+    _clear_bank_env(monkeypatch)
+    monkeypatch.setenv("FINGUARD_BANK_DATABASE_URL", "   ")
+
+    with pytest.raises(ValidationError):
+        get_settings()
 
 
 def test_unrelated_environment_variables_are_ignored(
