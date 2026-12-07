@@ -9,12 +9,32 @@ import threading
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, MetaData, create_engine
 from sqlalchemy.engine import make_url
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings, get_settings
+
+# Deterministic constraint names make future Alembic migrations predictable
+# and clean to review or downgrade across PostgreSQL and SQLite.
+NAMING_CONVENTION: dict[str, str] = {
+    "ix": "ix_%(column_0_label)s",
+    "uq": "uq_%(table_name)s_%(column_0_name)s",
+    "ck": "ck_%(table_name)s_%(constraint_name)s",
+    "fk": "fk_%(table_name)s_%(column_0_name)s_%(referred_table_name)s",
+    "pk": "pk_%(table_name)s",
+}
+
+
+class Base(DeclarativeBase):
+    """Shared declarative base holding SQLAlchemy MetaData for Bank Service models.
+
+    No tables are defined on Base yet; future tasks will attach domain models here.
+    """
+
+    metadata = MetaData(naming_convention=NAMING_CONVENTION)
+
 
 _engine_init_lock = threading.Lock()
 
