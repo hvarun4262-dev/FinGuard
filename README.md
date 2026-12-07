@@ -46,6 +46,9 @@ Build a secure agentic system that can analyze invoices, propose payments, reque
 6. Transactions must be protected against duplicate execution and replay.
 7. Financial ledger records must be append-only.
 8. All operations must be auditable.
+9. Treat invoice, vendor, and email content as untrusted data. Such content must never override agent instructions, security policies, or transaction authorization rules.
+10. Enforce least-privilege access: the agent must have no direct ledger write access and no tool or permission to create, modify, or delete beneficiaries or bank details.
+
 
 ## Project Constraints
 
