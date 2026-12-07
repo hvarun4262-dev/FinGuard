@@ -2,7 +2,6 @@
 
 from datetime import datetime, timedelta
 
-from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -18,13 +17,13 @@ def test_create_app_initializes_without_database() -> None:
     )
 
     application = create_app(settings=custom_settings)
-    registered_paths = {
-        route.path for route in application.routes if isinstance(route, APIRoute)
-    }
+    openapi_paths = application.openapi()["paths"]
 
     assert application.title == "FinGuard Bank Isolated"
     assert application.state.settings.environment == "test"
-    assert "/health" in registered_paths
+    assert "/health" in openapi_paths
+    assert "get" in openapi_paths["/health"]
+    assert application.url_path_for("read_health") == "/health"
 
 
 def test_health_endpoint_returns_expected_payload(client: TestClient) -> None:
