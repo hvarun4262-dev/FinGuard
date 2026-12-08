@@ -1,0 +1,268 @@
+"""PostgreSQL role and least-privilege security tests for FinGuard Bank Service.
+
+Static artifact checks always run to verify configuration isolation and script
+hygiene, while actual PostgreSQL privilege enforcement tests run against a live
+PostgreSQL instance when configured via environment variables.
+"""
+
+import os
+from pathlib import Path
+import re
+
+import psycopg.errors
+from pydantic import SecretStr
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import ProgrammingError
+
+from app.config import Settings
+from app.db import create_db_engine
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+INFRA_DB_DIR = REPO_ROOT / "infra" / "db"
+
+POSTGRES_ADMIN_URL = os.getenv("FINGUARD_BANK_TEST_POSTGRES_URL")
+POSTGRES_MIGRATOR_URL = os.getenv("FINGUARD_BANK_TEST_MIGRATOR_URL")
+POSTGRES_RUNTIME_URL = os.getenv("FINGUARD_BANK_TEST_RUNTIME_URL")
+
+EXPECTED_ROLES = {
+    "finguard_db_owner",
+    "finguard_migrator",
+    "finguard_bank_runtime",
+}
+
+
+# ---------------------------------------------------------------------------
+# Static artifact checks (do NOT prove live PostgreSQL runtime enforcement)
+# ---------------------------------------------------------------------------
+
+
+def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None:
+    """Verify infra/db scripts exist, avoid secrets, and exclude Agent DB roles."""
+    init_script = (INFRA_DB_DIR / "init_roles.sh").read_text(encoding="utf-8")
+    grants_sql = (INFRA_DB_DIR / "grants.sql").read_text(encoding="utf-8")
+    defaults_sql = (INFRA_DB_DIR / "default_privileges.sql").read_text(encoding="utf-8")
+
+    for role_name in EXPECTED_ROLES:
+        assert role_name in init_script
+        assert role_name in grants_sql
+
+    assert "FOR ROLE finguard_migrator" in defaults_sql
+    assert "GRANT SELECT, INSERT, UPDATE ON TABLES TO finguard_bank_runtime" in defaults_sql
+    assert "GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime" in defaults_sql
+
+    # Ensure scripts never grant SUPERUSER or hardcode static passwords.
+    combined = "\n".join((init_script, grants_sql, defaults_sql))
+    assert re.search(r"\bWITH\b.*\bSUPERUSER\b", combined) is None
+    assert "GRANT ALL PRIVILEGES ON DATABASE" not in combined
+    assert "finguard_agent" not in combined.lower()
+    assert not re.search(r"PASSWORD\s+'[^'$][^']*'", grants_sql + "\n" + defaults_sql)
+
+
+def test_bank_settings_exposes_no_agent_db_credentials() -> None:
+    """Bank Settings must have no agent DB fields and default database_url to None."""
+    settings = Settings()
+
+    assert settings.database_url is None
+    assert not any("agent" in field_name for field_name in Settings.model_fields)
+
+
+# ---------------------------------------------------------------------------
+# Live PostgreSQL integration security tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not POSTGRES_ADMIN_URL,
+    reason=(
+        "Requires a running PostgreSQL instance with initialized roles; set "
+        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+    ),
+)
+def test_live_postgres_required_roles_exist_and_no_agent_role() -> None:
+    """Verify required Bank roles exist, login flags match, and no agent role exists."""
+    assert POSTGRES_ADMIN_URL is not None
+    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, "
+                    "rolcreaterole, rolreplication, rolbypassrls "
+                    "FROM pg_roles WHERE rolname = ANY(:roles)"
+                ),
+                {"roles": list(EXPECTED_ROLES)},
+            ).mappings().all()
+
+            agent_roles = conn.execute(
+                text("SELECT rolname FROM pg_roles WHERE rolname ILIKE '%agent%'")
+            ).scalars().all()
+    finally:
+        engine.dispose()
+
+    roles_by_name = {row["rolname"]: row for row in rows}
+    assert set(roles_by_name.keys()) == EXPECTED_ROLES
+    assert agent_roles == []
+
+    assert roles_by_name["finguard_db_owner"]["rolcanlogin"] is False
+    assert roles_by_name["finguard_migrator"]["rolcanlogin"] is True
+    assert roles_by_name["finguard_bank_runtime"]["rolcanlogin"] is True
+
+    for role_name in EXPECTED_ROLES:
+        role = roles_by_name[role_name]
+        assert role["rolsuper"] is False
+        assert role["rolcreatedb"] is False
+        assert role["rolcreaterole"] is False
+        assert role["rolreplication"] is False
+        assert role["rolbypassrls"] is False
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not POSTGRES_ADMIN_URL,
+    reason=(
+        "Requires a running PostgreSQL instance with initialized roles; set "
+        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+    ),
+)
+def test_live_postgres_database_ownership_and_schema_privileges() -> None:
+    """Verify DB ownership and catalog schema/database privileges match least privilege."""
+    assert POSTGRES_ADMIN_URL is not None
+    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    try:
+        with engine.connect() as conn:
+            db_owner = conn.execute(
+                text(
+                    "SELECT pg_get_userbyid(datdba) "
+                    "FROM pg_database WHERE datname = current_database()"
+                )
+            ).scalar_one()
+            schema_owner = conn.execute(
+                text(
+                    "SELECT pg_get_userbyid(nspowner) "
+                    "FROM pg_namespace WHERE nspname = 'public'"
+                )
+            ).scalar_one()
+
+            checks = conn.execute(
+                text(
+                    "SELECT "
+                    "has_database_privilege('finguard_bank_runtime', current_database(), 'CONNECT') AS rt_db_connect, "
+                    "has_database_privilege('finguard_bank_runtime', current_database(), 'CREATE') AS rt_db_create, "
+                    "has_database_privilege('finguard_bank_runtime', current_database(), 'TEMP') AS rt_db_temp, "
+                    "has_schema_privilege('finguard_bank_runtime', 'public', 'USAGE') AS rt_schema_usage, "
+                    "has_schema_privilege('finguard_bank_runtime', 'public', 'CREATE') AS rt_schema_create, "
+                    "has_schema_privilege('finguard_migrator', 'public', 'USAGE') AS mig_schema_usage, "
+                    "has_schema_privilege('finguard_migrator', 'public', 'CREATE') AS mig_schema_create, "
+                    "has_schema_privilege('public', 'public', 'CREATE') AS public_schema_create"
+                )
+            ).mappings().one()
+    finally:
+        engine.dispose()
+
+    assert db_owner == "finguard_db_owner"
+    assert schema_owner == "finguard_db_owner"
+    assert checks["rt_db_connect"] is True
+    assert checks["rt_db_create"] is False
+    assert checks["rt_db_temp"] is False
+    assert checks["rt_schema_usage"] is True
+    assert checks["rt_schema_create"] is False
+    assert checks["mig_schema_usage"] is True
+    assert checks["mig_schema_create"] is True
+    assert checks["public_schema_create"] is False
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not (POSTGRES_MIGRATOR_URL and POSTGRES_RUNTIME_URL),
+    reason=(
+        "Requires live PostgreSQL migrator and runtime URLs; set "
+        "FINGUARD_BANK_TEST_MIGRATOR_URL and FINGUARD_BANK_TEST_RUNTIME_URL to execute."
+    ),
+)
+def test_live_postgres_migrator_and_runtime_enforcement() -> None:
+    """Verify migrator DDL, default privileges, and runtime restrictions empirically."""
+    assert POSTGRES_MIGRATOR_URL is not None
+    assert POSTGRES_RUNTIME_URL is not None
+
+    migrator_engine = create_db_engine(
+        Settings(database_url=SecretStr(POSTGRES_MIGRATOR_URL))
+    )
+    runtime_engine = create_db_engine(
+        Settings(database_url=SecretStr(POSTGRES_RUNTIME_URL))
+    )
+
+    probe_table = "finguard_role_security_probe"
+    try:
+        # 1. Migrator must be able to create and alter tables.
+        with migrator_engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {probe_table}"))
+            conn.execute(
+                text(
+                    f"CREATE TABLE {probe_table} ("
+                    "id SERIAL PRIMARY KEY, "
+                    "label TEXT NOT NULL"
+                    ")"
+                )
+            )
+            conn.execute(
+                text(
+                    f"ALTER TABLE {probe_table} ADD COLUMN amount INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+
+        # 2. Verify default privileges granted ONLY SELECT, INSERT, UPDATE to runtime.
+        with migrator_engine.connect() as conn:
+            table_privs = set(
+                conn.execute(
+                    text(
+                        "SELECT privilege_type "
+                        "FROM information_schema.role_table_grants "
+                        "WHERE grantee = 'finguard_bank_runtime' "
+                        "AND table_schema = 'public' "
+                        "AND table_name = :table_name"
+                    ),
+                    {"table_name": probe_table},
+                ).scalars().all()
+            )
+        assert table_privs == {"SELECT", "INSERT", "UPDATE"}
+
+        # 3. Runtime must succeed on intended DML (including sequence usage on INSERT).
+        with runtime_engine.begin() as conn:
+            inserted_id = conn.execute(
+                text(
+                    f"INSERT INTO {probe_table} (label, amount) "
+                    "VALUES ('probe', 100) RETURNING id"
+                )
+            ).scalar_one()
+            conn.execute(
+                text(f"UPDATE {probe_table} SET amount = 200 WHERE id = :id"),
+                {"id": inserted_id},
+            )
+            fetched_amount = conn.execute(
+                text(f"SELECT amount FROM {probe_table} WHERE id = :id"),
+                {"id": inserted_id},
+            ).scalar_one()
+        assert fetched_amount == 200
+
+        # 4. Runtime must be blocked from DDL, DELETE, TRUNCATE, schema, and role commands.
+        forbidden_statements = (
+            f"DELETE FROM {probe_table} WHERE id = 1",
+            f"TRUNCATE TABLE {probe_table}",
+            f"ALTER TABLE {probe_table} ADD COLUMN rogue TEXT",
+            f"DROP TABLE {probe_table}",
+            "CREATE TABLE finguard_unauthorized_table (id INTEGER)",
+            "CREATE SCHEMA finguard_unauthorized_schema",
+            "CREATE ROLE finguard_rogue_role",
+        )
+        for sql in forbidden_statements:
+            with pytest.raises(ProgrammingError) as exc_info:
+                with runtime_engine.begin() as conn:
+                    conn.execute(text(sql))
+            assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
+    finally:
+        with migrator_engine.begin() as conn:
+            conn.execute(text(f"DROP TABLE IF EXISTS {probe_table}"))
+        runtime_engine.dispose()
+        migrator_engine.dispose()
