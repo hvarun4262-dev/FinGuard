@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: finguard-bank-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${FINGUARD_DB_NAME:?FINGUARD_DB_NAME must be set in .env}
+      POSTGRES_USER: ${FINGUARD_DB_ADMIN_USER:?FINGUARD_DB_ADMIN_USER must be set in .env}
+      POSTGRES_PASSWORD: ${FINGUARD_DB_ADMIN_PASSWORD:?FINGUARD_DB_ADMIN_PASSWORD must be set in .env}
+      FINGUARD_DB_NAME: ${FINGUARD_DB_NAME:?FINGUARD_DB_NAME must be set in .env}
+      FINGUARD_DB_ADMIN_USER: ${FINGUARD_DB_ADMIN_USER:?FINGUARD_DB_ADMIN_USER must be set in .env}
+      FINGUARD_DB_ADMIN_PASSWORD: ${FINGUARD_DB_ADMIN_PASSWORD:?FINGUARD_DB_ADMIN_PASSWORD must be set in .env}
+      FINGUARD_MIGRATOR_PASSWORD: ${FINGUARD_MIGRATOR_PASSWORD:?FINGUARD_MIGRATOR_PASSWORD must be set in .env}
+      FINGUARD_BANK_RUNTIME_PASSWORD: ${FINGUARD_BANK_RUNTIME_PASSWORD:?FINGUARD_BANK_RUNTIME_PASSWORD must be set in .env}
+      # Connect over the container Unix socket so init_roles.sh works both during
+      # initial docker-entrypoint-initdb.d setup and later via docker compose exec.
+      FINGUARD_DB_HOST: /var/run/postgresql
+      FINGUARD_DB_PORT: "5432"
+    ports:
+      # Bind to localhost only so PostgreSQL is not exposed beyond this machine.
+      - "127.0.0.1:${FINGUARD_DB_PORT:-5432}:5432"
+    volumes:
+      - finguard_postgres_data:/var/lib/postgresql/data
+      - ./infra/db:/opt/finguard/db:ro
+      - ./infra/db/docker_init.sh:/docker-entrypoint-initdb.d/01-init-roles.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\" -h 127.0.0.1 -p 5432",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+volumes:
+  finguard_postgres_data:
