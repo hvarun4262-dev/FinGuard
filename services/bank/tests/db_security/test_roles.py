@@ -59,9 +59,12 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
     assert not re.search(r"PASSWORD\s+'[^'$][^']*'", grants_sql + "\n" + defaults_sql)
 
 
-def test_bank_settings_exposes_no_agent_db_credentials() -> None:
+def test_bank_settings_exposes_no_agent_db_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Bank Settings must have no agent DB fields and default database_url to None."""
-    settings = Settings()
+    monkeypatch.delenv("FINGUARD_BANK_DATABASE_URL", raising=False)
+    settings = Settings(_env_file=None)
 
     assert settings.database_url is None
     assert not any("agent" in field_name for field_name in Settings.model_fields)

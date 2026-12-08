@@ -1,7 +1,7 @@
 # FinGuard Database Security
 
-> **Project Status:** Stage 1 in progress (SQLAlchemy engine/session foundation and Alembic migration scaffolding exist with an empty `0001_baseline` revision).  
-> No financial domain tables, PostgreSQL roles, or SQL grants have been created yet, and no migrations have been applied to a live PostgreSQL database yet. All database security controls below remain **planned**.
+> **Project Status:** Stage 1 in progress (SQLAlchemy engine/session foundation, Alembic baseline `0001_baseline`, PostgreSQL role/grant scripts, and Docker Compose PostgreSQL setup exist).  
+> No financial domain tables have been created yet, and live PostgreSQL role/migration enforcement remains unverified until the local PostgreSQL container is started and tested. All runtime application controls remain **planned**.
 
 ## 1. Purpose
 
@@ -85,7 +85,42 @@ Once `FINGUARD_BANK_DATABASE_URL` is configured in your shell and a target Postg
   ```
   *(Note: Only roll back when a migration's `downgrade()` step is safe and supported; destructive schema drops or append-only audit/ledger changes require extra care.)*
 
-## 7. Why the Future Agent Service Must Not Have Database Access
+## 7. Local PostgreSQL Environment (Docker through WSL)
+
+### Prerequisites
+- Docker Desktop (configured with the WSL2 backend) or Docker Engine running inside WSL.
+- Docker Compose v2 (`docker compose`).
+- Existing Python virtual environment for `services/bank`.
+
+### Configure Local Environment Variables
+1. Copy `.env.example` to `.env` in the repository root (`.gitignore` already ignores `.env`; never commit it).
+2. Replace every `CHANGE_ME_*` placeholder in `.env` with distinct local passwords for the bootstrap admin, `finguard_migrator`, and `finguard_bank_runtime`.
+3. Keep `FINGUARD_BANK_DATABASE_URL` pointed at `finguard_bank_runtime` for normal Bank Service execution, and switch it to `finguard_migrator` only when running Alembic schema migrations.
+
+### Start, Inspect Health, and Stop PostgreSQL
+Run from the repository root in PowerShell (or use the `Makefile` targets `make db-up`, `make db-status`, `make db-down` inside WSL):
+```powershell
+# Start PostgreSQL in the background (first run initializes roles via infra/db/init_roles.sh)
+docker compose up -d postgres
+
+# Check container status and confirm the health status shows "(healthy)"
+docker compose ps postgres
+
+# Optional direct readiness probe inside the container
+docker compose exec postgres sh -c 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB" -h 127.0.0.1 -p 5432'
+
+# Stop PostgreSQL while preserving the named data volume
+docker compose down
+```
+
+### Run Live PostgreSQL Tests
+Because `.env` is not loaded automatically into your PowerShell session or Pytest, export the test URLs in PowerShell (or run `make test-bank-postgres` in WSL) before running Pytest against `services/bank`:
+```powershell
+cd services\bank
+pytest -v -m postgres
+```
+
+## 8. Why the Future Agent Service Must Not Have Database Access
 
 Granting the Agent Service direct access to the bank database—even read-only access or limited table access—would weaken FinGuard's security guarantees:
 
@@ -94,7 +129,7 @@ Granting the Agent Service direct access to the bank database—even read-only a
 3. **Blast Radius Containment:** If the Agent Service is compromised via untrusted invoice text or a dependency vulnerability, database credential isolation ensures the attacker cannot exfiltrate raw database contents or run arbitrary SQL queries.
 4. **Enforcing Auditability:** Routing every interaction through the Bank Service API guarantees a single, auditable chokepoint where all proposals, rejections, and approvals are logged consistently.
 
-## 8. Intended Database Security Controls (Planned)
+## 9. Intended Database Security Controls (Planned)
 
 The following controls are planned for Stage 1 implementation:
 
@@ -107,7 +142,7 @@ The following controls are planned for Stage 1 implementation:
 | **Authoritative Invoice & Beneficiary Storage** | Store original invoices and beneficiaries in the Bank Service DB so the gateway validates proposals against trusted records. | Planned |
 | **Synthetic Data Only** | Use only generated/synthetic accounts, beneficiaries, invoices, and transactions. | Policy Active |
 
-## 9. Open Decisions
+## 10. Open Decisions
 
 The following details are not yet settled and will be decided before Stage 1 database implementation:
 - Exact PostgreSQL role names for migration vs. runtime connections.
