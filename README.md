@@ -1,88 +1,75 @@
 # FinGuard
+
 ### Secure Agentic Financial Operations Platform
 
-FinGuard is a simulated financial operations platform designed to demonstrate how AI agents can assist with financial workflows while deterministic security controls enforce authorization, policy compliance, and transaction integrity.
-
-The platform is being developed around one central principle:
+FinGuard is a simulated financial operations platform demonstrating how AI agents can assist with financial workflows while deterministic security controls enforce authorization, policy compliance, and transaction integrity.
 
 > **The AI agent proposes. The deterministic security gateway authorizes.**
 
-AI agents may interpret documents, retrieve policies, and propose financial actions. However, they must never independently authorize or execute financial operations. All permitted actions must pass deterministic security checks inside the trusted Bank Service.
+AI agents may interpret documents, retrieve policies, and propose financial actions. They must never independently authorize or execute financial operations.
+
+All financial actions must pass deterministic security checks inside the trusted Bank Service.
+
+**This is a simulation only.** No real banking connections, customer financial data, or real-money transfers are involved.
 
 ---
 
-## Project Objective
-
-Build a secure agentic system that can:
+## Project Objectives
 
 - Analyze synthetic invoices and financial requests.
 - Generate structured payment proposals.
 - Validate proposals against authoritative financial records.
-- Request human approval.
-- Execute permitted transactions in a simulated banking environment.
+- Request human approval for permitted actions.
+- Execute transactions in a simulated banking environment.
 - Maintain an auditable financial history.
-- Evaluate the system against malicious or manipulated inputs.
-
-This project is strictly a simulation. It does not connect to real banks or move real money.
-
-## Core Architectural Principle
-
-**The AI agent proposes. The deterministic security gateway authorizes.**
-
-The AI agent is treated as an untrusted proposer. The Bank Service is the trusted boundary responsible for protecting financial state and enforcing deterministic security rules.
-
-Even if an AI model produces an incorrect or malicious proposal, the security gateway must independently validate it before any financial state change is allowed.
-
----
+- Resist prompt injection, malicious inputs, duplicate requests, and unauthorized actions.
+- Evaluate the security effectiveness of deterministic controls against alternative approaches.
 
 ## Technology Stack
 
-| Component | Technology |
-|---|---|
-| Frontend | React + TypeScript |
-| Backend | Python + FastAPI |
-| Agent orchestration | LangGraph |
-| Database | PostgreSQL |
-| ORM | SQLAlchemy |
-| Database migrations | Alembic |
-| Testing | Pytest |
-| Containers | Docker through WSL |
-| Policy retrieval | PostgreSQL Full-Text Search |
-| Optional LLM | Gemini Developer API |
+| Component           | Technology                  |
+| ------------------- | --------------------------- |
+| Frontend            | React + TypeScript          |
+| Backend             | Python + FastAPI            |
+| Agent orchestration | LangGraph                   |
+| Database            | PostgreSQL                  |
+| ORM                 | SQLAlchemy                  |
+| Migrations          | Alembic                     |
+| Testing             | Pytest                      |
+| Containers          | Docker through WSL          |
+| Policy retrieval    | PostgreSQL Full-Text Search |
+| Optional LLM        | Gemini Developer API        |
 
-The stack is intentionally lightweight and designed to work within a zero-software-cost constraint.
+The project is designed around zero software expenses, limited local hardware, and minimal infrastructure.
 
-## Architecture Overview
+---
 
-The planned platform has two primary services:
+## Architecture
 
-### 1. Bank Service — Trusted Core
+### Bank Service — Trusted Core
 
-The Bank Service owns the simulated banking database and enforces financial security.
+The Bank Service owns the simulated financial database and is responsible for:
 
-Responsibilities include:
+- Financial domain validation.
+- Deterministic security decisions.
+- Payment authorization.
+- Human approval verification.
+- Transaction execution.
+- Ledger integrity.
+- Audit history.
+- Idempotency and replay protection.
 
-- Managing simulated accounts and financial records.
-- Enforcing deterministic authorization rules.
-- Validating payment proposals.
-- Verifying human approvals.
-- Preventing duplicate and replayed transactions.
-- Maintaining financial ledger and audit records.
-- Exposing controlled APIs to external services.
+### Agent Service — Untrusted Proposer
 
-### 2. Agent Service — Untrusted Proposer
+The Agent Service will use LangGraph to:
 
-The Agent Service will use LangGraph to orchestrate AI-assisted financial workflows.
+- Interpret synthetic invoices and requests.
+- Retrieve relevant policy information.
+- Generate structured payment proposals.
+- Call restricted Bank Service APIs.
+- Coordinate human-in-the-loop workflows.
 
-Responsibilities will include:
-
-- Interpreting synthetic invoices and operational requests.
-- Retrieving relevant policy information.
-- Preparing structured payment proposals.
-- Submitting proposals to the Bank Service.
-- Supporting human-in-the-loop workflows.
-
-The Agent Service will not receive direct database credentials or authority to independently authorize financial actions.
+The Agent Service will not have direct database credentials or authority to authorize financial actions.
 
 ### Trust Boundary
 
@@ -93,8 +80,9 @@ The Agent Service will not receive direct database credentials or authority to i
        +-----------------------+
        |     Agent Service     |
        |                       |
-       | LangGraph + Optional  |
-       |       Gemini          |
+       | LangGraph             |
+       | Mock / Real LLM       |
+       | Restricted Tools      |
        |                       |
        |  Proposes Actions     |
        +-----------+-----------+
@@ -107,7 +95,7 @@ The Agent Service will not receive direct database credentials or authority to i
        | Deterministic Security|
        |       Gateway         |
        |                       |
-       | Validates & Authorizes|
+       | Approvals & Execution |
        +-----------+-----------+
                    |
                    v
@@ -115,6 +103,8 @@ The Agent Service will not receive direct database credentials or authority to i
        |      PostgreSQL       |
        |                       |
        | Accounts              |
+       | Beneficiaries         |
+       | Invoices              |
        | Transactions          |
        | Ledger Entries        |
        | Audit Events          |
@@ -123,198 +113,227 @@ The Agent Service will not receive direct database credentials or authority to i
 
 ---
 
-## Development Status
+## Development Roadmap
 
-<details>
-<summary><strong>Stage 1 — Bank Service Foundation</strong> — Complete</summary>
+The project is divided into eight implementation stages, with a separate LLM feasibility spike.
 
-The first stage establishes the backend and database security foundation before implementing the complete financial workflow or introducing AI agents.
+| Stage                          | Scope                                                                                                                                                           | Done when                                                                                   |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| **1. Foundation**              | Repository skeleton, Docker Compose, PostgreSQL, database roles, Alembic, health endpoint, CI                                                                   | CI green; application runs using a non-superuser runtime role                               |
+| **2. Simulated Bank**          | Money type, accounts, beneficiaries, invoices, payment state machine, double-entry ledger, append-only enforcement, seed data, principals and permission matrix | Property and `db_security` tests pass; every route is covered by the permission matrix test |
+| **LLM Spike**                  | Test available free models and tool-calling capabilities                                                                                                        | Written note documents which free models are usable                                         |
+| **3. Security Gateway**        | Threat model first; invoice binding, allowlist, limits, minimum balance, velocity, duplicate prevention, security decisions, audit hash chain                   | Deterministic attack tests for these rules pass                                             |
+| **4. Approvals and Execution** | Signed payload-bound approvals, expiry, single-use enforcement, separation of duties, idempotency, recovery, concurrency                                        | Approval-abuse, replay, concurrency, and recovery tests pass                                |
+| **5. Agent**                   | LangGraph, generated Bank Service client, restricted tools, mock LLM, real LLM router, cache, budget, trace recording, failure handling                         | A worked example completes end to end using both mock and real models                       |
+| **6. Frontend**                | Agent run view with approvals, ledger explorer, evaluation dashboard shell                                                                                      | Full demo works in the browser                                                              |
+| **7. Evaluation**              | Scenarios, development and held-out attacks, three evaluation arms, repeated trials, judge, metrics, report                                                     | Reproducible results table committed to the repository                                      |
+| **8. Polish**                  | Policy RAG, `policy_search`, additional attacks, replay site, documentation, demo video                                                                         | Public replay demo works without a backend                                                  |
+
+### Stage 1 — Foundation
+
+\<details> \<summary>\<strong>Completed implementation\</strong>\</summary>
+
+Stage 1 establishes the Bank Service and database security foundation.
 
 Implemented:
 
 - FastAPI Bank Service application foundation.
-- Environment-based application configuration.
-- SQLAlchemy database engine and session infrastructure.
-- Alembic migration configuration and initial baseline revision.
-- PostgreSQL Docker Compose configuration.
-- Database role separation:
+- Environment-based configuration.
+- SQLAlchemy engine and session infrastructure.
+- Alembic configuration and initial baseline revision.
+- PostgreSQL Docker Compose environment.
+- Database ownership, migration, and runtime role separation:
   - `finguard_db_owner`
   - `finguard_migrator`
   - `finguard_bank_runtime`
-- Explicit database and schema permission grants.
-- Least-privilege runtime database access.
-- Fail-closed runtime database privilege verification during application startup.
-- Initial SQLAlchemy domain models:
+- Explicit PostgreSQL grants and default privileges.
+- Least-privilege runtime database configuration.
+- Fail-closed startup privilege verification.
+- Initial SQLAlchemy models for:
   - Account
   - Transaction
   - Ledger Entry
   - Audit Event
-- Financial data integrity constraints, including positive transaction amounts, INR-only currency, non-negative account balances, and valid account relationships.
-- Integer paise representation for monetary values.
-- SHA-256 audit-event hash calculation and hash-chain data foundations.
-- Pytest unit and integration test structure.
-- Local Docker-based PostgreSQL development environment.
+- Financial integrity constraints and integer paise representation.
+- SHA-256 audit-event hash calculation foundations.
+- Pytest unit and database-security test structure.
 
-**Test status:** 86 tests passed in the Stage 1 test run.
+**Reported test result: 86 tests passed.**
 
-</details>
+The initial Alembic baseline is empty. The domain models exist in Python, but the complete financial schema and workflow are not yet implemented.
 
-<details>
-<summary><strong>Stage 2 — Financial Domain and Security Workflow</strong> — Planned</summary>
+The original plan used the role names `migrator`, `bank_rw`, and `eval_ro`. The current implementation uses `finguard_migrator` and `finguard_bank_runtime`, alongside a non-login database owner role. The evaluation-only role remains future work.
 
-Planned work:
+The original CI completion criterion should also be verified once a CI workflow is added to the repository.
 
-- Implement the financial domain database schema through reviewed migrations.
-- Develop invoice and beneficiary domain entities.
-- Implement payment proposal workflows.
-- Build deterministic security validation.
-- Implement human approval and cryptographic approval binding.
-- Enforce transaction state transitions.
-- Implement simulated transaction execution.
-- Enforce atomic double-entry ledger posting.
-- Implement append-only ledger and audit enforcement.
-- Strengthen idempotency and replay protection.
+\</details>
 
-</details>
+### Stage 2 — Simulated Bank
 
-<details>
-<summary><strong>Stage 3 — Agent Service</strong> — Planned</summary>
+This stage builds the financial domain independently of the AI agent.
 
-Planned work:
+The Bank Service will contain:
 
-- LangGraph-based agent orchestration.
-- Invoice and request interpretation.
-- Policy retrieval using PostgreSQL Full-Text Search.
-- Structured payment proposal generation.
-- Optional Gemini Developer API integration.
-- Deterministic mock LLM for testing.
-- Graceful handling of external LLM failures.
-- Human-in-the-loop workflow integration.
+- Exact monetary representation.
+- Accounts and beneficiaries.
+- Invoice records.
+- Transaction state machine.
+- Double-entry ledger.
+- Append-only database enforcement.
+- Synthetic seed data.
+- Principals and permission matrix.
+- Route-level authorization tests.
 
-</details>
+The goal is to create a reliable simulated banking system before implementing security decisions.
 
-<details>
-<summary><strong>Stage 4 — Frontend Dashboard</strong> — Planned</summary>
+### LLM Feasibility Spike
 
-Planned work:
+A small, separate experiment will evaluate free-tier LLMs for:
 
-- React + TypeScript dashboard.
-- Financial workflow visibility.
-- Payment proposal review.
+- Structured tool calling.
+- Reliability of structured outputs.
+- Latency.
+- Free-tier availability and limits.
+- Failure behavior.
+
+This is a research spike, not a dependency for the deterministic Bank Service.
+
+### Stage 3 — Security Gateway
+
+The deterministic security gateway becomes the central authorization boundary.
+
+It will enforce:
+
+- Threat-model-driven security requirements.
+- Invoice-to-payment binding.
+- Beneficiary allowlisting.
+- Transaction limits.
+- Minimum balance requirements.
+- Velocity limits.
+- Duplicate prevention.
+- Explicit allow/deny decisions.
+- Audit hash-chain recording.
+
+The gateway must never delegate its authorization decision to an LLM.
+
+### Stage 4 — Approvals and Execution
+
+This stage ensures that authorized actions can be safely approved and executed.
+
+It will implement:
+
+- Cryptographically signed, payload-bound approvals.
+- Approval expiration.
+- Single-use approval enforcement.
+- Separation of duties.
+- Idempotent execution.
+- Failure recovery.
+- Concurrency safety.
+
+### Stage 5 — Agent
+
+The agent is introduced only after the deterministic security and execution foundations are working.
+
+It will include:
+
+- LangGraph orchestration.
+- Generated Bank Service client.
+- Restricted tools.
+- Deterministic mock LLM.
+- Real LLM router.
+- Response cache.
+- Token/request budget controls.
+- Execution trace recording.
+- Graceful failure handling.
+
+The agent proposes actions; the Bank Service remains responsible for authorization.
+
+### Stage 6 — Frontend
+
+React and TypeScript dashboard:
+
+- Agent execution view.
 - Human approval interface.
-- Transaction and ledger explorer.
-- Audit history viewer.
-- Agent execution monitoring.
+- Transaction status.
+- Ledger explorer.
+- Evaluation dashboard shell.
 
-</details>
+### Stage 7 — Evaluation
 
-<details>
-<summary><strong>Stage 5 — Security Evaluation and Replay</strong> — Planned</summary>
+The evaluation framework will compare three approaches:
 
-Planned work:
+1. No security guard.
+2. LLM-based security judge.
+3. Deterministic security gateway.
 
-- Security evaluation framework.
-- Comparison of:
-  - No security guard.
-  - LLM-based security judge.
-  - Deterministic security gateway.
-- Repeated benchmark trials.
-- Prompt-injection and malicious-input scenarios.
-- Static benchmark replay.
-- Evaluation reports and metrics.
+Evaluation will include development and held-out attack scenarios, repeated trials, metrics, and a reproducible report.
 
-</details>
+### Stage 8 — Polish
+
+Final improvements:
+
+- Policy RAG and `policy_search`.
+- Additional adversarial scenarios.
+- Public replay interface.
+- Complete architecture and security documentation.
+- Demonstration video.
+
+The replay demo should be usable publicly without requiring a running backend.
 
 ---
 
 ## Security Principles
 
 1. **AI is not an authority:** The agent cannot independently authorize financial actions.
-2. **Independent validation:** The Bank Service validates proposals against authoritative records.
-3. **Invoice integrity:** Payment details must match the original invoice.
-4. **Beneficiary protection:** The agent cannot modify beneficiary or bank details.
-5. **Approval binding:** Human approval must be cryptographically bound to exact transaction details.
-6. **Replay protection:** Duplicate or replayed transactions must be rejected.
-7. **Ledger integrity:** Financial ledger records must be protected against unauthorized modification or deletion.
+2. **Independent validation:** The Bank Service validates every proposal.
+3. **Invoice integrity:** Payment details must match authoritative invoice information.
+4. **Beneficiary protection:** The agent cannot freely modify beneficiary details.
+5. **Approval binding:** Human approval is bound to exact transaction details.
+6. **Replay protection:** Duplicate and replayed operations must be rejected.
+7. **Ledger integrity:** Ledger records must be protected against unauthorized modification or deletion.
 8. **Auditability:** Financial and security operations must be traceable.
-9. **Untrusted input handling:** Invoice, vendor, and email content must never override system instructions or security policies.
-10. **Least privilege:** Each service and database role receives only the permissions it requires.
+9. **Untrusted input handling:** Invoice, vendor, and email content cannot override security policies.
+10. **Least privilege:** Each service and database role receives only the permissions it needs.
 
-## Database Security Model
+## Project Constraints
 
-FinGuard separates database ownership, migration access, and application runtime access.
+- Simulated financial institution only.
+- No real banking connections or money transfers.
+- Synthetic data only.
+- Zero software expenses.
+- No heavy local models or local embedding models.
+- Gemini Developer API only where useful and within free-tier limits.
+- External LLM failures must never bypass security controls.
+- Keep infrastructure and dependencies lightweight.
 
-| Database role | Responsibility |
-|---|---|
-| `finguard_db_owner` | Owns database objects; non-login owner role |
-| `finguard_migrator` | Performs controlled schema migrations |
-| `finguard_bank_runtime` | Used by the running Bank Service |
+## Current Project Structure
 
-The runtime role receives restricted permissions. It cannot modify the database schema and is denied destructive privileges. Ledger and audit tables are protected from runtime updates.
-
-The Bank Service checks its actual PostgreSQL privileges during startup and refuses to start if the runtime role violates the configured security requirements.
-
-**Important implementation boundary:** Stage 1 establishes the role/grant configuration and privilege verification foundation. Complete database-level append-only enforcement and the audit-writing workflow are future implementation work.
-
-See [`docs/DATABASE_SECURITY.md`](docs/DATABASE_SECURITY.md) for the detailed database security design.
-
-## Project Structure
+The repository currently contains the Stage 1 Bank Service foundation. Additional services and modules will be added as their roadmap stages are implemented.
 
 ```text
 FinGuard/
 ├── README.md
-├── AGENTS.md
 ├── .env.example
 ├── .gitignore
 ├── Makefile
 ├── docker-compose.yml
-│
 ├── docs/
-│   ├── ARCHITECTURE.md
-│   ├── DATABASE_SECURITY.md
-│   └── adr/
-│       ├── 0001-two-service-trust-boundary.md
-│       └── 0002-agent-has-no-bank-db-credentials.md
-│
 ├── infra/
 │   └── db/
-│       ├── default_privileges.sql
-│       ├── docker_init.sh
-│       ├── grants.sql
-│       └── init_roles.sh
-│
 └── services/
     └── bank/
-        ├── alembic.ini
         ├── alembic/
-        │   ├── env.py
-        │   └── versions/
-        │       └── 0001_baseline.py
-        │
         ├── app/
         │   ├── api/
-        │   │   └── health.py
         │   ├── models/
-        │   │   ├── account.py
-        │   │   ├── audit_event.py
-        │   │   ├── enums.py
-        │   │   ├── ledger_entry.py
-        │   │   └── transaction.py
         │   ├── clock.py
         │   ├── config.py
         │   ├── db.py
         │   ├── db_security.py
         │   └── main.py
-        │
         ├── tests/
-        │   ├── db_security/
-        │   ├── integration/
-        │   └── unit/
-        │
         └── pyproject.toml
 ```
-
-*This tree represents the current Stage 1 repository structure. Future services and modules will be added as their stages are implemented.*
 
 ## Running the Current Project
 
@@ -325,36 +344,34 @@ FinGuard/
 - Docker Compose v2.
 - Git.
 
-### 1. Clone the repository
+### Clone the repository
 
 ```bash
 git clone https://github.com/hvarun4262-dev/FinGuard.git
 cd FinGuard
 ```
 
-### 2. Configure environment variables
-
-Copy `.env.example` to `.env` and configure distinct local database passwords.
+### Configure environment
 
 ```bash
 cp .env.example .env
 ```
 
-Never commit `.env` or real credentials to GitHub.
+Configure distinct local database passwords in `.env`. Never commit credentials.
 
-### 3. Start PostgreSQL
+### Start PostgreSQL
 
 ```bash
 docker compose up -d postgres
 ```
 
-Check container status:
+Check its status:
 
 ```bash
 docker compose ps postgres
 ```
 
-### 4. Run the Bank Service tests
+### Run tests
 
 From the repository root:
 
@@ -362,16 +379,16 @@ From the repository root:
 make test-bank
 ```
 
-Alternatively:
+Or:
 
 ```bash
 cd services/bank
 pytest -v
 ```
 
-The Stage 1 test run completed with 86 passing tests in the development environment.
+The reported Stage 1 test run completed with 86 passing tests.
 
-### 5. Stop PostgreSQL
+### Stop PostgreSQL
 
 ```bash
 docker compose down
@@ -380,14 +397,4 @@ docker compose down
 The PostgreSQL data volume is retained unless explicitly removed.
 
 ---
-
-## Project Constraints
-
-- Simulation only — no real banking connections or transfers.
-- Synthetic financial data only.
-- Zero software expenses.
-- No local LLMs or local embedding models.
-- Gemini Developer API is optional and must respect free-tier limits.
-- External AI failures must not bypass deterministic security controls.
-- Avoid unnecessary infrastructure and dependencies.
 
