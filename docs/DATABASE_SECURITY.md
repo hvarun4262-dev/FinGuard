@@ -53,7 +53,7 @@ All schema migrations live under `services/bank/alembic/` and belong exclusively
 
 > **Current Migration Status:** Only the empty `0001_baseline` revision exists. No financial tables have been modeled yet, and no migrations have been applied to a real PostgreSQL database.
 
-Once `FINGUARD_BANK_DATABASE_URL` is configured in your shell and a target PostgreSQL instance is available, run Alembic commands from `services/bank`:
+Once `FINGUARD_BANK_MIGRATION_DATABASE_URL` (pointing to `finguard_migrator`) is configured in your shell and a target PostgreSQL instance is available, run Alembic commands from `services/bank`. Alembic reads `FINGUARD_BANK_MIGRATION_DATABASE_URL` exclusively and never falls back to `FINGUARD_BANK_DATABASE_URL`:
 
 - **Generate a migration (after adding or updating SQLAlchemy models inheriting from `Base`):**
   ```powershell
@@ -95,7 +95,7 @@ Once `FINGUARD_BANK_DATABASE_URL` is configured in your shell and a target Postg
 ### Configure Local Environment Variables
 1. Copy `.env.example` to `.env` in the repository root (`.gitignore` already ignores `.env`; never commit it).
 2. Replace every `CHANGE_ME_*` placeholder in `.env` with distinct local passwords for the bootstrap admin, `finguard_migrator`, and `finguard_bank_runtime`.
-3. Keep `FINGUARD_BANK_DATABASE_URL` pointed at `finguard_bank_runtime` for normal Bank Service execution, and switch it to `finguard_migrator` only when running Alembic schema migrations.
+3. Keep `FINGUARD_BANK_DATABASE_URL` pointed at `finguard_bank_runtime` for Bank Service runtime execution, and set `FINGUARD_BANK_MIGRATION_DATABASE_URL` to `finguard_migrator` for Alembic schema migrations. On startup, Bank Service enforces a fail-closed privilege guard verifying the runtime identity is not a superuser and lacks `CREATE` or forbidden table privileges.
 
 ### Start, Inspect Health, and Stop PostgreSQL
 Run from the repository root in PowerShell (or use the `Makefile` targets `make db-up`, `make db-status`, `make db-down` inside WSL):
@@ -136,8 +136,9 @@ The following controls are planned for Stage 1 implementation:
 | Control | Intended Purpose | Status |
 |---|---|---|
 | **Bank Service Exclusive DB Ownership** | Only the Bank Service holds DB credentials and connects to PostgreSQL. | Planned |
-| **Runtime vs. Migration Privilege Separation** | Prevent the runtime app from altering schemas; restrict Alembic DDL to migration runs. | Planned |
-| **Append-Only Ledger & Audit Tables** | Ensure committed financial ledger entries and audit records cannot be updated or deleted. | Planned |
+| **Runtime vs. Migration Privilege Separation** | Prevent the runtime app from altering schemas; separate `FINGUARD_BANK_DATABASE_URL` (`finguard_bank_runtime`) from `FINGUARD_BANK_MIGRATION_DATABASE_URL` (`finguard_migrator`) and enforce a fail-closed startup privilege guard. | Active (Foundations) |
+| **Deny-by-Default Grants** | Default grants provide `SELECT, INSERT` only; `UPDATE` is granted explicitly only to `accounts` and `transactions`. | Active (Scripts) |
+| **Append-Only Ledger & Audit Hash Chain** | `ledger_entries` and `audit_events` grant no runtime `UPDATE`/`DELETE`/`TRUNCATE`. `audit_events` includes monotonic `seq`, `prev_hash`, and SHA-256 `event_hash` serialized in PostgreSQL via `pg_advisory_xact_lock(...)` for tamper evidence (note: does not stop a PostgreSQL superuser or table owner from rewriting history). | Schema Ready (Stage 2 Triggers Planned) |
 | **Idempotency / Replay Constraints** | Enforce uniqueness on transaction/idempotency identifiers to block duplicate execution at the DB level as well as the gateway level. | Planned |
 | **Authoritative Invoice & Beneficiary Storage** | Store original invoices and beneficiaries in the Bank Service DB so the gateway validates proposals against trusted records. | Planned |
 | **Synthetic Data Only** | Use only generated/synthetic accounts, beneficiaries, invoices, and transactions. | Policy Active |

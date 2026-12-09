@@ -101,7 +101,31 @@ The following sequence describes the **planned** end-to-end flow once both servi
 5. **Independent Execution Check (Stage 1 — Bank Service):** When execution is requested, the Bank Service independently verifies the cryptographic approval binding and re-checks gateway invariants.
 6. **Append-Only Ledger Write (Stage 1 — Bank Service):** If all checks pass, the simulated transfer is recorded as an append-only ledger entry and audit event.
 
-## 7. Phased Implementation Roadmap
+## 7. Domain Model Concepts & Accounting Perspective
+
+### 7.1 Payments, Transactions, and Ledger Entries
+FinGuard separates business payment workflows from financial execution and accounting:
+
+- **Payment:** A business workflow request (to be introduced in the later payment/API stage) that may involve beneficiary validation, invoice association, human approval, rejection, and retry. When implemented, each approved payment workflow will connect to its resulting `Transaction`.
+- **Transaction:** The Bank Service's financial operation and execution lifecycle record (`pending`, `authorized`, `rejected`, `failed`, `executed`). An executed transaction always produces corresponding double-entry ledger postings.
+- **Ledger Entries:** Immutable double-entry debit and credit accounting records—the authoritative source of truth for all accounting movements.
+
+### 7.2 Currency & Bank's Accounting Perspective
+- **Currency & Monetary Units:** FinGuard operates in Indian rupees (`INR`), storing all monetary values as exact integer `paise` (`BIGINT`, `1 INR = 100 paise`; e.g., `₹100.50 = 10050`, `₹1,250.00 = 125000`). Floating-point types are never used.
+- **Bank's Accounting Perspective:** All account normal balances follow the **simulated bank's** books (not a customer company's books):
+
+| Account Type | Normal Balance | Accounting Meaning (Bank Perspective) |
+|---|---|---|
+| `operating` | `credit` | Customer / entity deposit liability owed by the bank |
+| `treasury` | `credit` | Internal bank funding / liability pool |
+| `clearing` | `debit` | External settlement asset bridge |
+
+- **Balance Formulas & Global Invariant:**
+  - `credit`-normal accounts (`operating`, `treasury`): `balance_minor = SUM(credits) - SUM(debits)`
+  - `debit`-normal accounts (`clearing`): `balance_minor = SUM(debits) - SUM(credits)`
+  - Institution-wide invariant: `SUM(clearing.balance_minor) = SUM(treasury.balance_minor) + SUM(operating.balance_minor)`
+
+## 8. Phased Implementation Roadmap
 
 ### Planned for Stage 1 (Bank Service Foundation)
 - Bank Service project structure (Python + FastAPI).
@@ -118,7 +142,7 @@ The following sequence describes the **planned** end-to-end flow once both servi
 - **Security Evaluation Harness:** Three-arm comparison (no guard vs. LLM-judge guard vs. deterministic security gateway) with repeated trials.
 - **Static Replay Mode:** Offline/backend-free demonstration mode.
 
-## 8. Open Architectural Decisions
+## 9. Open Architectural Decisions
 
 The following implementation details are intentionally left open for Stage 1 design and approval:
 - Exact service ports, API versioning, and endpoint paths.
