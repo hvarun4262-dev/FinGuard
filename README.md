@@ -155,7 +155,7 @@ Implemented:
 - Pytest unit and integration test structure.
 - Local Docker-based PostgreSQL development environment.
 
-**Test status:** 86 tests passed in the reported Stage 1 test run.
+**Test status:** 86 tests passed in the Stage 1 test run.
 
 </details>
 
