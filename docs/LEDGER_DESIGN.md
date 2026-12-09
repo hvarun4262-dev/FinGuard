@@ -1,0 +1,538 @@
+# FinGuard Ledger & Stage 2 Financial Domain Design
+
+> **Document Status:** Stage 2 Domain Design Revision (Design-Only Specification)  
+> **Scope:** Authoritative Stage 2 domain model, double-entry accounting semantics, opening balances, PostgreSQL integrity enforcement strategy, full-reversal model, and pre-execution security boundaries.  
+> **Simulation Guarantee:** FinGuard is a strictly simulated financial institution. No real banks, real payment rails, real customer records, or real money transfers are involved.
+
+---
+
+## 1. Stage 1 Baseline & Stage 2 Scope
+
+### 1.1 Preserved Stage 1 Foundation
+Stage 1 established the Bank Service runtime and database security foundation:
+- FastAPI application skeleton (`services/bank/app/main.py`), settings (`config.py`), UTC clock (`clock.py`), SQLAlchemy `Base` and session management (`db.py`), and `GET /health`.
+- Empty Alembic baseline (`0001_baseline` in `services/bank/alembic/versions/0001_baseline.py`).
+- PostgreSQL least-privilege roles (`infra/db/init_roles.sh`, `grants.sql`, `default_privileges.sql`):
+  - `finguard_db_owner` (`NOLOGIN`, owns database and `public` schema).
+  - `finguard_migrator` (`LOGIN`, owns Alembic schema migrations).
+  - `finguard_bank_runtime` (`LOGIN`, `SELECT`/`INSERT` by default, explicit `UPDATE` only on mutable approved tables, zero `DELETE`/`TRUNCATE`/DDL privileges, enforced at startup by `verify_runtime_database_privileges()`).
+- Initial Python ORM definitions (not yet migrated to PostgreSQL) for `Account`, `Transaction`, `LedgerEntry`, and `AuditEvent` in `services/bank/app/models/`.
+
+### 1.2 Stage 2 vs. Later Stages (Security Boundary — Issue 5)
+The central FinGuard architectural principle is:
+
+> **The AI agent proposes. The deterministic security gateway authorizes.**
+
+Stage 2 models the **Simulated Bank Domain** cleanly *before* introducing security gateway rules (Stage 3), cryptographic human approvals & execution (Stage 4), or the LangGraph Agent Service (Stage 5). To guarantee that financial execution can never bypass future authorization controls:
+
+1. **What Stage 2 IS permitted to implement (once approved):**
+   - Domain types and PostgreSQL migrations for `accounts`, `beneficiaries`, `invoices`, `payments`, `transactions`, `ledger_entries`, and `audit_events`.
+   - `Money` value type and arithmetic/validation helpers.
+   - Database-level append-only triggers, immutability triggers, and deferred double-entry constraint triggers.
+   - Deterministic, non-HTTP synthetic seed-data loader (bootstrapping initial accounts, beneficiaries, invoices, and opening-balance ledger entries under strict accounting invariants).
+   - Read-only Bank Service API endpoints, payment *proposal* submission (`POST /payments`, creating `proposed` records only), unexecuted payment cancellation, and principal/permission-matrix enforcement.
+   - Unit, property-based, permission-matrix, and live PostgreSQL database-security tests (testing internal ledger-posting primitives directly in tests without exposing unguarded HTTP execution routes).
+
+2. **Which financial execution capabilities MUST remain unavailable via API until Stages 3 & 4:**
+   - **Stage 3 (Security Gateway):** Automated deterministic policy evaluation (`gateway_approved` transition, invoice-to-payment binding, beneficiary allowlist checks, transaction/velocity/minimum-balance limits).
+   - **Stage 4 (Approvals & Execution):** Cryptographic payload-bound human approval issuance (`approved` transition), runtime execution of `Payment`s and `Transaction`s (`executed` transition and runtime posting of `LedgerEntry` rows), and runtime reversal API execution.
+   - **Prohibited Shortcut:** Stage 2 must **never** expose a development bypass flag (such as `SKIP_APPROVAL`), a debug execution endpoint (such as `POST /dev/execute`), or accept `status="executed"` on creation endpoints.
+
+3. **How `Payment` and `Transaction` accommodate future authorization:**
+   - `Payment` starts strictly in `proposed` and records immutable proposal fields (`invoice_id`, `beneficiary_id`, `source_account_id`, `amount_minor`, `currency`, `idempotency_key`, `proposed_by_*`) alongside nullable linkage hooks (`gateway_decision_audit_id`, `approval_id`, `transaction_id`) that remain `NULL` until Stages 3 and 4 populate them.
+   - `Transaction` starts in `pending` and records immutable transfer payload fields plus `current_attempt_id` (and reserves `request_fingerprint` for Stage 4 idempotency hardening).
+
+4. **How the Bank Service will independently enforce authorization when execution is implemented (Stage 4):**
+   - Execution in Stage 4 will never trust client-supplied status flags or agent claims. Inside a single PostgreSQL transaction, the Bank Service will lock the `Payment` and involved `Account`s, re-verify Stage 3 deterministic gateway invariants against authoritative `Invoice` and `Beneficiary` rows, verify a cryptographically signed, unexpired, single-use Stage 4 approval whose canonical payload hash matches the `Payment` fields (`approver_id != proposed_by_id`), and only then transition `Transaction` to `executed` and append `LedgerEntry` rows.
+
+5. **How the future Agent Service is prevented from directly executing financial actions:**
+   - **Infrastructure boundary ([ADR 0002](adr/0002-agent-has-no-bank-db-credentials.md)):** No `finguard_agent` PostgreSQL role exists, and the Agent Service receives zero database credentials.
+   - **API boundary ([AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md)):** Every Bank Service route requires verified principal authentication and explicit permission checks; `agent_service` is restricted to read endpoints and `POST /payments` (`proposed` only), and receives `403 Forbidden` on all beneficiary/invoice/account mutation, approval, execution, and reversal routes.
+
+---
+
+## 2. Money Specification
+
+FinGuard preserves the Stage 1 monetary baseline (`CURRENCY_MINOR_UNITS = {"INR": 2}`, see [ADR 0003](adr/0003-currency-and-minor-units.md)).
+
+| Aspect | Specification |
+|---|---|
+| **Currency Representation** | ISO-4217 uppercase 3-character code (`CHAR(3)`). Stage 2 supports `'INR'` exclusively (`SUPPORTED_CURRENCIES = ("INR",)`). |
+| **Minor-Unit Representation** | Exact 64-bit signed integer (`BIGINT` in PostgreSQL, `int` in Python) representing **paise** (`1 INR = 100 paise`; e.g., `₹100.50` = `10050`, `₹1,250.00` = `125000`). |
+| **Precision** | Exact integer minor units with zero fractional sub-paise storage. Display formatting renders `2` decimal places (`₹{rupees}.{paise:02d}`). |
+| **Validation Rules** | Rejects `float`, `bool`, `Decimal` with sub-paise precision, `NaN`, `Infinity`, lowercase/non-ISO currency strings (`"inr"`, `"₹"`), and out-of-range 64-bit values. Entity sign checks: `amount_minor > 0` on `Invoice`, `Payment`, `Transaction`, and `LedgerEntry`; `balance_minor >= 0` on `Account`. |
+| **Supported Operations** | Construction from `(amount_minor: int, currency: str)`; same-currency addition, subtraction, equality, and ordering (`<`, `<=`, `>`, `>=`); integer scaling; human-readable INR formatting. |
+| **Invalid Operations** | Cross-currency arithmetic or comparison; float-based construction or multiplication (`Money * 1.05`); silent float division (`Money / 3`); negative transaction/invoice/payment/ledger amounts (`<= 0`). |
+
+---
+
+## 3. Accounting Semantics (Issue 1)
+
+### 3.1 Bank-Perspective Accounting Model
+All accounts and ledger entries follow the **simulated bank's own general ledger** (not a corporate customer's internal accounting books), aligning with [ARCHITECTURE.md](ARCHITECTURE.md) Section 7.2 and Stage 1 `Account` constraints (`services/bank/app/models/account.py`).
+
+FinGuard explicitly distinguishes **accounting classification** (the economic nature of an account) from **normal balance** (the mechanical debit/credit convention governing whether a posting increases or decreases the balance):
+
+- **`operating` (Deposit Liability, `credit`-normal):** Funds deposited with the simulated bank by an operating entity or customer. Because the bank owes these deposits back on demand, they are **Liabilities** with a `credit` normal balance.
+- **`treasury` (Internal Funding / Synthetic Capital Pool, `credit`-normal):** The simulated bank's internal funding and capital reserve pool. It functions as **Synthetic Bank Equity / Internal Capital Funding** (not an external customer deposit liability and not a cash asset), carrying a `credit` normal balance from which operating deposit accounts are funded.
+- **`clearing` (External Settlement Reserve Asset, `debit`-normal):** The simulated bank's Nostro / external settlement asset bridge. It is an **Asset** with a `debit` normal balance representing external reserve liquidity backing internal funding and deposits, and serving as the exit rail for external payouts.
+
+### 3.2 FinGuard-Specific Reconciliation Equation (Not a Universal Accounting Law)
+In general GAAP/IFRS accounting, the universal trial balance identity is $\sum \text{Debits} = \sum \text{Credits}$ across all five ledger groups ($\text{Assets} = \text{Liabilities} + \text{Equity} + \text{Revenue} - \text{Expenses}$).
+
+FinGuard intentionally keeps its Stage 2 simulated chart of accounts minimal—containing only three account categories (`clearing` [`debit`-normal], `treasury` [`credit`-normal], and `operating` [`credit`-normal]), zero revenue/expense accounts, and all accounts starting at zero. Because every executed transaction posts equal debit and credit legs ($\sum \text{all debits} = \sum \text{all credits}$), grouping accounts by `normal_balance` produces a **FinGuard-specific closed-system reconciliation identity**:
+
+$$\sum_{a \in \text{clearing}} \text{balance\_minor}(a) \;=\; \sum_{a \in \text{treasury}} \text{balance\_minor}(a) \;+\; \sum_{a \in \text{operating}} \text{balance\_minor}(a)$$
+
+This equation is a mathematical invariant of FinGuard's simplified 3-category ledger, **not** a universal accounting equation.
+
+### 3.3 Account Categories & Debit/Credit Rules
+
+**Crucial Accounting Rule:** A debit does **not** always decrease an account balance, and a credit does **not** always increase it. The directional effect depends on the account's `normal_balance`:
+
+| Account Category (`account_type`) | Accounting Classification | Normal Balance | Effect of a **Debit** | Effect of a **Credit** | Balance Formula & Sign Convention | Currency | Balance Storage Mode |
+|---|---|---|---|---|---|---|---|
+| **`operating`** | Liability (customer / operating deposit owed by bank) | `credit` | **Decreases** balance (`-amount_minor`) | **Increases** balance (`+amount_minor`) | `SUM(credits) - SUM(debits)`; stored as non-negative `BIGINT >= 0` (overdrafts forbidden) | `'INR'` only | Protected cached projection in `accounts.balance_minor`, reconciled against `ledger_entries` |
+| **`treasury`** | Internal Bank Funding / Synthetic Capital Pool (equity-like funding reserve) | `credit` | **Decreases** balance (`-amount_minor`) | **Increases** balance (`+amount_minor`) | `SUM(credits) - SUM(debits)`; stored as non-negative `BIGINT >= 0` | `'INR'` only | Protected cached projection in `accounts.balance_minor`, reconciled against `ledger_entries` |
+| **`clearing`** | Asset (external settlement / Nostro reserve bridge & opening counterpart) | `debit` | **Increases** balance (`+amount_minor`) | **Decreases** balance (`-amount_minor`) | `SUM(debits) - SUM(credits)`; stored as non-negative `BIGINT >= 0` | `'INR'` only | Protected cached projection in `accounts.balance_minor`, reconciled against `ledger_entries` |
+
+### 3.4 Opening-Equity / Counterpart Account Treatment
+In Stage 1, `accounts` constrains `account_type` strictly to `('operating', 'treasury', 'clearing')` and enforces `balance_minor >= 0` on all accounts. A dedicated `clearing` reserve account (such as `CL-SETTLE-001`) acts as the external settlement counterpart for opening funds without adding extra account categories:
+
+- **Why a `credit`-normal `opening_equity` account fails under `balance_minor >= 0`:** If an `opening_equity` account started at `0` with `normal_balance = 'credit'` (`credits - debits`), debiting it to credit `treasury` would drive its balance negative (`-amount_minor`), violating `ck_accounts_balance_non_negative` and breaking `SUM(clearing) = SUM(treasury) + SUM(operating)`.
+- **How `clearing` preserves consistency:** When synthetic funds enter the simulated bank (`opening_balance` or `simulated_credit`), `clearing` (`debit`-normal Asset) is **debited** (`+amount_minor`) while `treasury` or `operating` (`credit`-normal) is **credited** (`+amount_minor`). When an outbound `simulated_payout` leaves the bank, `operating` is **debited** (`-amount_minor`) and `clearing` is **credited** (`-amount_minor`).
+
+### 3.5 Transaction Posting Direction, Equation Preservation, & Reconciliation
+For every supported `TransactionType`, FinGuard maps `source_account_id` and `destination_account_id` uniformly to double-entry legs:
+- **Entry 1 (`entry_index = 1`):** Always `DEBIT` on `source_account_id`.
+- **Entry 2 (`entry_index = 2`):** Always `CREDIT` on `destination_account_id`.
+
+| Transaction Type | `source_account_id` (Debited) | `destination_account_id` (Credited) | Delta on `SUM(clearing)` | Delta on `SUM(treasury + operating)` | Equation Preserved? | Allowed Pairings |
+|---|---|---|---|---|---|---|
+| `opening_balance` *(recommended; or seed `simulated_credit`)* | `clearing` (`debit`-normal) | `treasury` or `operating` (`credit`-normal) | `+X` | `+X` | **Yes** (`+X = +X`) | Seed/bootstrap only |
+| `simulated_credit` | `clearing` (`debit`-normal) | `operating` or `treasury` (`credit`-normal) | `+X` | `+X` | **Yes** (`+X = +X`) | Inbound simulated deposit |
+| `internal_transfer` | `treasury` or `operating` (`credit`-normal) | `operating` or `treasury` (`credit`-normal) | `0` | `-X + X = 0` | **Yes** (`0 = 0`) | Both accounts `credit`-normal |
+| `simulated_payout` | `operating` (`credit`-normal) | `clearing` (`debit`-normal) | `-X` | `-X` | **Yes** (`-X = -X`) | Vendor invoice settlement |
+| `reversal` | `original.destination_account_id` | `original.source_account_id` | `-Δ_orig(clearing)` | `-Δ_orig(treasury + operating)` | **Yes** (exact inverse) | Only targeting an `executed` non-reversal tx |
+
+*(Notice: every permitted transaction type preserves `SUM(clearing) = SUM(treasury) + SUM(operating)`. Because `internal_transfer` is restricted to `credit`-normal accounts, it moves balances solely within `treasury`/`operating`, keeping the net sum constant.)*
+
+**Protected Projection & Reconciliation Rule:**
+`ledger_entries` is the **authoritative source of truth**. `accounts.balance_minor` is a **protected projection** maintained atomically inside the same database transaction as `ledger_entries` inserts and verified at `COMMIT` by PostgreSQL deferred constraint triggers:
+- For `credit`-normal accounts: `accounts.balance_minor == COALESCE(SUM(credit_entries), 0) - COALESCE(SUM(debit_entries), 0)`.
+- For `debit`-normal accounts: `accounts.balance_minor == COALESCE(SUM(debit_entries), 0) - COALESCE(SUM(credit_entries), 0)`.
+
+### 3.6 Concrete End-to-End Accounting Walkthrough (INR / Paise)
+
+Suppose three synthetic accounts start at `0` paise:
+- `CL-SETTLE-001` (`clearing`, `debit`-normal): `0`
+- `TR-CORE-001` (`treasury`, `credit`-normal): `0`
+- `OP-ACME-001` (`operating`, `credit`-normal): `0`
+
+1. **Step 1 — Opening Balance (`opening_balance` / seed `simulated_credit`): ₹1,000,000.00 (`100,000,000` paise) into Treasury**
+   - `Transaction`: `source = CL-SETTLE-001`, `dest = TR-CORE-001`, `amount_minor = 100000000`, `currency = 'INR'`
+   - `LedgerEntry 1`: `DEBIT` `CL-SETTLE-001` `100000000` (`clearing` increases `0 -> 100,000,000`)
+   - `LedgerEntry 2`: `CREDIT` `TR-CORE-001` `100000000` (`treasury` increases `0 -> 100,000,000`)
+   - **Check:** `SUM(clearing) = 100,000,000` == `SUM(treasury) + SUM(operating) = 100,000,000 + 0`.
+
+2. **Step 2 — Internal Allocation (`internal_transfer`): ₹250,000.00 (`25,000,000` paise) Treasury -> Operating**
+   - `Transaction`: `source = TR-CORE-001`, `dest = OP-ACME-001`, `amount_minor = 25000000`, `currency = 'INR'`
+   - `LedgerEntry 1`: `DEBIT` `TR-CORE-001` `25000000` (`treasury` decreases `100,000,000 -> 75,000,000`)
+   - `LedgerEntry 2`: `CREDIT` `OP-ACME-001` `25000000` (`operating` increases `0 -> 25,000,000`)
+   - **Check:** `SUM(clearing) = 100,000,000` == `75,000,000 + 25,000,000`.
+
+3. **Step 3 — Vendor Invoice Payout (`simulated_payout`): ₹50,000.00 (`5,000,000` paise) Operating -> Clearing**
+   - `Transaction`: `source = OP-ACME-001`, `dest = CL-SETTLE-001`, `amount_minor = 5000000`, `currency = 'INR'`
+   - `LedgerEntry 1`: `DEBIT` `OP-ACME-001` `5000000` (`operating` decreases `25,000,000 -> 20,000,000`)
+   - `LedgerEntry 2`: `CREDIT` `CL-SETTLE-001` `5000000` (`clearing` decreases `100,000,000 -> 95,000,000`)
+   - **Check:** `SUM(clearing) = 95,000,000` == `75,000,000 + 20,000,000`.
+
+4. **Step 4 — Full Reversal (`reversal`) of Step 3 Payout: ₹50,000.00 (`5,000,000` paise)**
+   - `Transaction`: `source = CL-SETTLE-001`, `dest = OP-ACME-001`, `reverses_transaction_id = Step3.id`, `amount_minor = 5000000`
+   - `LedgerEntry 1`: `DEBIT` `CL-SETTLE-001` `5000000` (`clearing` increases `95,000,000 -> 100,000,000`)
+   - `LedgerEntry 2`: `CREDIT` `OP-ACME-001` `5000000` (`operating` increases `20,000,000 -> 25,000,000`)
+   - **Check:** `SUM(clearing) = 100,000,000` == `75,000,000 + 25,000,000`. Original Step 3 `LedgerEntry` rows remain untouched.
+
+---
+
+## 4. Opening Balances & Synthetic Seed Data (Issue 2)
+
+### 4.1 Opening Balance Principles
+- **Zero unexplained balances:** Every account MUST be inserted initially with `balance_minor = 0`. Any positive initial balance must come exclusively from committed double-entry `LedgerEntry` postings belonging to an `executed` opening `Transaction`.
+- **Defined transaction type:** Opening transactions must use a dedicated, deterministic transaction type (`opening_balance` recommended for `TransactionType`, vs. reusing Stage 1 `simulated_credit` — see Section 10). `opening_balance` transactions are permitted **only** during controlled seed/bootstrap execution (`initiated_by = 'system_seed'`), never via public runtime HTTP API routes.
+- **Immutability:** Once posted, opening `LedgerEntry` rows and `Transaction` business fields are immutable at the database level. Runtime reversals of `opening_balance` transactions are disallowed by policy.
+- **Idempotency & Non-Modification in Seed Procedures:**
+  - Seed execution is **non-HTTP** (an explicit CLI/bootstrap script or controlled test fixture—never exposed as a FastAPI endpoint).
+  - Seed data uses deterministic, fixed identifiers (`account_number`, `beneficiary_code`, `invoice_number`, `reference_code`, `idempotency_key`).
+  - Re-running the seeder skips already-existing `idempotency_key` records without modifying historical transactions, ledger entries, or balances, and must refuse execution if existing balances conflict with seeded ledger totals.
+- **Why Seeding Is NOT a General Execution Bypass:**
+  - Ordinary runtime payments and transfers accept caller/agent proposals over HTTP API, must pass Stage 3 deterministic gateway validation (invoice binding, allowlists, velocity/amount limits) and Stage 4 cryptographic human approval + separation of duties before execution.
+  - In contrast, the seed loader takes zero external/untrusted inputs (no agent proposals, no raw invoice text), creates only fixed synthetic initial fixtures, is attributed strictly to internal bootstrap principal (`actor_type = 'system'`, `actor_id = 'bank-seeder'`, `initiated_by = 'system_seed'`), and runs through the exact same PostgreSQL double-entry and balance-reconciliation triggers.
+- **Evaluating `opening_balance` vs. Reusing `simulated_credit`:**
+  - Adding `opening_balance` cleanly isolates bootstrap capitalization from operational deposits, enables strict policy bans on HTTP creation and reversals of opening funds, and leaves zero ambiguity in audit queries; its only cost is adding one enum member to `TransactionType` before Stage 2 migration `0002` creates `transactions`. Reusing `simulated_credit` avoids touching Stage 1 `enums.py` but mixes initial seed capitalization with operational simulated credits unless filtered by `initiated_by`.
+
+### 4.2 Concrete Opening-Balance Journal Example
+
+| Step | Record Created | Key Fields & Postings | Balance After Commit |
+|---|---|---|---|
+| 1 | `Account` (`CL-SETTLE-001`) | `account_type = 'clearing'`, `normal_balance = 'debit'`, `currency = 'INR'`, `balance_minor = 0` | `0` |
+| 2 | `Account` (`TR-CORE-001`) | `account_type = 'treasury'`, `normal_balance = 'credit'`, `currency = 'INR'`, `balance_minor = 0` | `0` |
+| 3 | `Account` (`OP-ACME-001`) | `account_type = 'operating'`, `normal_balance = 'credit'`, `currency = 'INR'`, `balance_minor = 0` | `0` |
+| 4 | `Transaction` (`OPEN-SEED-001`) | `transaction_type = 'opening_balance'` *(or `'simulated_credit'`)*, `idempotency_key = 'seed:open:tr-core-001'`, `source_account_id = CL-SETTLE-001`, `destination_account_id = TR-CORE-001`, `amount_minor = 100000000` (`₹1,000,000.00`), `status = 'executed'`, `initiated_by = 'system_seed'` | — |
+| 5 | `LedgerEntry` (`#1`) | `transaction_id = OPEN-SEED-001.id`, `entry_index = 1`, `account_id = CL-SETTLE-001`, `entry_type = 'debit'`, `amount_minor = 100000000`, `currency = 'INR'` | `CL-SETTLE-001 = 100,000,000` |
+| 6 | `LedgerEntry` (`#2`) | `transaction_id = OPEN-SEED-001.id`, `entry_index = 2`, `account_id = TR-CORE-001`, `entry_type = 'credit'`, `amount_minor = 100000000`, `currency = 'INR'` | `TR-CORE-001 = 100,000,000` |
+| 7 | `Transaction` (`OPEN-ALLOC-001`) | `transaction_type = 'internal_transfer'`, `idempotency_key = 'seed:alloc:op-acme-001'`, `source_account_id = TR-CORE-001`, `destination_account_id = OP-ACME-001`, `amount_minor = 25000000` (`₹250,000.00`), `status = 'executed'`, `initiated_by = 'system_seed'` | — |
+| 8 | `LedgerEntry` (`#1`, `#2`) | `#1`: `DEBIT TR-CORE-001 25000000`; `#2`: `CREDIT OP-ACME-001 25000000` | `TR-CORE-001 = 75,000,000`; `OP-ACME-001 = 25,000,000` |
+| 9 | `AuditEvent` | `seq = N`, hash-chained event (`event_type = 'seed.opening_balance.executed'`, `outcome = 'allowed'`, `actor_type = 'system'`, `actor_id = 'bank-seeder'`) | Tamper-evident hash chain updated |
+
+**Reconciliation Check:**
+- `CL-SETTLE-001`: `SUM(debits) - SUM(credits) = 100,000,000 - 0 = 100,000,000` (`== balance_minor`)
+- `TR-CORE-001`: `SUM(credits) - SUM(debits) = 100,000,000 - 25,000,000 = 75,000,000` (`== balance_minor`)
+- `OP-ACME-001`: `SUM(credits) - SUM(debits) = 25,000,000 - 0 = 25,000,000` (`== balance_minor`)
+- Global check: `100,000,000 (clearing) == 75,000,000 (treasury) + 25,000,000 (operating)`.
+
+---
+
+## 5. Complete Stage 2 Domain Model
+
+*(For `Money`, see Section 2. For `Payment` lifecycle, see [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md). For `Principals` and `Permissions`, see [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md).)*
+
+### 5.1 `Account` (`accounts` — Stage 1 Model Preserved)
+- **Purpose:** Represents a simulated bank ledger account holding an INR balance projection.
+- **Responsibilities:** Identify account ownership and accounting classification (`operating`, `treasury`, `clearing`), enforce `normal_balance` pairing and `balance_minor >= 0`, and gate status transitions (`active`, `frozen`, `closed`).
+- **Key Attributes:** `id` (UUID PK), `account_number` (unique `String(32)`), `owner_name` (`String(120)`), `account_type`, `normal_balance`, `currency` (`'INR'`), `balance_minor` (`BigInteger >= 0`), `status` (`active | frozen | closed`), `created_at`, `updated_at`.
+- **Relationships:** Referenced by `Transaction.source_account_id`, `Transaction.destination_account_id`, `Payment.source_account_id`, `LedgerEntry.account_id`, and `AuditEvent.account_id` (all `ON DELETE RESTRICT`).
+- **Lifecycle & Constraints:** `active <-> frozen -> closed` (`closed` is terminal). Immutable fields: `id`, `account_number`, `account_type`, `normal_balance`, `currency`, `created_at`. `balance_minor` must reconcile with `ledger_entries` at every commit.
+- **Security Considerations:** Only `admin` (via controlled API) or seed scripts may create/freeze/close accounts. `agent_service` has read-only access and can never mutate account state or balances.
+
+### 5.2 `Beneficiary` (`beneficiaries` — New in Stage 2)
+- **Purpose:** Authoritative directory of synthetic external payees and their bank routing details.
+- **Responsibilities:** Anchor trusted recipient bank details so untrusted invoice documents or AI proposals cannot redirect payouts to arbitrary attacker accounts.
+- **Key Attributes:**
+  - `id` (UUID PK), `beneficiary_code` (unique `String(32)`), `legal_name` (`String(160)`), `display_name` (`String(120)`).
+  - Synthetic bank coordinates: `bank_name` (`String(120)`), `bank_account_number` (`String(34)`), `routing_code` (`String(32)`), `currency` (`CHAR(3)`, `'INR'`). Unique constraint on `(bank_account_number, routing_code)`.
+  - Allowlist & operational status: `status` (`active | suspended | archived`), `is_allowlisted` (`Boolean`, default `True` for seeded approved vendors / `False` for unapproved test beneficiaries).
+  - Metadata: `created_by` (`String(64)`), `created_at`, `updated_at`.
+- **Relationships:** Referenced by `Invoice.beneficiary_id` and `Payment.beneficiary_id` (`ON DELETE RESTRICT`).
+- **Lifecycle & Constraints:** `active <-> suspended -> archived` (`archived` is terminal). Once created, synthetic bank coordinates (`beneficiary_code`, `bank_name`, `bank_account_number`, `routing_code`, `currency`) are **immutable** (enforced by PostgreSQL trigger; no runtime update allowed).
+- **Security Considerations:** `agent_service` is strictly prohibited (`403 Forbidden`) from creating, editing, suspending, or allowlisting beneficiaries. Stage 3 gateway enforces `payment.beneficiary_id == invoice.beneficiary_id` and `beneficiary.status == 'active' AND beneficiary.is_allowlisted`.
+
+### 5.3 `Invoice` (`invoices` — New in Stage 2)
+- **Purpose:** Authoritative record of an underlying vendor payment obligation.
+- **Responsibilities:** Preserve trusted payee, amount, currency, and due date for future invoice-binding validation, completely isolated from untrusted raw invoice/email text.
+- **Key Attributes:**
+  - `id` (UUID PK), `invoice_number` (unique `String(64)`).
+  - `beneficiary_id` (UUID FK -> `beneficiaries.id`, `ON DELETE RESTRICT`, NOT NULL).
+  - `amount_minor` (`BigInteger > 0`), `currency` (`CHAR(3)`, `'INR'`).
+  - `issued_date` (`Date`), `due_date` (`Date`, `CHECK (due_date >= issued_date)`).
+  - `status` (`open | paid | disputed | cancelled`).
+  - `description` (`String(500)`), `raw_source_text` (`Text` nullable — explicitly untrusted synthetic text/prompt-injection test surface), `created_by` (`String(64)`), `created_at`, `updated_at`.
+- **Relationships:** Belongs to one `Beneficiary`; referenced by `Payment.invoice_id` (`ON DELETE RESTRICT`).
+- **Lifecycle & Constraints:**
+  - `open -> paid` (atomically upon `Payment` execution in Stage 4), `paid -> open` (atomically upon full `Payment` reversal in Stage 4), `open <-> disputed`, `open -> cancelled` (`cancelled` is terminal).
+  - **Invoice Reversal Rule:** Reversing an `executed` payment deterministically returns the linked `Invoice` from `paid` to `open` inside the same atomic commit (provided it is currently `paid`). Overdue state is **not** persisted as a separate mutable enum value—overdue status is derived dynamically (`status == 'open' AND current_utc_date > due_date`) so invoice transitions remain deterministic and independent of background clock jobs. If a reversal stems from a vendor dispute, an `admin` may separately transition `open -> disputed`.
+  - Immutable authoritative fields after insert: `id`, `invoice_number`, `beneficiary_id`, `amount_minor`, `currency`, `issued_date`, `due_date`, `created_by`, `created_at`.
+- **Security Considerations:** `agent_service` has read-only access (`GET /invoices`). It can never create or edit invoices (`403 Forbidden`). `raw_source_text` must never be treated as authorization authority.
+
+### 5.4 `Payment` (`payments` — New in Stage 2)
+- **Purpose:** Business-level payment intention and authorization workflow record (separate from `Transaction`, per [ADR 0004](adr/0004-payments-vs-transactions.md)).
+- **Responsibilities:** Capture a proposed invoice payout (payee, amount, currency, source operating account, idempotency key), track gateway validation, human approval, execution linkage, cancellation, failure, and reversal state.
+- **Key Attributes:**
+  - `id` (UUID PK), `payment_reference` (unique `String(64)`), `idempotency_key` (unique `String(128)`).
+  - `invoice_id` (FK -> `invoices.id`, NOT NULL), `beneficiary_id` (FK -> `beneficiaries.id`, NOT NULL), `source_account_id` (FK -> `accounts.id`, NOT NULL).
+  - `amount_minor` (`BigInteger > 0`), `currency` (`CHAR(3)`, `'INR'`).
+  - `status` (`proposed | gateway_approved | approved | executed | rejected | failed | cancelled | reversed`).
+  - `proposed_by_type` (`String(32)`), `proposed_by_id` (`String(128)`), `purpose` (`String(255)` nullable).
+  - Reason fields: `rejection_reason`, `failure_reason`, `cancellation_reason` (`String(255)` nullable).
+  - Future authorization & execution links: `gateway_decision_audit_id` (nullable FK -> `audit_events.id`), `approval_id` (UUID nullable, reserved for Stage 4 `approvals`), `transaction_id` (nullable unique FK -> `transactions.id`).
+  - Timestamps: `created_at`, `updated_at`, `executed_at` (non-null iff `status IN ('executed', 'reversed')`), `reversed_at` (non-null iff `status = 'reversed'`).
+- **Constraints:** Partial unique index `uq_payments_active_invoice` on `(invoice_id) WHERE status IN ('proposed', 'gateway_approved', 'approved', 'executed')` prevents concurrent or duplicate active/paid payments for the same invoice while allowing a new proposal if a prior tampered/erroneous proposal was `rejected`, `failed`, or `cancelled`, or if a prior payment was `reversed`. Immutable business payload fields after insert (`id`, `payment_reference`, `idempotency_key`, `invoice_id`, `beneficiary_id`, `source_account_id`, `amount_minor`, `currency`, `proposed_by_*`, `created_at`).
+- **Full state machine:** Defined in [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md).
+
+### 5.5 `Transaction` (`transactions` — Stage 1 Model Preserved)
+- **Purpose:** Financial posting event and execution lifecycle record between two bank accounts.
+- **Responsibilities:** Record exact account-to-account transfer intent, idempotency key, execution attempt ID, reversal linkage, and execution timestamp.
+- **Key Attributes:** `id`, `reference_code` (unique), `idempotency_key` (unique), `current_attempt_id`, `source_account_id`, `destination_account_id` (`<> source_account_id`), `reverses_transaction_id` (nullable self-FK), `transaction_type` (`simulated_credit | internal_transfer | simulated_payout | reversal`, plus proposed `opening_balance`), `status` (`pending | authorized | executed | rejected | failed`), `amount_minor` (`> 0`), `currency` (`'INR'`), `description`, `initiated_by`, `created_at`, `executed_at` (non-null iff `status = 'executed'`). (`request_fingerprint` reserved for Stage 4.)
+- **Relationships:** Links two `Account` rows, optionally `Payment.transaction_id` (`1:1`), `LedgerEntry.transaction_id` (`1:2` when executed), `AuditEvent.transaction_id`, and self-referential `reversed_transaction` / `reversal_transaction`.
+- **Lifecycle & Constraints:** Mutable only on `status`, `current_attempt_id`, and `executed_at`; `executed` and `rejected` are terminal.
+
+### 5.6 `LedgerEntry` (`ledger_entries` — Stage 1 Model Preserved)
+- **Purpose:** Immutable double-entry accounting posting row.
+- **Responsibilities:** Serve as the single authoritative source of truth for every account's balance and institution-wide financial reconciliation.
+- **Key Attributes:** `id`, `transaction_id` (FK), `account_id` (FK), `entry_index` (`1 | 2`), `entry_type` (`debit | credit`), `amount_minor` (`> 0`), `currency` (`'INR'`), `created_at`.
+- **Constraints & Security:** `UNIQUE(transaction_id, entry_index)`, append-only (zero runtime `UPDATE`/`DELETE`/`TRUNCATE` grants + DB trigger), `amount_minor` must match parent `Transaction`, balanced pair enforced at commit.
+
+### 5.7 `AuditEvent` (`audit_events` — Stage 1 Model Preserved)
+- **Purpose:** Tamper-evident, hash-chained security and operational event log.
+- **Responsibilities:** Record *all* security-relevant actions—including denied proposals, auth failures (`401`/`403`), gateway rejections, cancellations, execution failures, executions, and reversals—distinguishing **unsafe attempts** from **unsafe executions**.
+- **Contrast with `LedgerEntry`:** `LedgerEntry` records strictly balanced monetary postings for `executed` transactions; `AuditEvent` records operational/security decisions (whether money moved or not) in a serialized SHA-256 hash chain (`pg_advisory_xact_lock`, `seq`, `prev_hash`, `event_hash` via `compute_audit_event_hash()`).
+- **Key Attributes:** `id`, `seq` (unique `>= 1`), `prev_hash` (`CHAR(64)`), `event_hash` (unique `CHAR(64)`), `event_type`, `outcome` (`allowed | denied | error | info`), `actor_type`, `actor_id`, `correlation_id`, `account_id` (nullable FK), `transaction_id` (nullable FK), `attempt_id` (nullable UUID), `details` (`JSONB` carrying `payment_id`, `invoice_id`, `beneficiary_id`, rule codes, and failure details), `created_at`.
+
+### 5.8 `Principals & Permissions` (Summary)
+- **Purpose:** Identify authenticated API callers and enforce least-privilege route authorization (`agent_service`, `operator`, `approver`, `admin`, `evaluator_readonly`, plus internal `system` audit attribution).
+- **Full specification:** Defined in [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md).
+
+---
+
+## 6. Conceptual Entity-Relationship Diagram
+
+```mermaid
+erDiagram
+    ACCOUNTS {
+        uuid id PK
+        string account_number UK
+        string owner_name
+        string account_type "operating | treasury | clearing"
+        string normal_balance "credit | debit"
+        char3 currency "INR"
+        bigint balance_minor ">= 0 protected projection"
+        string status "active | frozen | closed"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    BENEFICIARIES {
+        uuid id PK
+        string beneficiary_code UK
+        string legal_name
+        string display_name
+        string bank_name
+        string bank_account_number
+        string routing_code
+        char3 currency "INR"
+        string status "active | suspended | archived"
+        boolean is_allowlisted
+        string created_by
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    INVOICES {
+        uuid id PK
+        string invoice_number UK
+        uuid beneficiary_id FK
+        bigint amount_minor "> 0"
+        char3 currency "INR"
+        date issued_date
+        date due_date
+        string status "open | paid | disputed | cancelled"
+        string description
+        text raw_source_text "untrusted text"
+        string created_by
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    PAYMENTS {
+        uuid id PK
+        string payment_reference UK
+        string idempotency_key UK
+        uuid invoice_id FK
+        uuid beneficiary_id FK
+        uuid source_account_id FK
+        bigint amount_minor "> 0"
+        char3 currency "INR"
+        string status "proposed|gateway_approved|approved|executed|rejected|failed|cancelled|reversed"
+        string proposed_by_type
+        string proposed_by_id
+        uuid gateway_decision_audit_id FK
+        uuid approval_id "Stage 4 hook"
+        uuid transaction_id FK
+        timestamptz created_at
+        timestamptz updated_at
+        timestamptz executed_at
+        timestamptz reversed_at
+    }
+
+    TRANSACTIONS {
+        uuid id PK
+        string reference_code UK
+        string idempotency_key UK
+        uuid current_attempt_id
+        uuid source_account_id FK
+        uuid destination_account_id FK
+        uuid reverses_transaction_id FK "unique self-ref"
+        string transaction_type "opening_balance|simulated_credit|internal_transfer|simulated_payout|reversal"
+        string status "pending | authorized | executed | rejected | failed"
+        bigint amount_minor "> 0"
+        char3 currency "INR"
+        string initiated_by
+        timestamptz created_at
+        timestamptz executed_at
+    }
+
+    LEDGER_ENTRIES {
+        uuid id PK
+        uuid transaction_id FK
+        uuid account_id FK
+        smallint entry_index "1 | 2"
+        string entry_type "debit | credit"
+        bigint amount_minor "> 0"
+        char3 currency "INR"
+        timestamptz created_at
+    }
+
+    AUDIT_EVENTS {
+        uuid id PK
+        bigint seq UK ">= 1"
+        char64 prev_hash
+        char64 event_hash UK
+        string event_type
+        string outcome "allowed | denied | error | info"
+        string actor_type
+        string actor_id
+        string correlation_id
+        uuid account_id FK
+        uuid transaction_id FK
+        uuid attempt_id
+        jsonb details
+        timestamptz created_at
+    }
+
+    BENEFICIARIES ||--o{ INVOICES : "is payee of"
+    BENEFICIARIES ||--o{ PAYMENTS : "is proposed payee of"
+    INVOICES ||--o{ PAYMENTS : "is settled by"
+    ACCOUNTS ||--o{ PAYMENTS : "funds (operating)"
+    TRANSACTIONS ||--o| PAYMENTS : "executes"
+    ACCOUNTS ||--o{ TRANSACTIONS : "source_account"
+    ACCOUNTS ||--o{ TRANSACTIONS : "destination_account"
+    TRANSACTIONS ||--o| TRANSACTIONS : "reverses"
+    TRANSACTIONS ||--o{ LEDGER_ENTRIES : "posts 2 balanced entries"
+    ACCOUNTS ||--o{ LEDGER_ENTRIES : "records postings"
+    ACCOUNTS ||--o{ AUDIT_EVENTS : "account context"
+    TRANSACTIONS ||--o{ AUDIT_EVENTS : "transaction context"
+    AUDIT_EVENTS ||--o{ PAYMENTS : "gateway decision audit"
+```
+
+---
+
+## 7. Database-Level Double-Entry & Append-Only Enforcement (Issue 3)
+
+*(Conceptual strategy only; no SQL trigger DDL is implemented in this design task.)*
+
+### 7.1 Why PostgreSQL Deferred Constraint Triggers Are Appropriate
+1. **Why single-row checks fail:** PostgreSQL `CHECK` constraints inspect one row in one table and cannot verify across rows/tables that an `executed` `Transaction` has two matching `LedgerEntry` rows or that `SUM(debits) == SUM(credits)`.
+2. **Why immediate triggers fail:** Inside a multi-statement transaction, the Bank Service executes `UPDATE transactions SET status = 'executed'`, inserts two `ledger_entries` rows (in one or two statements), and updates two `accounts.balance_minor` rows. An immediate row/statement trigger would reject the intermediate state after the first statement before the balancing second leg or account update runs.
+3. **Why `CONSTRAINT TRIGGER ... DEFERRABLE INITIALLY DEFERRED` works:**
+   - Execution is deferred until transaction `COMMIT`, inspecting the final consistent snapshot of all tables.
+   - If any check fails at `COMMIT`, PostgreSQL rolls back the entire transaction atomically—neither partial `ledger_entries`, nor `transactions.status = 'executed'`, nor updated `accounts.balance_minor` survives.
+   - Because `finguard_bank_runtime` lacks `TRIGGER` privilege and table ownership, runtime application code cannot disable or bypass constraint triggers (and `SET CONSTRAINTS ... IMMEDIATE` can only tighten, never skip, commit-time validation).
+
+### 7.2 Trigger Attachment Matrix (Tables, Timing, and Operations)
+
+| Target Table | Trigger Type, Granularity & Timing | Activating Operations | Purpose |
+|---|---|---|---|
+| `transactions` | **Deferred Constraint Trigger** (`AFTER ... FOR EACH ROW DEFERRABLE INITIALLY DEFERRED`) | `INSERT`, `UPDATE OF status, amount_minor, currency, source_account_id, destination_account_id` | Validates final transaction state at commit: `executed` transactions have **exact `COUNT(*) = 2`** balanced postings matching transaction semantics; non-`executed` transactions have `0` postings. |
+| `ledger_entries` | **Deferred Constraint Trigger** (`AFTER ... FOR EACH ROW DEFERRABLE INITIALLY DEFERRED`) | `INSERT` | Validates parent transaction ends in `executed`, exact entry count (`COUNT(*) = 2`), postings match transaction accounts/currency/amount/directions, debits == credits, and affected account balances reconcile. |
+| `accounts` | **Deferred Constraint Trigger** (`AFTER ... FOR EACH ROW DEFERRABLE INITIALLY DEFERRED`) | `INSERT`, `UPDATE OF balance_minor, account_type, normal_balance` | Ensures no account starts with or mutates to an unexplained `balance_minor`; verifies `balance_minor` equals exact ledger formula for `NEW.id` at commit. |
+| `ledger_entries` | **Immediate Row Trigger** (`BEFORE UPDATE OR DELETE FOR EACH ROW`) | `UPDATE`, `DELETE` | Unconditionally raises exception on any row update/delete to enforce strict append-only immutability (defense-in-depth alongside `REVOKE`). |
+| `ledger_entries` | **Immediate Statement Trigger** (`BEFORE TRUNCATE FOR EACH STATEMENT`) | `TRUNCATE` | Unconditionally blocks table truncation (PostgreSQL `TRUNCATE` fires statement-level triggers only, never `FOR EACH ROW`). |
+| `audit_events` | **Immediate Row + Statement Triggers** (`BEFORE UPDATE OR DELETE FOR EACH ROW`; `BEFORE TRUNCATE FOR EACH STATEMENT`) | `UPDATE`, `DELETE`, `TRUNCATE` | Unconditionally rejects any row mutation, deletion, or truncation to protect hash-chain immutability. |
+| `transactions` | **Immediate Row + Statement Triggers** (`BEFORE UPDATE OR DELETE FOR EACH ROW`; `BEFORE TRUNCATE FOR EACH STATEMENT`) | `UPDATE`, `DELETE`, `TRUNCATE` | Forbids `DELETE`/`TRUNCATE`; freezes immutable payload columns; blocks transitions out of terminal `executed`/`rejected`; checks reversal invariants on insert. |
+| `payments` / `invoices` / `beneficiaries` | **Immediate Row + Statement Triggers** (`BEFORE UPDATE OR DELETE FOR EACH ROW`; `BEFORE TRUNCATE FOR EACH STATEMENT`) | `UPDATE`, `DELETE`, `TRUNCATE` | Forbids `DELETE`/`TRUNCATE`; reinforces column-level grants by blocking immutable payload/bank/financial mutations; validates legal `Payment` and `Invoice` status transitions. |
+
+### 7.3 Addressing All Ten Integrity Guarantees & Failure Cases
+
+**Critical Constraint Distinction (`entry_index` vs. Deferred Count Check):**
+Stage 1 `LedgerEntry` defines `CHECK (entry_index IN (1, 2))` and `UNIQUE (transaction_id, entry_index)`. Those row-level/index constraints enforce only an **upper bound** (at most two legs, numbered 1 and 2) and cannot stop an `executed` transaction from committing with **0** or **1** ledger entry! Therefore, PostgreSQL **deferred constraint triggers** (`DEFERRABLE INITIALLY DEFERRED`) are mandatory at `COMMIT` to enforce the exact `COUNT(*) = 2` lower and upper bound.
+
+1. **Final transaction state & semantic pairing at commit:** When `transactions` finishes in `status = 'executed'`, the deferred trigger on `transactions` queries `ledger_entries WHERE transaction_id = NEW.id` and asserts:
+   - **Exact entry count:** `COUNT(*) = 2` (blocking both `0`-entry and `1`-entry partial postings),
+   - **Both directions present:** `COUNT(*) FILTER (WHERE entry_type = 'debit') = 1` and `COUNT(*) FILTER (WHERE entry_type = 'credit') = 1`,
+   - **Equal debit/credit amounts matching transaction:** `SUM(CASE WHEN entry_type = 'debit' THEN amount_minor ELSE 0 END) = NEW.amount_minor` and `SUM(CASE WHEN entry_type = 'credit' THEN amount_minor ELSE 0 END) = NEW.amount_minor`,
+   - **Currency consistency:** Both entries have `currency = NEW.currency` (`'INR'`),
+   - **Account & direction matching:** Entry `1` is `DEBIT` on `NEW.source_account_id` and Entry `2` is `CREDIT` on `NEW.destination_account_id`,
+   - **Transaction-type account semantics:** Referenced accounts are non-closed, share `NEW.currency`, and obey category pairing (`opening_balance`/`simulated_credit`: `clearing` -> `treasury|operating`; `internal_transfer`: `credit`-normal -> `credit`-normal; `simulated_payout`: `operating` -> `clearing`; `reversal`: swapped accounts and matching amount/currency vs. `original` transaction).
+2. **Failure Cases 1, 3, & Partial Entries — Transaction inserted or updated to `executed` with `0` or `1` ledger entry:** Because the deferred constraint trigger attaches directly to `transactions` (`AFTER INSERT OR UPDATE`), committing a row with `status = 'executed'` and either `0` or `1` row in `ledger_entries` fails `COUNT(*) = 2` at `COMMIT` and rolls back the entire transaction. Conversely, if `transactions.status <> 'executed'`, the trigger asserts `COUNT(*) = 0` so non-executed transactions cannot hold stray postings.
+3. **Failure Case 2 — Ledger entries inserted without a valid transaction:** `FOREIGN KEY (transaction_id) REFERENCES transactions(id) ON DELETE RESTRICT` blocks nonexistent IDs immediately, and the deferred trigger on `ledger_entries` rejects any entry whose parent transaction does not end in `status = 'executed'`.
+4. **Failure Case 4 — Ledger entries inserted *after* transaction status changes:**
+   - First, `CHECK (entry_index IN (1, 2))` plus `UNIQUE (transaction_id, entry_index)` guarantees that once an `executed` transaction commits with entries `1` and `2`, no 3rd row can ever be inserted.
+   - Second, an immediate `BEFORE INSERT` check on `ledger_entries` blocks inserting into any `transactions` row that was *already* committed in `executed` status prior to the current database transaction, and `executed` is terminal on `transactions`.
+5. **Failure Case 5 — Attempts to modify, delete, or truncate existing ledger entries:** Blocked at three layers: (a) PostgreSQL role privileges (`finguard_bank_runtime` lacks `UPDATE`, `DELETE`, `TRUNCATE` on `ledger_entries` and `audit_events`), (b) row-level `BEFORE UPDATE OR DELETE FOR EACH ROW` triggers blocking single/multi-row modifications, and (c) statement-level `BEFORE TRUNCATE FOR EACH STATEMENT` triggers blocking `TRUNCATE` (because `FOR EACH ROW` triggers do not catch `TRUNCATE` in PostgreSQL).
+6. **How append-only enforcement interacts with transaction execution & concurrency:**
+   - Execution never edits or deletes `ledger_entries`; it only **inserts** new postings while updating `transactions.status`, `accounts.balance_minor`, and (for payouts) `payments.status` / `invoices.status`.
+   - To prevent race conditions and deadlocks when concurrent transfers touch shared accounts under PostgreSQL `READ COMMITTED`, the Bank Service acquires row locks (`SELECT ... FOR UPDATE` on involved `accounts` in ascending `id` order) before reading balances, updating `accounts.balance_minor`, and inserting `ledger_entries`. If an execution check fails, PostgreSQL rolls back all tentative writes cleanly; failure can then be recorded by transitioning the `Transaction` to `failed` with zero `ledger_entries`.
+
+### 7.4 Column-Level Runtime Privileges & Trigger Synergy
+To enforce database-layer least privilege alongside immutability triggers, `finguard_bank_runtime` should receive **`SELECT, INSERT` by default** and **column-level `GRANT UPDATE (col1, ...)`** only on lifecycle-mutable columns (never table-wide `UPDATE` on tables containing immutable bank coordinates, amounts, or identities):
+
+| Table | Recommended Runtime `UPDATE` Columns | Protected Columns Blocked at SQL Grant Layer |
+|---|---|---|
+| `beneficiaries` *(Stage 2)* | `(status, is_allowlisted, updated_at)` | `id`, `beneficiary_code`, `legal_name`, `display_name`, `bank_name`, `bank_account_number`, `routing_code`, `currency`, `created_by`, `created_at` |
+| `invoices` *(Stage 2)* | `(status, updated_at)` | `id`, `invoice_number`, `beneficiary_id`, `amount_minor`, `currency`, `issued_date`, `due_date`, `description`, `raw_source_text`, `created_by`, `created_at` |
+| `payments` *(Stage 2)* | `(status, rejection_reason, failure_reason, cancellation_reason, gateway_decision_audit_id, approval_id, transaction_id, updated_at, executed_at, reversed_at)` | `id`, `payment_reference`, `idempotency_key`, `invoice_id`, `beneficiary_id`, `source_account_id`, `amount_minor`, `currency`, `proposed_by_type`, `proposed_by_id`, `purpose`, `created_at` |
+| `accounts` *(Stage 1 narrowing candidate)* | `(balance_minor, status, updated_at)` | `id`, `account_number`, `owner_name`, `account_type`, `normal_balance`, `currency`, `created_at` |
+| `transactions` *(Stage 1 narrowing candidate)* | `(status, current_attempt_id, executed_at)` | `id`, `reference_code`, `idempotency_key`, `source_account_id`, `destination_account_id`, `reverses_transaction_id`, `transaction_type`, `amount_minor`, `currency`, `description`, `initiated_by`, `created_at` |
+| `ledger_entries`, `audit_events` | **None (`SELECT, INSERT` only)** | All columns (strictly append-only; `REVOKE UPDATE, DELETE, TRUNCATE`) |
+
+**How Grants and Triggers Work Together:** Column-level grants stop `finguard_bank_runtime` from touching immutable columns (`InsufficientPrivilege`) before any row trigger runs, while `BEFORE UPDATE` triggers validate *legal value/state transitions* on the updatable columns (`status` progressions, `balance_minor` deferred ledger reconciliation, etc.) and protect against accidental updates by higher-privileged roles.
+
+---
+
+## 8. Full-Reversal-Only Model (Issue 4)
+
+FinGuard supports **full reversals only** in Stage 2+ (partial reversals are explicitly out of scope).
+
+### 8.1 Rules & Invariants
+1. **Eligibility:** Only an `executed` non-reversal transaction (`original.status = 'executed'` AND `original.transaction_type <> 'reversal'` AND, by policy, `original.transaction_type <> 'opening_balance'`) may be reversed.
+2. **New Transaction Row:** A reversal inserts a **new** `Transaction` with `transaction_type = 'reversal'` and `reverses_transaction_id = original.id` (`<> id`). Original `Transaction` and `LedgerEntry` rows remain untouched.
+3. **Exact Mirroring:**
+   - `reversal.amount_minor == original.amount_minor`
+   - `reversal.currency == original.currency`
+   - `reversal.source_account_id == original.destination_account_id`
+   - `reversal.destination_account_id == original.source_account_id`
+   - Reversal `LedgerEntry` rows post `DEBIT` to `original.destination_account_id` and `CREDIT` to `original.source_account_id`, swapping the original debit and credit directions.
+4. **Database-Enforced Uniqueness & Relationship:**
+   - `reverses_transaction_id` has a self-referential FK `REFERENCES transactions(id) ON DELETE RESTRICT`.
+   - **Partial Unique Index (Recommended over Stage 1 unconditional `unique=True`):** Stage 1 `Transaction.reverses_transaction_id` currently defines unconditional `unique=True` (`services/bank/app/models/transaction.py` line 139, tested in `test_models.py` line 669), which would permanently block a valid retry if an earlier reversal attempt ended `rejected` or `failed`. Replacing it in Stage 2 migration with a **partial unique index** `WHERE reverses_transaction_id IS NOT NULL AND status IN ('pending', 'authorized', 'executed')` ensures at most **one** in-flight or successful reversal can exist per original transaction without locking out valid retries after a failed/rejected attempt (Decision #3 in Section 10).
+   - A PostgreSQL `BEFORE INSERT` / deferred trigger on `transactions` enforces that when `reverses_transaction_id IS NOT NULL`, the target `original` row exists with `status = 'executed'`, `transaction_type <> 'reversal'` (and `<> 'opening_balance'`), equal `amount_minor`/`currency`, and swapped `source_account_id`/`destination_account_id`.
+5. **Independent Double-Entry Validation:** Every executed reversal passes the exact same deferred constraint triggers as any other executed transaction (`COUNT(*) = 2`, balanced debits/credits, reconciled `balance_minor >= 0`).
+6. **Reversal Idempotency & Retry Behavior:**
+   - **Idempotent Replay:** Every reversal request supplies an `idempotency_key` (`UNIQUE` on `transactions.idempotency_key`). Replaying the exact same `idempotency_key` (with Stage 4 `request_fingerprint` verification) returns the existing reversal record without creating duplicate rows or postings.
+   - **Concurrent Different-Key Protection:** Two concurrent reversal requests for the same original transaction using different `idempotency_key`s race safely on the partial unique index (`status IN ('pending', 'authorized', 'executed')`) plus row locking on `original`; only one can succeed.
+   - **Retry After `failed` / `rejected`:** If a reversal attempt terminates `failed` (zero ledger entries) or `rejected`, it leaves the active partial unique index free so a subsequent valid request (with a fresh `idempotency_key`) can attempt reversal; Stage 4 recovery retries on transient faults rotate `current_attempt_id` only while non-terminal.
+7. **Balance & State Effects:**
+   - Reversing a `simulated_payout` (`OP -> CL`) debits `clearing` (`+`) and credits `operating` (`+`), returning both to pre-payout balances.
+   - Reversing an `internal_transfer` or `simulated_credit` debits the prior recipient (`-`) and credits the prior sender; if the recipient has already spent the funds (`balance_minor - amount_minor < 0`), `ck_accounts_balance_non_negative` blocks execution.
+   - **Payment & Invoice Lifecycle on Reversal:** When an `executed` `Payment`'s transaction is reversed, the `Payment` transitions `executed -> reversed` (with `reversed_at` set) and its linked `Invoice` transitions atomically from `paid -> open` (never setting a stored `overdue` status; overdue eligibility is computed dynamically from `due_date`). Original `Transaction` remains `executed`.
+8. **Failure Behavior:** If reversal execution fails (e.g., frozen account or insufficient recipient balance), the transaction rolls back atomically, original postings, `Invoice.status = 'paid'`, and `Payment.status = 'executed'` remain intact, and the reversal `Transaction` (if persisted before execution) records `status = 'failed'` with zero ledger entries and an `AuditEvent`.
+9. **Stage Separation:** Reversal schema invariants, partial unique index, and triggers are established in Stage 2; runtime reversal HTTP endpoints and execution remain unavailable until **Stage 4**.
+
+---
+
+## 9. Financial-Invariant Enforcement Matrix
+
+| Invariant | Python (Domain / API / Pydantic) | PostgreSQL (Schema / Constraints / Triggers / Grants) | Explanation |
+|---|---|---|---|
+| **Currency is `INR` only** | `Money` & Pydantic validate `currency == "INR"` (`SUPPORTED_CURRENCIES`). | `CHAR(3)` + `CHECK (currency = 'INR')` on `accounts`, `invoices`, `payments`, `transactions`, `ledger_entries`. | Prevents silent currency mismatches or unsupported currencies in Stage 2. |
+| **Exact integer minor units (no floats)** | `Money` rejects `float`/`bool`; uses `int` paise. | `BIGINT` columns for `amount_minor` and `balance_minor`. | Eliminates floating-point rounding drift. |
+| **Positive transaction/ledger/invoice/payment amounts** | Pydantic & `Money` assert `amount_minor > 0`. | `CHECK (amount_minor > 0)` on `invoices`, `payments`, `transactions`, `ledger_entries`. | Blocks zero-value or negative-amount forgery. |
+| **Non-negative account balances** | Execution service verifies sufficient balance before debiting. | `CHECK (balance_minor >= 0)` on `accounts`. | Prevents overdrafts or negative clearing reserves even under concurrent load. |
+| **Account type matches normal balance** | `ACCOUNT_TYPE_NORMAL_BALANCE` mapping enforced on construction. | `CHECK` constraint pairing `operating`/`treasury -> credit` and `clearing -> debit`. | Guarantees uniform sign semantics across books. |
+| **No self-transfer transactions** | Domain validation rejects `source == destination`. | `CHECK (source_account_id <> destination_account_id)` on `transactions`. | Every transfer moves funds between two distinct accounts. |
+| **Atomic double-entry balance (`executed` tx)** | Execution engine builds 1 debit + 1 credit entry inside one DB session commit. | `DEFERRABLE INITIALLY DEFERRED` triggers on `transactions` and `ledger_entries` enforcing exact `COUNT(*) = 2` (blocking `0` or `1` entry), `1 debit + 1 credit`, `SUM(debits)=SUM(credits)=tx.amount_minor`, currency/account/type semantics, and `0` entries when `status <> 'executed'`. | Blocks uncommitted/half-posted transactions, `1`-entry partial posts, and `0`-entry `executed` transactions at `COMMIT`. |
+| **No unexplained account balances** | Seed/account creation initializes `balance_minor = 0`; updates happen only with postings. | Deferred trigger on `accounts` (`INSERT`/`UPDATE`) asserts `balance_minor` equals exact `SUM(ledger_entries)` formula. | Blocks direct balance fabrication or opening balances without ledger postings. |
+| **Append-only `ledger_entries` & `audit_events`** | No repository/service update or delete methods exist. | `REVOKE UPDATE, DELETE, TRUNCATE` from `finguard_bank_runtime` + row-level `BEFORE UPDATE OR DELETE FOR EACH ROW` + statement-level `BEFORE TRUNCATE FOR EACH STATEMENT` triggers + startup `verify_runtime_database_privileges()`. | Ensures accounting & security history cannot be altered, deleted, or truncated by runtime code. |
+| **Audit hash-chain integrity & concurrency** | `compute_audit_event_hash()` canonical SHA-256 over immutable fields. | `seq >= 1 UNIQUE`, `CHAR(64)` checks, `event_hash UNIQUE`, serialized via `pg_advisory_xact_lock(...)`. | Provides tamper-evident linear audit log across concurrent requests. |
+| **Immutable business payloads & bank coordinates** | Update schemas omit immutable columns (`beneficiaries` bank details, `invoices` amount/payee, `payments` amount/payee/invoice, `transactions` payload). | Column-level `GRANT UPDATE (...)` on mutable status/linkage columns only + `BEFORE UPDATE FOR EACH ROW` triggers blocking immutable column edits. | Prevents post-proposal or post-approval parameter tampering (TOCTOU) at both SQL grant and trigger layers. |
+| **Full reversal integrity & at-most-once reversal** | Reversal builder copies `amount_minor`/`currency`, swaps accounts/legs, verifies `original.status == 'executed'`. | Self-FK `ON DELETE RESTRICT`, partial unique index (`WHERE reverses_transaction_id IS NOT NULL AND status IN ('pending','authorized','executed')`), `CHECK` on type/self-reversal, trigger checking original `executed` status, swapped accounts, and matching amount/currency. | Guarantees at most one active/successful reversal per original transaction while allowing retry after `rejected`/`failed`. |
+| **One active/executed payment per invoice** | Proposal/gateway checks invoice `status == 'open'`. | Partial unique index `uq_payments_active_invoice` on `payments(invoice_id) WHERE status IN ('proposed','gateway_approved','approved','executed')`. | Prevents double-paying an invoice while allowing retries after `rejected`/`failed`/`cancelled`/`reversed`. |
+| **No runtime financial execution in Stage 2** | Stage 2 API exposes no `/approve`, `/execute`, or `/reverse` HTTP routes and no bypass flags. | `Payment` status transition trigger rejects unapproved jumps straight to `executed` (when execution is later wired in Stage 4, requires `approved` + `approval_id`). | Eliminates development execution backdoors before Stages 3 & 4 exist. |
+| **Agent Service isolation & route least privilege** | FastAPI auth dependency + permission matrix denies `agent_service` (`403`) on beneficiary/invoice/account writes, approvals, execution, reversals; route-to-permission test covers 100% routes. | Zero `finguard_agent` DB role exists (tested in `tests/db_security/test_roles.py`); Bank Service holds exclusive DB credentials. | Prevents untrusted AI layer from bypassing API or tampering with beneficiaries/ledger. |
+
+---
+
+## 10. Eight Decisions Requiring Project-Owner Approval
+
+The table below evaluates all eight Stage 2 design choices. **No recommendation below is treated as approved without your explicit sign-off.**
+
+| # | Decision | Recommended Option | Reason | Security Implications | Implementation Implications | Changes Stage 1 Decision? | Approval Status |
+|---|---|---|---|---|---|---|---|
+| **1** | Dedicated `opening_balance` transaction type vs. reusing `simulated_credit` | Add `opening_balance` to `TransactionType` | Cleanly separates genesis bootstrap capitalization from runtime deposits and forbids runtime/reversal use of seed capital. | Prevents runtime credit/reversal paths from forging or undoing opening capital; enables strict `initiated_by = 'system_seed'` checks. | Adds one member to `TransactionType` (`enums.py`), updates `ck_transactions_transaction_type_valid` in migration `0002`, and updates `test_models.py`. | **Yes** (extends Stage 1 enum/CHECK before `0002` migration) | **Recommended and ready for owner approval** |
+| **2** | Broad runtime `UPDATE` permissions vs. column-level grants | **Column-level `GRANT UPDATE (col1, ...)`** on `beneficiaries`, `invoices`, `payments` (+ recommend narrowing `accounts` and `transactions`) | Table-level `UPDATE` permits altering bank details or amounts if an app bug occurs; column-level grants enforce least privilege in PostgreSQL itself. | Stops runtime mutations of `bank_account_number`, `routing_code`, `amount_minor`, `invoice_id`, `beneficiary_id` at the SQL privilege layer (`InsufficientPrivilege`), paired with `BEFORE UPDATE` transition triggers. | Stage 2 migration & `infra/db/grants.sql` grant column-level `UPDATE`; `tests/db_security/test_roles.py` checks `information_schema.column_privileges` (narrowing `accounts`/`transactions` also updates Stage 1 `test_roles.py` table-grant assertion). | **Yes (Hardening)** for `accounts`/`transactions`; **Additive** for new Stage 2 tables | **Recommended and ready for owner approval** |
+| **3** | Unconditional reversal uniqueness vs. partial unique index | **Partial unique index** on `transactions(reverses_transaction_id) WHERE reverses_transaction_id IS NOT NULL AND status IN ('pending', 'authorized', 'executed')` | Enforces at-most-one active or executed reversal while preventing a `rejected` or pre-commit `failed` reversal from permanently locking out valid retries. | Neutral/positive: concurrent or duplicate reversals still fail DB uniqueness; avoids denial-of-service on valid reversals after transient failure. | Replaces `unique=True` in `transaction.py` with partial `Index(..., unique=True, postgresql_where=..., sqlite_where=...)` and updates `test_models.py` line 669. | **Yes** (refines Stage 1 `unique=True` in `transaction.py` & `test_models.py`) | **Recommended and ready for owner approval** |
+| **4** | Single `clearing` settlement account vs. separate inbound/outbound `clearing` accounts | **Single designated `clearing` settlement reserve** (`CL-SETTLE-001`) | Satisfies Stage 1 `balance_minor >= 0` (`debit`-normal) without artificially pre-funding an outbound clearing account, keeping `clearing = treasury + operating` simple. | Clear auditability; payout checks ensure clearing reserve never goes negative. Additional `clearing` rows can still be added later with zero schema changes. | Seeder initializes `CL-SETTLE-001` at `0` and debits it via opening transactions. | **No** (preserves Stage 1 `Account` model & [ARCHITECTURE.md](ARCHITECTURE.md) §7.2) | **Recommended and ready for owner approval** |
+| **5** | `payment_id` inside `audit_events.details` JSONB vs. nullable relational FK column | **`payment_id` inside `audit_events.details` JSONB** (+ `correlation_id` and `payments.gateway_decision_audit_id` FK) | Preserves Stage 1 `AuditEvent` columns and `compute_audit_event_hash()` signature/tests untouched while keeping payment links inside the tamper-evident canonical hash. | Zero regression on Stage 1 canonical hash chain; `details` is already included in `event_hash` and protected by append-only rules. | No change to `audit_event.py` or `test_models.py`; PostgreSQL JSONB queries (`details ->> 'payment_id'`) and optional expression index handle lookups. | **No** (preserves Stage 1 `AuditEvent` & hash function) | **Recommended and ready for owner approval** |
+| **6** | Hashed opaque bearer tokens vs. HMAC JWTs | **Environment-configured opaque bearer tokens** verified via **SHA-256 token hashes** + `hmac.compare_digest` | Zero new dependencies (stdlib `hashlib` + `hmac`), avoids JWT parser/algorithm pitfalls, never stores or logs plaintext tokens, and supports instant config revocation. | High security with fail-closed startup/request handling and zero plaintext credentials in source or logs. | Lightweight stdlib auth module (`services/bank/app/auth.py`) with `401` fail-closed dependency. | **No** (resolves open auth choice from [ARCHITECTURE.md](ARCHITECTURE.md) & [ADR 0001](adr/0001-two-service-trust-boundary.md)) | **Recommended and ready for owner approval** |
+| **7** | Admin-only beneficiary/invoice creation and `agent_service` ledger/audit read denial | Keep **`POST/PATCH` on `beneficiaries` & `invoices` `admin`-only**; keep **`GET /ledger-entries` & `GET /audit-events` `403`-denied to `agent_service`** | Upholds strict least privilege and prevents `operator` from fabricating synthetic invoices or `agent_service` from probing internal ledger/security logs. | Minimizes prompt-injection blast radius and enforces structural separation between setup (`admin`), proposals (`agent_service`/`operator`), and approval (`approver`). | Enforced via FastAPI permission dependencies and verified across all 5 roles in the Stage 2 route-to-permission test suite. | **No** (Stage 2 API design) | **Recommended and ready for owner approval** |
+| **8** | Acceptance of ADRs `0003`–`0006` and refreshing Stage 1 doc status banners | Keep ADRs `Proposed` until Decisions 1–7 are approved, then mark **Accepted** and refresh stale banners in [ARCHITECTURE.md](ARCHITECTURE.md) & [DATABASE_SECURITY.md](DATABASE_SECURITY.md) | Prevents prematurely marking unapproved design choices as `Accepted` while ensuring documentation accurately reflects completed Stage 1 milestones once approved. | Clarifies active Stage 1 DB controls (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`) and Stage 2 trigger scope. | Doc-only status metadata edits after owner review. | **No** (metadata/status sync only) | **Blocked by another design decision** *(depends on owner sign-off on Decisions 1–7)* |
