@@ -12,6 +12,8 @@ Stage 2+.
 """
 
 from collections.abc import Generator
+from datetime import timedelta, timezone
+import itertools
 from typing import Any
 import uuid
 
@@ -29,6 +31,7 @@ from app.db import Base, create_db_engine, create_session_factory
 from app.models import (
     ACCOUNT_TYPE_NORMAL_BALANCE,
     CURRENCY_MINOR_UNITS,
+    GENESIS_AUDIT_PREV_HASH,
     Account,
     AccountStatus,
     AccountType,
@@ -40,6 +43,7 @@ from app.models import (
     Transaction,
     TransactionStatus,
     TransactionType,
+    compute_audit_event_hash,
 )
 
 
@@ -92,7 +96,7 @@ def _make_account(**overrides: Any) -> Account:
         "owner_name": f"Owner {suffix}",
         "account_type": account_type,
         "normal_balance": default_normal_balance,
-        "currency": "USD",
+        "currency": "INR",
         "status": AccountStatus.ACTIVE.value,
     }
     fields.update(overrides)
@@ -113,7 +117,7 @@ def _make_transaction(
         "destination_account_id": destination_account_id,
         "transaction_type": TransactionType.INTERNAL_TRANSFER.value,
         "amount_minor": 1000,
-        "currency": "USD",
+        "currency": "INR",
         "description": "Synthetic test transfer",
         "initiated_by": "operator-1",
     }
@@ -133,21 +137,54 @@ def _make_ledger_entry(
         "entry_index": 1,
         "entry_type": LedgerEntryType.DEBIT.value,
         "amount_minor": 1000,
-        "currency": "USD",
+        "currency": "INR",
     }
     fields.update(overrides)
     return LedgerEntry(**fields)
 
 
+_AUDIT_SEQ_COUNTER = itertools.count(1)
+
+
 def _make_audit_event(**overrides: Any) -> AuditEvent:
-    """Build a valid synthetic AuditEvent with customizable fields."""
+    """Build a valid synthetic AuditEvent with hash-chain fields populated."""
+    seq = overrides.get("seq", next(_AUDIT_SEQ_COUNTER))
+    prev_hash = overrides.get("prev_hash", GENESIS_AUDIT_PREV_HASH)
+    created_at = overrides.get("created_at", utc_now())
     fields: dict[str, Any] = {
+        "seq": seq,
+        "prev_hash": prev_hash,
         "event_type": "transaction.proposed",
         "outcome": AuditOutcome.INFO.value,
         "actor_type": "system",
         "actor_id": "bank-service",
+        "correlation_id": None,
+        "account_id": None,
+        "transaction_id": None,
+        "attempt_id": None,
+        "created_at": created_at,
     }
     fields.update(overrides)
+    if "event_hash" not in fields:
+        details_for_hash = fields.get("details")
+        fields["event_hash"] = compute_audit_event_hash(
+            seq=fields["seq"] if isinstance(fields["seq"], int) and fields["seq"] >= 1 else 1,
+            prev_hash=(
+                fields["prev_hash"]
+                if isinstance(fields["prev_hash"], str) and len(fields["prev_hash"]) == 64
+                else GENESIS_AUDIT_PREV_HASH
+            ),
+            event_type=str(fields["event_type"] or "invalid"),
+            outcome=str(fields["outcome"] or "info"),
+            actor_type=str(fields["actor_type"] or "system"),
+            actor_id=str(fields["actor_id"] or "bank-service"),
+            correlation_id=fields["correlation_id"],
+            account_id=fields["account_id"],
+            transaction_id=fields["transaction_id"],
+            attempt_id=fields["attempt_id"],
+            details=details_for_hash if isinstance(details_for_hash, dict) else {},
+            created_at=created_at,
+        )
     return AuditEvent(**fields)
 
 
@@ -161,7 +198,7 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
     for model in (Account, Transaction, LedgerEntry, AuditEvent):
         assert model.metadata is Base.metadata
 
-    assert CURRENCY_MINOR_UNITS == {"USD": 2}
+    assert CURRENCY_MINOR_UNITS == {"INR": 2}
     # request_fingerprint is explicitly deferred until Domain Stage 4.
     assert not hasattr(Transaction, "request_fingerprint")
     assert "request_fingerprint" not in Transaction.__table__.columns
@@ -190,6 +227,7 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "SMALLINT" in ledger_pg
     assert "ON DELETE RESTRICT" in ledger_pg
     assert "JSONB" in audit_pg
+    assert "CHAR(64)" in audit_pg
     assert "ON DELETE RESTRICT" in audit_pg
     assert "JSONB" not in audit_sqlite
     assert "JSON" in audit_sqlite
@@ -303,10 +341,10 @@ def test_account_rejects_invalid_type_or_mismatched_normal_balance(
     db_session.rollback()
 
 
-def test_account_rejects_invalid_status_and_negative_balance_and_non_usd(
+def test_account_rejects_invalid_status_and_negative_balance_and_non_inr(
     db_session: Session,
 ) -> None:
-    """Account CHECK constraints enforce active/frozen/closed, >= 0 balance, and USD."""
+    """Account CHECK constraints enforce active/frozen/closed, >= 0 balance, and INR."""
     bad_status = _make_account(status="pending")
     db_session.add(bad_status)
     with pytest.raises(IntegrityError):
@@ -319,7 +357,7 @@ def test_account_rejects_invalid_status_and_negative_balance_and_non_usd(
         db_session.flush()
     db_session.rollback()
 
-    for bad_currency in ("EUR", "GBP", "US", "usd"):
+    for bad_currency in ("USD", "EUR", "GBP", "IN", "inr", "₹"):
         bad_ccy_account = _make_account(currency=bad_currency)
         db_session.add(bad_ccy_account)
         with pytest.raises(IntegrityError):
@@ -468,8 +506,10 @@ def test_transaction_rejects_invalid_type_status_amount_currency_and_same_accoun
         {"status": "cancelled"},
         {"amount_minor": 0},
         {"amount_minor": -500},
+        {"currency": "USD"},
         {"currency": "EUR"},
-        {"currency": "US"},
+        {"currency": "IN"},
+        {"currency": "₹"},
         {"source_account_id": src.id, "destination_account_id": src.id},
         {"reference_code": "   "},
         {"idempotency_key": ""},
@@ -710,7 +750,9 @@ def test_ledger_entry_constraints_uniqueness_and_relationships(
         {"entry_type": "memo"},
         {"amount_minor": 0},
         {"amount_minor": -100},
+        {"currency": "USD"},
         {"currency": "EUR"},
+        {"currency": "₹"},
         {"transaction_id": None},
         {"account_id": None},
         {"entry_index": None},
@@ -795,6 +837,13 @@ def test_audit_event_constraints_and_isolated_json_defaults(
         {"event_type": "   "},
         {"actor_type": "   "},
         {"actor_id": ""},
+        {"seq": 0},
+        {"seq": -1},
+        {"prev_hash": "short"},
+        {"event_hash": "short"},
+        {"seq": None},
+        {"prev_hash": None},
+        {"event_hash": None},
         {"event_type": None},
         {"outcome": None},
         {"actor_type": None},
@@ -813,6 +862,92 @@ def test_audit_event_constraints_and_isolated_json_defaults(
             pytest.fail(
                 f"Expected IntegrityError for invalid AuditEvent case: {overrides!r}"
             )
+
+
+def test_audit_event_hash_chain_constraints_and_canonical_hashing(
+    db_session: Session,
+) -> None:
+    """AuditEvent hash-chain fields enforce uniqueness and deterministic SHA-256."""
+    ts_utc = utc_now()
+    ts_ist = ts_utc.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    acct_id = uuid.uuid4()
+
+    hash_a = compute_audit_event_hash(
+        seq=1,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_type="gateway.allowed",
+        outcome="allowed",
+        actor_type="gateway",
+        actor_id="bank-gateway",
+        correlation_id="corr-1",
+        account_id=acct_id,
+        transaction_id=None,
+        attempt_id=None,
+        details={"b": 2, "a": {"y": "₹100.50", "x": 10050}},
+        created_at=ts_utc,
+    )
+    hash_b = compute_audit_event_hash(
+        seq=1,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_type="gateway.allowed",
+        outcome="allowed",
+        actor_type="gateway",
+        actor_id="bank-gateway",
+        correlation_id="corr-1",
+        account_id=acct_id,
+        transaction_id=None,
+        attempt_id=None,
+        details={"a": {"x": 10050, "y": "₹100.50"}, "b": 2},
+        created_at=ts_ist,
+    )
+    assert hash_a == hash_b
+    assert len(hash_a) == 64
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        compute_audit_event_hash(
+            seq=1,
+            prev_hash=GENESIS_AUDIT_PREV_HASH,
+            event_type="gateway.allowed",
+            outcome="allowed",
+            actor_type="gateway",
+            actor_id="bank-gateway",
+            correlation_id=None,
+            account_id=None,
+            transaction_id=None,
+            attempt_id=None,
+            details={},
+            created_at=ts_utc.replace(tzinfo=None),
+        )
+
+    first = _make_audit_event(
+        seq=101,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_hash=hash_a,
+    )
+    second = _make_audit_event(
+        seq=102,
+        prev_hash=first.event_hash,
+    )
+    db_session.add_all([first, second])
+    db_session.commit()
+
+    # Duplicate seq must fail UNIQUE constraint.
+    dup_seq = _make_audit_event(seq=101, prev_hash=second.event_hash)
+    db_session.add(dup_seq)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Duplicate event_hash must fail UNIQUE constraint.
+    dup_hash = _make_audit_event(
+        seq=103,
+        prev_hash=second.event_hash,
+        event_hash=hash_a,
+    )
+    db_session.add(dup_hash)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
 
 
 def test_foreign_keys_use_restrict_on_delete(db_session: Session) -> None:

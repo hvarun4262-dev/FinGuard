@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 
+from fastapi.testclient import TestClient
 import psycopg.errors
 from pydantic import SecretStr
 import pytest
@@ -17,6 +18,8 @@ from sqlalchemy.exc import ProgrammingError
 
 from app.config import Settings
 from app.db import create_db_engine
+from app.db_security import DatabasePrivilegeError
+from app.main import create_app
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 INFRA_DB_DIR = REPO_ROOT / "infra" / "db"
@@ -48,7 +51,15 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
         assert role_name in grants_sql
 
     assert "FOR ROLE finguard_migrator" in defaults_sql
-    assert "GRANT SELECT, INSERT, UPDATE ON TABLES TO finguard_bank_runtime" in defaults_sql
+    assert "REVOKE ALL ON TABLES FROM finguard_bank_runtime" in defaults_sql
+    assert "GRANT SELECT, INSERT ON TABLES TO finguard_bank_runtime" in defaults_sql
+    assert "GRANT SELECT, INSERT, UPDATE ON TABLES TO finguard_bank_runtime" not in defaults_sql
+    assert "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO finguard_bank_runtime" in grants_sql
+    assert "GRANT SELECT, INSERT, UPDATE ON ALL TABLES" not in grants_sql
+    assert "GRANT UPDATE ON TABLE public.accounts TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime" in grants_sql
+    assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries" in grants_sql
+    assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_events" in grants_sql
     assert "GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime" in defaults_sql
 
     # Ensure scripts never grant SUPERUSER or hardcode static passwords.
@@ -64,9 +75,11 @@ def test_bank_settings_exposes_no_agent_db_credentials(
 ) -> None:
     """Bank Settings must have no agent DB fields and default database_url to None."""
     monkeypatch.delenv("FINGUARD_BANK_DATABASE_URL", raising=False)
+    monkeypatch.delenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", raising=False)
     settings = Settings(_env_file=None)
 
     assert settings.database_url is None
+    assert settings.migration_database_url is None
     assert not any("agent" in field_name for field_name in Settings.model_fields)
 
 
@@ -215,7 +228,7 @@ def test_live_postgres_migrator_and_runtime_enforcement() -> None:
                 )
             )
 
-        # 2. Verify default privileges granted ONLY SELECT, INSERT, UPDATE to runtime.
+        # 2. Verify default privileges grant ONLY SELECT and INSERT (deny UPDATE by default).
         with migrator_engine.connect() as conn:
             table_privs = set(
                 conn.execute(
@@ -229,9 +242,9 @@ def test_live_postgres_migrator_and_runtime_enforcement() -> None:
                     {"table_name": probe_table},
                 ).scalars().all()
             )
-        assert table_privs == {"SELECT", "INSERT", "UPDATE"}
+        assert table_privs == {"SELECT", "INSERT"}
 
-        # 3. Runtime must succeed on intended DML (including sequence usage on INSERT).
+        # 3. Runtime must succeed on intended SELECT/INSERT (including sequence usage).
         with runtime_engine.begin() as conn:
             inserted_id = conn.execute(
                 text(
@@ -239,18 +252,15 @@ def test_live_postgres_migrator_and_runtime_enforcement() -> None:
                     "VALUES ('probe', 100) RETURNING id"
                 )
             ).scalar_one()
-            conn.execute(
-                text(f"UPDATE {probe_table} SET amount = 200 WHERE id = :id"),
-                {"id": inserted_id},
-            )
             fetched_amount = conn.execute(
                 text(f"SELECT amount FROM {probe_table} WHERE id = :id"),
                 {"id": inserted_id},
             ).scalar_one()
-        assert fetched_amount == 200
+        assert fetched_amount == 100
 
-        # 4. Runtime must be blocked from DDL, DELETE, TRUNCATE, schema, and role commands.
+        # 4. Runtime must be blocked from default UPDATE, DELETE, TRUNCATE, DDL, and role DDL.
         forbidden_statements = (
+            f"UPDATE {probe_table} SET amount = 200 WHERE id = 1",
             f"DELETE FROM {probe_table} WHERE id = 1",
             f"TRUNCATE TABLE {probe_table}",
             f"ALTER TABLE {probe_table} ADD COLUMN rogue TEXT",
@@ -269,3 +279,69 @@ def test_live_postgres_migrator_and_runtime_enforcement() -> None:
             conn.execute(text(f"DROP TABLE IF EXISTS {probe_table}"))
         runtime_engine.dispose()
         migrator_engine.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not POSTGRES_ADMIN_URL,
+    reason=(
+        "Requires a running PostgreSQL instance with initialized roles; set "
+        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+    ),
+)
+def test_live_postgres_catalog_table_grants_are_deny_by_default() -> None:
+    """Inspect PostgreSQL catalog table grants to verify deny-by-default enforcement."""
+    assert POSTGRES_ADMIN_URL is not None
+    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    justified_update_tables = {"accounts", "transactions"}
+    try:
+        with engine.connect() as conn:
+            grants = conn.execute(
+                text(
+                    "SELECT table_name, privilege_type "
+                    "FROM information_schema.role_table_grants "
+                    "WHERE grantee = 'finguard_bank_runtime' "
+                    "AND table_schema = 'public'"
+                )
+            ).mappings().all()
+    finally:
+        engine.dispose()
+
+    for row in grants:
+        table_name = row["table_name"]
+        privilege = row["privilege_type"]
+        assert privilege not in {"DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"}
+        if table_name in {"ledger_entries", "audit_events", "alembic_version"}:
+            assert privilege != "UPDATE"
+        if privilege == "UPDATE":
+            assert table_name in justified_update_tables
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not (POSTGRES_ADMIN_URL and POSTGRES_MIGRATOR_URL and POSTGRES_RUNTIME_URL),
+    reason=(
+        "Requires live PostgreSQL admin, migrator, and runtime URLs to verify "
+        "startup privilege guard enforcement."
+    ),
+)
+def test_live_postgres_startup_privilege_guard_enforcement() -> None:
+    """Bank Service startup must accept runtime role and reject admin/migrator roles."""
+    assert POSTGRES_ADMIN_URL is not None
+    assert POSTGRES_MIGRATOR_URL is not None
+    assert POSTGRES_RUNTIME_URL is not None
+
+    runtime_app = create_app(
+        Settings(database_url=SecretStr(POSTGRES_RUNTIME_URL))
+    )
+    with TestClient(runtime_app) as client:
+        response = client.get("/health")
+    assert response.status_code == 200
+
+    for privileged_url in (POSTGRES_ADMIN_URL, POSTGRES_MIGRATOR_URL):
+        rejected_app = create_app(
+            Settings(database_url=SecretStr(privileged_url))
+        )
+        with pytest.raises(DatabasePrivilegeError):
+            with TestClient(rejected_app):
+                pass

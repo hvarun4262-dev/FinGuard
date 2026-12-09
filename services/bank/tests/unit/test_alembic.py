@@ -74,14 +74,18 @@ def test_alembic_env_imports_domain_models_for_target_metadata() -> None:
     assert "target_metadata = Base.metadata" in env_source
 
 
-def test_alembic_offline_sql_generation_requires_database_url(
+def test_alembic_offline_sql_generation_requires_migration_database_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Running migrations without FINGUARD_BANK_DATABASE_URL should fail cleanly."""
-    monkeypatch.delenv("FINGUARD_BANK_DATABASE_URL", raising=False)
+    """Migrations must require FINGUARD_BANK_MIGRATION_DATABASE_URL with no runtime fallback."""
+    monkeypatch.delenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", raising=False)
+    monkeypatch.setenv(
+        "FINGUARD_BANK_DATABASE_URL",
+        "postgresql+psycopg://finguard_bank_runtime:secret@localhost:5432/finguard",
+    )
     config = _make_alembic_config(output_buffer=io.StringIO())
 
-    with pytest.raises(ValueError, match="FINGUARD_BANK_DATABASE_URL"):
+    with pytest.raises(ValueError, match="FINGUARD_BANK_MIGRATION_DATABASE_URL"):
         command.upgrade(config, "head", sql=True)
 
 
@@ -90,8 +94,8 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
 ) -> None:
     """Offline mode should emit PostgreSQL version SQL without connecting or leaking secrets."""
     monkeypatch.setenv(
-        "FINGUARD_BANK_DATABASE_URL",
-        "postgresql+psycopg://migration_user:super-secret-pass@localhost:5432/finguard",
+        "FINGUARD_BANK_MIGRATION_DATABASE_URL",
+        "postgresql+psycopg://finguard_migrator:super-secret-pass@localhost:5432/finguard",
     )
     output = io.StringIO()
     config = _make_alembic_config(output_buffer=output)
@@ -110,7 +114,7 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     """Online migrations should upgrade to baseline, report current, and downgrade cleanly."""
     db_file = tmp_path / "alembic_baseline_test.db"
     sqlite_url = f"sqlite+pysqlite:///{db_file.as_posix()}"
-    monkeypatch.setenv("FINGUARD_BANK_DATABASE_URL", sqlite_url)
+    monkeypatch.setenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", sqlite_url)
 
     output = io.StringIO()
     config = _make_alembic_config(stdout=output)

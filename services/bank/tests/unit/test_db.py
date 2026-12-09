@@ -14,7 +14,12 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import QueuePool
 
 from app.config import Settings
-from app.db import create_db_engine, create_session_factory, get_db
+from app.db import (
+    create_db_engine,
+    create_migration_engine,
+    create_session_factory,
+    get_db,
+)
 from app.main import create_app
 
 
@@ -24,6 +29,19 @@ def test_create_db_engine_requires_database_url() -> None:
 
     with pytest.raises(ValueError, match="FINGUARD_BANK_DATABASE_URL"):
         create_db_engine(settings)
+
+
+def test_create_migration_engine_requires_migration_url_without_fallback() -> None:
+    """create_migration_engine() must fail rather than falling back to runtime URL."""
+    settings = Settings(
+        database_url=SecretStr(
+            "postgresql+psycopg://finguard_bank_runtime:secret@localhost:5432/finguard_bank"
+        ),
+        migration_database_url=None,
+    )
+
+    with pytest.raises(ValueError, match="FINGUARD_BANK_MIGRATION_DATABASE_URL"):
+        create_migration_engine(settings)
 
 
 def test_create_db_engine_configures_postgresql_pool_without_connecting() -> None:
