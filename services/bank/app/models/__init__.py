@@ -1,0 +1,39 @@
+"""Bank Service SQLAlchemy ORM models and domain enumerations.
+
+Importing this package loads all domain models so their mapped tables attach
+to ``app.db.Base.metadata`` without introducing circular imports into ``app.db``.
+"""
+
+from app.models.account import Account
+from app.models.audit_event import AuditEvent
+from app.models.enums import (
+    ACCOUNT_TYPE_NORMAL_BALANCE,
+    CURRENCY_MINOR_UNITS,
+    SUPPORTED_CURRENCIES,
+    AccountStatus,
+    AccountType,
+    AuditOutcome,
+    LedgerEntryType,
+    NormalBalance,
+    TransactionStatus,
+    TransactionType,
+)
+from app.models.ledger_entry import LedgerEntry
+from app.models.transaction import Transaction
+
+__all__ = [
+    "ACCOUNT_TYPE_NORMAL_BALANCE",
+    "CURRENCY_MINOR_UNITS",
+    "SUPPORTED_CURRENCIES",
+    "Account",
+    "AccountStatus",
+    "AccountType",
+    "AuditEvent",
+    "AuditOutcome",
+    "LedgerEntry",
+    "LedgerEntryType",
+    "NormalBalance",
+    "Transaction",
+    "TransactionStatus",
+    "TransactionType",
+]

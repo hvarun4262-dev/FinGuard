@@ -30,7 +30,8 @@ NAMING_CONVENTION: dict[str, str] = {
 class Base(DeclarativeBase):
     """Shared declarative base holding SQLAlchemy MetaData for Bank Service models.
 
-    No tables are defined on Base yet; future tasks will attach domain models here.
+    Domain ORM models in ``app.models`` inherit from this Base so all mapped
+    tables, naming conventions, and ordinary constraints live on one MetaData.
     """
 
     metadata = MetaData(naming_convention=NAMING_CONVENTION)

@@ -12,6 +12,7 @@ from sqlalchemy import Connection
 
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine
+import app.models  # noqa: F401 - register domain ORM models onto Base.metadata
 
 config = context.config
 
