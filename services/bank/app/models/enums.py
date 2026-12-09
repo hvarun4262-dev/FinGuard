@@ -1,0 +1,78 @@
+"""Domain constants and constrained string enumerations for FinGuard Bank models.
+
+All values map to explicit VARCHAR/CHAR column values enforced in the database
+via CHECK constraints rather than PostgreSQL-specific ENUM types, keeping future
+migrations straightforward and unit tests portable across SQLite and PostgreSQL.
+"""
+
+from enum import Enum
+
+# Single-currency USD simulation initially; minor-unit scaling stays explicit so
+# future multi-currency support cannot accidentally treat cents uniformly.
+CURRENCY_MINOR_UNITS: dict[str, int] = {"USD": 2}
+SUPPORTED_CURRENCIES: tuple[str, ...] = tuple(CURRENCY_MINOR_UNITS.keys())
+
+
+class AccountType(str, Enum):
+    """Supported synthetic account roles within the simulated Bank Service."""
+
+    OPERATING = "operating"
+    TREASURY = "treasury"
+    CLEARING = "clearing"
+
+
+class NormalBalance(str, Enum):
+    """Accounting normal balance convention for an account."""
+
+    CREDIT = "credit"
+    DEBIT = "debit"
+
+
+ACCOUNT_TYPE_NORMAL_BALANCE: dict[AccountType, NormalBalance] = {
+    AccountType.OPERATING: NormalBalance.CREDIT,
+    AccountType.TREASURY: NormalBalance.CREDIT,
+    AccountType.CLEARING: NormalBalance.DEBIT,
+}
+
+
+class AccountStatus(str, Enum):
+    """Operational lifecycle states for synthetic accounts."""
+
+    ACTIVE = "active"
+    FROZEN = "frozen"
+    CLOSED = "closed"
+
+
+class TransactionType(str, Enum):
+    """Supported simulated financial operation classifications."""
+
+    SIMULATED_CREDIT = "simulated_credit"
+    INTERNAL_TRANSFER = "internal_transfer"
+    SIMULATED_PAYOUT = "simulated_payout"
+    REVERSAL = "reversal"
+
+
+class TransactionStatus(str, Enum):
+    """Mutable execution lifecycle states for transactions."""
+
+    PENDING = "pending"
+    AUTHORIZED = "authorized"
+    EXECUTED = "executed"
+    REJECTED = "rejected"
+    FAILED = "failed"
+
+
+class LedgerEntryType(str, Enum):
+    """Double-entry leg classification for append-only ledger rows."""
+
+    DEBIT = "debit"
+    CREDIT = "credit"
+
+
+class AuditOutcome(str, Enum):
+    """Standard outcome values for append-only security and operation audit logs."""
+
+    ALLOWED = "allowed"
+    DENIED = "denied"
+    ERROR = "error"
+    INFO = "info"
