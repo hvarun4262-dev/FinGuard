@@ -45,8 +45,10 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
     assert Path(script_location).resolve() == (BANK_ROOT / "alembic").resolve()
 
 
-def test_alembic_discovers_single_baseline_revision_and_empty_metadata() -> None:
-    """Baseline revision should be the sole head and Base.metadata should have no tables."""
+def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> None:
+    """Baseline revision remains the sole head and Base.metadata registers Stage 1 tables."""
+    import app.models  # noqa: F401 - ensure all Stage 1 models attach to Base.metadata
+
     config = _make_alembic_config()
     scripts = ScriptDirectory.from_config(config)
 
@@ -56,7 +58,20 @@ def test_alembic_discovers_single_baseline_revision_and_empty_metadata() -> None
     assert heads == ["0001_baseline"]
     assert baseline is not None
     assert baseline.down_revision is None
-    assert Base.metadata.tables == {}
+    assert set(Base.metadata.tables.keys()) == {
+        "accounts",
+        "transactions",
+        "ledger_entries",
+        "audit_events",
+    }
+
+
+def test_alembic_env_imports_domain_models_for_target_metadata() -> None:
+    """alembic/env.py should import app.models before exposing Base.metadata."""
+    env_source = (BANK_ROOT / "alembic" / "env.py").read_text(encoding="utf-8")
+
+    assert "import app.models" in env_source
+    assert "target_metadata = Base.metadata" in env_source
 
 
 def test_alembic_offline_sql_generation_requires_database_url(

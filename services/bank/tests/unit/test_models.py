@@ -1,0 +1,852 @@
+"""Unit tests for Domain Stage 1 SQLAlchemy ORM models and ordinary constraints.
+
+These tests verify metadata registration, column defaults, SQL constraints,
+and ORM relationships using an isolated in-memory SQLite database (with
+``PRAGMA foreign_keys=ON`` enabled per connection) plus PostgreSQL dialect DDL
+compilation checks.
+
+Note: SQLite tests validate portable ORM behavior and ordinary constraints only;
+PostgreSQL-specific enforcement (native JSONB/UUID runtime behavior, triggers,
+and runtime role permissions) is verified against live PostgreSQL in Domain
+Stage 2+.
+"""
+
+from collections.abc import Generator
+from typing import Any
+import uuid
+
+from pydantic import SecretStr
+import pytest
+from sqlalchemy import event, text
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, configure_mappers
+from sqlalchemy.schema import CreateTable
+
+from app.clock import utc_now
+from app.config import Settings
+from app.db import Base, create_db_engine, create_session_factory
+from app.models import (
+    ACCOUNT_TYPE_NORMAL_BALANCE,
+    CURRENCY_MINOR_UNITS,
+    Account,
+    AccountStatus,
+    AccountType,
+    AuditEvent,
+    AuditOutcome,
+    LedgerEntry,
+    LedgerEntryType,
+    NormalBalance,
+    Transaction,
+    TransactionStatus,
+    TransactionType,
+)
+
+
+@pytest.fixture
+def db_session() -> Generator[Session, None, None]:
+    """Yield an isolated in-memory SQLite session with foreign keys enabled."""
+    settings = Settings(database_url=SecretStr("sqlite+pysqlite:///:memory:"))
+    engine = create_db_engine(settings)
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_foreign_keys(
+        dbapi_connection: Any,
+        _connection_record: Any,
+    ) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+    try:
+        with session_factory() as session:
+            yield session
+    finally:
+        # SQLite validates row-level FKs on DROP TABLE when PRAGMA foreign_keys=ON;
+        # a self-referential reversal FK in `transactions` cannot be ordered away.
+        # Temporarily disable FK checks strictly for teardown outside a transaction.
+        with engine.connect().execution_options(
+            isolation_level="AUTOCOMMIT"
+        ) as teardown_conn:
+            teardown_conn.execute(text("PRAGMA foreign_keys=OFF"))
+            try:
+                Base.metadata.drop_all(bind=teardown_conn)
+            finally:
+                teardown_conn.execute(text("PRAGMA foreign_keys=ON"))
+        engine.dispose()
+
+
+def _make_account(**overrides: Any) -> Account:
+    """Build a valid synthetic Account with customizable fields."""
+    suffix = uuid.uuid4().hex[:8]
+    account_type = overrides.get("account_type", AccountType.OPERATING.value)
+    default_normal_balance = (
+        NormalBalance.DEBIT.value
+        if account_type == AccountType.CLEARING.value
+        else NormalBalance.CREDIT.value
+    )
+    fields: dict[str, Any] = {
+        "account_number": f"ACCT-{suffix}",
+        "owner_name": f"Owner {suffix}",
+        "account_type": account_type,
+        "normal_balance": default_normal_balance,
+        "currency": "USD",
+        "status": AccountStatus.ACTIVE.value,
+    }
+    fields.update(overrides)
+    return Account(**fields)
+
+
+def _make_transaction(
+    source_account_id: uuid.UUID | None,
+    destination_account_id: uuid.UUID | None,
+    **overrides: Any,
+) -> Transaction:
+    """Build a valid synthetic Transaction with customizable fields."""
+    suffix = uuid.uuid4().hex[:8]
+    fields: dict[str, Any] = {
+        "reference_code": f"TXN-{suffix}",
+        "idempotency_key": f"IDEM-{suffix}",
+        "source_account_id": source_account_id,
+        "destination_account_id": destination_account_id,
+        "transaction_type": TransactionType.INTERNAL_TRANSFER.value,
+        "amount_minor": 1000,
+        "currency": "USD",
+        "description": "Synthetic test transfer",
+        "initiated_by": "operator-1",
+    }
+    fields.update(overrides)
+    return Transaction(**fields)
+
+
+def _make_ledger_entry(
+    transaction_id: uuid.UUID | None,
+    account_id: uuid.UUID | None,
+    **overrides: Any,
+) -> LedgerEntry:
+    """Build a valid synthetic LedgerEntry with customizable fields."""
+    fields: dict[str, Any] = {
+        "transaction_id": transaction_id,
+        "account_id": account_id,
+        "entry_index": 1,
+        "entry_type": LedgerEntryType.DEBIT.value,
+        "amount_minor": 1000,
+        "currency": "USD",
+    }
+    fields.update(overrides)
+    return LedgerEntry(**fields)
+
+
+def _make_audit_event(**overrides: Any) -> AuditEvent:
+    """Build a valid synthetic AuditEvent with customizable fields."""
+    fields: dict[str, Any] = {
+        "event_type": "transaction.proposed",
+        "outcome": AuditOutcome.INFO.value,
+        "actor_type": "system",
+        "actor_id": "bank-service",
+    }
+    fields.update(overrides)
+    return AuditEvent(**fields)
+
+
+def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None:
+    """All four models must attach to app.db.Base and configure cleanly."""
+    configure_mappers()
+
+    expected_tables = {"accounts", "transactions", "ledger_entries", "audit_events"}
+    assert set(Base.metadata.tables.keys()) == expected_tables
+
+    for model in (Account, Transaction, LedgerEntry, AuditEvent):
+        assert model.metadata is Base.metadata
+
+    assert CURRENCY_MINOR_UNITS == {"USD": 2}
+    # request_fingerprint is explicitly deferred until Domain Stage 4.
+    assert not hasattr(Transaction, "request_fingerprint")
+    assert "request_fingerprint" not in Transaction.__table__.columns
+
+
+def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
+    """Compile CreateTable DDL across PostgreSQL and SQLite dialects without a live DB."""
+    pg_dialect = postgresql.dialect()
+    sqlite_dialect = sqlite.dialect()
+
+    account_pg = str(CreateTable(Account.__table__).compile(dialect=pg_dialect)).upper()
+    tx_pg = str(CreateTable(Transaction.__table__).compile(dialect=pg_dialect)).upper()
+    ledger_pg = str(
+        CreateTable(LedgerEntry.__table__).compile(dialect=pg_dialect)
+    ).upper()
+    audit_pg = str(CreateTable(AuditEvent.__table__).compile(dialect=pg_dialect)).upper()
+    audit_sqlite = str(
+        CreateTable(AuditEvent.__table__).compile(dialect=sqlite_dialect)
+    ).upper()
+
+    assert "UUID" in account_pg
+    assert "BIGINT" in account_pg
+    assert "CHAR(3)" in account_pg
+    assert "TIMESTAMP WITH TIME ZONE" in account_pg
+    assert "ON DELETE RESTRICT" in tx_pg
+    assert "SMALLINT" in ledger_pg
+    assert "ON DELETE RESTRICT" in ledger_pg
+    assert "JSONB" in audit_pg
+    assert "ON DELETE RESTRICT" in audit_pg
+    assert "JSONB" not in audit_sqlite
+    assert "JSON" in audit_sqlite
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "account_number",
+        "owner_name",
+        "account_type",
+        "normal_balance",
+        "currency",
+        "status",
+    ],
+)
+def test_account_required_fields_reject_null(
+    db_session: Session,
+    missing_field: str,
+) -> None:
+    """Setting required Account fields to None must fail NOT NULL constraints."""
+    account = _make_account(**{missing_field: None})
+    db_session.add(account)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+@pytest.mark.parametrize("blank_field", ["account_number", "owner_name"])
+@pytest.mark.parametrize("blank_value", ["", "   "])
+def test_account_required_text_fields_reject_empty_or_whitespace(
+    db_session: Session,
+    blank_field: str,
+    blank_value: str,
+) -> None:
+    """Blank or whitespace-only Account text identifiers must be rejected."""
+    account = _make_account(**{blank_field: blank_value})
+    db_session.add(account)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    ("account_type", "normal_balance"),
+    [
+        (AccountType.OPERATING.value, NormalBalance.CREDIT.value),
+        (AccountType.TREASURY.value, NormalBalance.CREDIT.value),
+        (AccountType.CLEARING.value, NormalBalance.DEBIT.value),
+    ],
+)
+@pytest.mark.parametrize(
+    "status",
+    [
+        AccountStatus.ACTIVE.value,
+        AccountStatus.FROZEN.value,
+        AccountStatus.CLOSED.value,
+    ],
+)
+def test_account_valid_types_mapping_statuses_and_zero_balance_default(
+    db_session: Session,
+    account_type: str,
+    normal_balance: str,
+    status: str,
+) -> None:
+    """Valid Account type/normal_balance pairs, statuses, and zero default persist."""
+    assert ACCOUNT_TYPE_NORMAL_BALANCE[AccountType(account_type)].value == normal_balance
+
+    account = _make_account(
+        account_type=account_type,
+        normal_balance=normal_balance,
+        status=status,
+    )
+    assert isinstance(account.id, uuid.UUID)
+    assert account.balance_minor == 0
+
+    db_session.add(account)
+    db_session.flush()
+
+    assert account.balance_minor == 0
+    assert account.created_at is not None
+    assert account.updated_at is not None
+
+
+@pytest.mark.parametrize(
+    ("account_type", "normal_balance"),
+    [
+        ("checking", "debit"),
+        ("operating", "invalid"),
+        ("operating", "debit"),
+        ("treasury", "debit"),
+        ("clearing", "credit"),
+    ],
+)
+def test_account_rejects_invalid_type_or_mismatched_normal_balance(
+    db_session: Session,
+    account_type: str,
+    normal_balance: str,
+) -> None:
+    """Invalid account_type, normal_balance, or mismatched pairs must fail."""
+    account = _make_account(
+        account_type=account_type,
+        normal_balance=normal_balance,
+    )
+    db_session.add(account)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_account_rejects_invalid_status_and_negative_balance_and_non_usd(
+    db_session: Session,
+) -> None:
+    """Account CHECK constraints enforce active/frozen/closed, >= 0 balance, and USD."""
+    bad_status = _make_account(status="pending")
+    db_session.add(bad_status)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    negative_balance = _make_account(balance_minor=-1)
+    db_session.add(negative_balance)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    for bad_currency in ("EUR", "GBP", "US", "usd"):
+        bad_ccy_account = _make_account(currency=bad_currency)
+        db_session.add(bad_ccy_account)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # Zero and positive non-negative balances remain valid.
+    positive_balance = _make_account(balance_minor=25_000)
+    db_session.add(positive_balance)
+    db_session.flush()
+    assert positive_balance.balance_minor == 25_000
+
+
+def test_account_number_must_be_unique(db_session: Session) -> None:
+    """Duplicate account_number must fail UNIQUE constraint."""
+    first = _make_account(account_number="OPS-1001")
+    db_session.add(first)
+    db_session.commit()
+
+    duplicate = _make_account(account_number="OPS-1001")
+    db_session.add(duplicate)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_transaction_defaults_pending_and_generates_distinct_uuids(
+    db_session: Session,
+) -> None:
+    """New Transaction instances default to pending with fresh id and attempt UUIDs."""
+    src = _make_account(account_type="treasury", normal_balance="credit")
+    dst = _make_account(account_type="operating", normal_balance="credit")
+    db_session.add_all([src, dst])
+    db_session.flush()
+
+    tx1 = _make_transaction(src.id, dst.id)
+    tx2 = _make_transaction(src.id, dst.id)
+
+    assert tx1.status == TransactionStatus.PENDING.value
+    assert isinstance(tx1.id, uuid.UUID)
+    assert isinstance(tx1.current_attempt_id, uuid.UUID)
+    assert tx1.id != tx1.current_attempt_id
+    assert tx1.id != tx2.id
+    assert tx1.current_attempt_id != tx2.current_attempt_id
+
+    db_session.add_all([tx1, tx2])
+    db_session.flush()
+
+    assert tx1.source_account is src
+    assert tx1.destination_account is dst
+    assert len(src.outgoing_transactions) == 2
+    assert len(dst.incoming_transactions) == 2
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "reference_code",
+        "idempotency_key",
+        "source_account_id",
+        "destination_account_id",
+        "transaction_type",
+        "status",
+        "amount_minor",
+        "currency",
+        "initiated_by",
+    ],
+)
+def test_transaction_required_fields_reject_null(
+    db_session: Session,
+    missing_field: str,
+) -> None:
+    """Explicit None on required Transaction fields must fail NOT NULL constraints."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.commit()
+
+    tx_kwargs: dict[str, Any] = {
+        "source_account_id": src.id,
+        "destination_account_id": dst.id,
+        missing_field: None,
+    }
+    tx = _make_transaction(**tx_kwargs)
+    db_session.add(tx)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    "tx_type",
+    [
+        TransactionType.SIMULATED_CREDIT.value,
+        TransactionType.INTERNAL_TRANSFER.value,
+        TransactionType.SIMULATED_PAYOUT.value,
+    ],
+)
+def test_transaction_valid_non_reversal_types_and_statuses(
+    db_session: Session,
+    tx_type: str,
+) -> None:
+    """Valid non-reversal transaction types and lifecycle statuses persist properly."""
+    src = _make_account(account_type="clearing", normal_balance="debit")
+    dst = _make_account(account_type="operating", normal_balance="credit")
+    db_session.add_all([src, dst])
+    db_session.flush()
+
+    for status in (
+        TransactionStatus.PENDING.value,
+        TransactionStatus.AUTHORIZED.value,
+        TransactionStatus.REJECTED.value,
+        TransactionStatus.FAILED.value,
+    ):
+        tx = _make_transaction(
+            src.id,
+            dst.id,
+            transaction_type=tx_type,
+            status=status,
+            executed_at=None,
+        )
+        db_session.add(tx)
+
+    executed_tx = _make_transaction(
+        src.id,
+        dst.id,
+        transaction_type=tx_type,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add(executed_tx)
+    db_session.flush()
+
+
+def test_transaction_rejects_invalid_type_status_amount_currency_and_same_accounts(
+    db_session: Session,
+) -> None:
+    """Transaction constraints guard type, status, positive amount, USD, and accounts."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.commit()
+
+    invalid_cases: list[dict[str, Any]] = [
+        {"transaction_type": "wire_transfer"},
+        {"status": "cancelled"},
+        {"amount_minor": 0},
+        {"amount_minor": -500},
+        {"currency": "EUR"},
+        {"currency": "US"},
+        {"source_account_id": src.id, "destination_account_id": src.id},
+        {"reference_code": "   "},
+        {"idempotency_key": ""},
+        {"initiated_by": "   "},
+    ]
+
+    for overrides in invalid_cases:
+        tx_kwargs: dict[str, Any] = {
+            "source_account_id": src.id,
+            "destination_account_id": dst.id,
+            **overrides,
+        }
+        tx = _make_transaction(**tx_kwargs)
+        db_session.add(tx)
+        try:
+            db_session.flush()
+        except IntegrityError:
+            db_session.rollback()
+        else:
+            db_session.rollback()
+            pytest.fail(
+                f"Expected IntegrityError for invalid Transaction case: {overrides!r}"
+            )
+
+
+def test_transaction_executed_at_consistency(db_session: Session) -> None:
+    """executed_at must be non-null iff status == 'executed'."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.commit()
+
+    # Executed without executed_at must fail.
+    missing_ts = _make_transaction(
+        src.id,
+        dst.id,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=None,
+    )
+    db_session.add(missing_ts)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Non-executed statuses with executed_at populated must fail.
+    for status in (
+        TransactionStatus.PENDING.value,
+        TransactionStatus.AUTHORIZED.value,
+        TransactionStatus.REJECTED.value,
+        TransactionStatus.FAILED.value,
+    ):
+        unexpected_ts = _make_transaction(
+            src.id,
+            dst.id,
+            status=status,
+            executed_at=utc_now(),
+        )
+        db_session.add(unexpected_ts)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+
+def test_transaction_uniqueness_and_reversal_rules(db_session: Session) -> None:
+    """Unique reference_code/idempotency_key and strict reversal rules must hold."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.flush()
+
+    original = _make_transaction(
+        src.id,
+        dst.id,
+        reference_code="REF-ORIG-1",
+        idempotency_key="IDEM-ORIG-1",
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    second_non_reversal = _make_transaction(
+        src.id,
+        dst.id,
+        reference_code="REF-ORIG-2",
+        idempotency_key="IDEM-ORIG-2",
+    )
+    # Multiple NULL reverses_transaction_id values must be permitted.
+    db_session.add_all([original, second_non_reversal])
+    db_session.commit()
+
+    # Duplicate reference_code fails.
+    dup_ref = _make_transaction(src.id, dst.id, reference_code="REF-ORIG-1")
+    db_session.add(dup_ref)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Duplicate idempotency_key fails.
+    dup_idem = _make_transaction(src.id, dst.id, idempotency_key="IDEM-ORIG-1")
+    db_session.add(dup_idem)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Non-reversal with reverses_transaction_id fails.
+    non_reversal_with_target = _make_transaction(
+        src.id,
+        dst.id,
+        transaction_type=TransactionType.INTERNAL_TRANSFER.value,
+        reverses_transaction_id=original.id,
+    )
+    db_session.add(non_reversal_with_target)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Reversal without reverses_transaction_id fails.
+    reversal_without_target = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=None,
+    )
+    db_session.add(reversal_without_target)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Self-reversal fails.
+    self_id = uuid.uuid4()
+    self_reversal = _make_transaction(
+        dst.id,
+        src.id,
+        id=self_id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=self_id,
+    )
+    db_session.add(self_reversal)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # First valid reversal succeeds and wires relationship bidirectionally.
+    valid_reversal = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+    )
+    db_session.add(valid_reversal)
+    db_session.commit()
+
+    db_session.refresh(original)
+    db_session.refresh(valid_reversal)
+    assert valid_reversal.reversed_transaction is original
+    assert original.reversal_transaction is valid_reversal
+
+    # Second reversal targeting the same original transaction must fail uniqueness.
+    second_reversal = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+    )
+    db_session.add(second_reversal)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_ledger_entry_constraints_uniqueness_and_relationships(
+    db_session: Session,
+) -> None:
+    """LedgerEntry enforces index (1,2), type, positive amount, USD, and uniqueness."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.flush()
+
+    tx1 = _make_transaction(
+        src.id,
+        dst.id,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    tx2 = _make_transaction(
+        src.id,
+        dst.id,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add_all([tx1, tx2])
+    db_session.commit()
+
+    entry_1 = _make_ledger_entry(
+        tx1.id,
+        src.id,
+        entry_index=1,
+        entry_type=LedgerEntryType.DEBIT.value,
+        amount_minor=1000,
+    )
+    entry_2 = _make_ledger_entry(
+        tx1.id,
+        dst.id,
+        entry_index=2,
+        entry_type=LedgerEntryType.CREDIT.value,
+        amount_minor=1000,
+    )
+    # Same entry_index on a different transaction is allowed.
+    other_tx_entry_1 = _make_ledger_entry(
+        tx2.id,
+        src.id,
+        entry_index=1,
+        entry_type=LedgerEntryType.DEBIT.value,
+        amount_minor=500,
+    )
+    db_session.add_all([entry_1, entry_2, other_tx_entry_1])
+    db_session.commit()
+
+    assert isinstance(entry_1.id, uuid.UUID)
+    assert entry_1.transaction is tx1
+    assert entry_1.account is src
+    assert [e.entry_index for e in tx1.ledger_entries] == [1, 2]
+
+    # Duplicate (transaction_id, entry_index) fails.
+    dup_index = _make_ledger_entry(
+        tx1.id,
+        dst.id,
+        entry_index=1,
+        entry_type=LedgerEntryType.CREDIT.value,
+    )
+    db_session.add(dup_index)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    invalid_cases: list[dict[str, Any]] = [
+        {"entry_index": 0},
+        {"entry_index": 3},
+        {"entry_type": "memo"},
+        {"amount_minor": 0},
+        {"amount_minor": -100},
+        {"currency": "EUR"},
+        {"transaction_id": None},
+        {"account_id": None},
+        {"entry_index": None},
+        {"entry_type": None},
+        {"amount_minor": None},
+        {"currency": None},
+    ]
+    for overrides in invalid_cases:
+        entry_kwargs: dict[str, Any] = {
+            "transaction_id": tx2.id,
+            "account_id": dst.id,
+            "entry_index": 2,
+            **overrides,
+        }
+        bad_entry = _make_ledger_entry(**entry_kwargs)
+        db_session.add(bad_entry)
+        try:
+            db_session.flush()
+        except IntegrityError:
+            db_session.rollback()
+        else:
+            db_session.rollback()
+            pytest.fail(
+                f"Expected IntegrityError for invalid LedgerEntry case: {overrides!r}"
+            )
+
+
+def test_audit_event_constraints_and_isolated_json_defaults(
+    db_session: Session,
+) -> None:
+    """AuditEvent validates outcomes/text fields and uses non-shared JSON defaults."""
+    details_column = AuditEvent.__table__.columns["details"]
+    assert details_column.nullable is False
+    assert details_column.default is not None
+    assert details_column.server_default is not None
+
+    acct = _make_account()
+    other = _make_account()
+    db_session.add_all([acct, other])
+    db_session.flush()
+    tx = _make_transaction(acct.id, other.id)
+    db_session.add(tx)
+    db_session.commit()
+
+    first = _make_audit_event(
+        outcome=AuditOutcome.ALLOWED.value,
+        correlation_id="corr-123",
+        account_id=acct.id,
+        transaction_id=tx.id,
+        attempt_id=tx.current_attempt_id,
+    )
+    second = _make_audit_event(outcome=AuditOutcome.DENIED.value)
+
+    assert isinstance(first.id, uuid.UUID)
+    assert first.details == {}
+    assert second.details == {}
+    assert first.details is not second.details
+
+    first.details["check"] = "gateway_ok"
+    assert second.details == {}
+
+    db_session.add_all([first, second])
+    for outcome in (AuditOutcome.ERROR.value, AuditOutcome.INFO.value):
+        db_session.add(_make_audit_event(outcome=outcome))
+    db_session.commit()
+
+    db_session.expire_all()
+    reloaded_first = db_session.get(AuditEvent, first.id)
+    reloaded_second = db_session.get(AuditEvent, second.id)
+    assert reloaded_first is not None
+    assert reloaded_second is not None
+    assert reloaded_first.details == {"check": "gateway_ok"}
+    assert reloaded_second.details == {}
+    assert reloaded_first.account is acct
+    assert reloaded_first.transaction is tx
+    assert reloaded_second.account is None
+    assert reloaded_second.transaction is None
+
+    invalid_cases: list[dict[str, Any]] = [
+        {"outcome": "approved"},
+        {"event_type": ""},
+        {"event_type": "   "},
+        {"actor_type": "   "},
+        {"actor_id": ""},
+        {"event_type": None},
+        {"outcome": None},
+        {"actor_type": None},
+        {"actor_id": None},
+        {"details": None},
+    ]
+    for overrides in invalid_cases:
+        bad_event = _make_audit_event(**overrides)
+        db_session.add(bad_event)
+        try:
+            db_session.flush()
+        except IntegrityError:
+            db_session.rollback()
+        else:
+            db_session.rollback()
+            pytest.fail(
+                f"Expected IntegrityError for invalid AuditEvent case: {overrides!r}"
+            )
+
+
+def test_foreign_keys_use_restrict_on_delete(db_session: Session) -> None:
+    """Referenced accounts and transactions cannot be deleted (ON DELETE RESTRICT)."""
+    src = _make_account()
+    dst = _make_account()
+    audit_only_acct = _make_account()
+    db_session.add_all([src, dst, audit_only_acct])
+    db_session.flush()
+
+    tx = _make_transaction(src.id, dst.id)
+    db_session.add(tx)
+    db_session.flush()
+
+    ledger_entry = _make_ledger_entry(tx.id, src.id)
+    audit_acct = _make_audit_event(account_id=audit_only_acct.id)
+    audit_tx = _make_audit_event(transaction_id=tx.id)
+    db_session.add_all([ledger_entry, audit_acct, audit_tx])
+    db_session.commit()
+
+    # Deleting an account referenced by Transaction/LedgerEntry must fail.
+    db_session.delete(src)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Deleting an account referenced only by nullable AuditEvent.account_id must also fail.
+    db_session.delete(audit_only_acct)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Deleting a transaction referenced by LedgerEntry/AuditEvent must fail.
+    db_session.delete(tx)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
