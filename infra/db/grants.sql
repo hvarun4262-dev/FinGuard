@@ -36,14 +36,29 @@ REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM finguard_bank_runtime;
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO finguard_migrator;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO finguard_migrator;
 
--- Runtime receives only SELECT, INSERT, UPDATE (no DELETE, TRUNCATE, REFERENCES, TRIGGER).
--- Future append-only tables (e.g., ledger and audit tables) must additionally REVOKE UPDATE.
-GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO finguard_bank_runtime;
+-- Runtime receives only SELECT and INSERT by default (no DELETE, TRUNCATE,
+-- REFERENCES, TRIGGER, and no blanket UPDATE).
+GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO finguard_bank_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO finguard_bank_runtime;
 
--- Ensure the Bank Service runtime cannot tamper with Alembic version tracking if present.
+-- Explicitly grant UPDATE only to mutable domain tables that require it:
+--   - public.accounts: maintained balance_minor projection, status, updated_at
+--   - public.transactions: execution lifecycle status, current_attempt_id, executed_at
+-- Append-only tables (ledger_entries, audit_events) and alembic_version never get UPDATE.
 DO $$
 BEGIN
+    IF to_regclass('public.accounts') IS NOT NULL THEN
+        EXECUTE 'GRANT UPDATE ON TABLE public.accounts TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.transactions') IS NOT NULL THEN
+        EXECUTE 'GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.ledger_entries') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries FROM finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.audit_events') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_events FROM finguard_bank_runtime';
+    END IF;
     IF to_regclass('public.alembic_version') IS NOT NULL THEN
         EXECUTE 'REVOKE ALL ON TABLE public.alembic_version FROM finguard_bank_runtime';
     END IF;

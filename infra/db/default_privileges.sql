@@ -8,9 +8,11 @@
 --   finguard_bank_runtime without manual privilege leakage.
 --
 -- Note for future migrations:
---   Append-only tables (such as ledger_entries and audit_logs) and
---   alembic_version must explicitly REVOKE UPDATE from finguard_bank_runtime
---   when created.
+--   Default privileges follow deny-by-default for UPDATE/DELETE/TRUNCATE.
+--   Future tables created by finguard_migrator grant ONLY SELECT and INSERT
+--   to finguard_bank_runtime; mutable tables requiring UPDATE (such as
+--   accounts and transactions) must receive explicit GRANT UPDATE in their
+--   migration and grants.sql.
 
 ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
     REVOKE ALL ON TABLES FROM PUBLIC;
@@ -18,8 +20,22 @@ ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
     REVOKE ALL ON SEQUENCES FROM PUBLIC;
 
+-- PostgreSQL default privileges are additive; explicitly revoke prior global and
+-- schema-level defaults for finguard_bank_runtime before granting SELECT, INSERT.
+ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator
+    REVOKE ALL ON TABLES FROM finguard_bank_runtime;
+
 ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
-    GRANT SELECT, INSERT, UPDATE ON TABLES TO finguard_bank_runtime;
+    REVOKE ALL ON TABLES FROM finguard_bank_runtime;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator
+    REVOKE ALL ON SEQUENCES FROM finguard_bank_runtime;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
+    REVOKE ALL ON SEQUENCES FROM finguard_bank_runtime;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
+    GRANT SELECT, INSERT ON TABLES TO finguard_bank_runtime;
 
 ALTER DEFAULT PRIVILEGES FOR ROLE finguard_migrator IN SCHEMA public
     GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime;
