@@ -40,17 +40,8 @@ class Base(DeclarativeBase):
 _engine_init_lock = threading.Lock()
 
 
-def create_db_engine(settings: Settings) -> Engine:
-    """Create a SQLAlchemy Engine from application settings without connecting.
-
-    Raises ValueError if ``settings.database_url`` is not configured.
-    """
-    if settings.database_url is None:
-        raise ValueError(
-            "Database URL is not configured. Set FINGUARD_BANK_DATABASE_URL."
-        )
-
-    database_url = settings.database_url.get_secret_value()
+def _create_engine_from_url(database_url: str, settings: Settings) -> Engine:
+    """Build a SQLAlchemy Engine for a specific database URL without connecting."""
     parsed_url = make_url(database_url)
 
     engine_kwargs: dict[str, Any] = {
@@ -73,6 +64,34 @@ def create_db_engine(settings: Settings) -> Engine:
         )
 
     return create_engine(database_url, **engine_kwargs)
+
+
+def create_db_engine(settings: Settings) -> Engine:
+    """Create the runtime SQLAlchemy Engine from ``settings.database_url``.
+
+    Raises ValueError if ``FINGUARD_BANK_DATABASE_URL`` is not configured.
+    """
+    if settings.database_url is None:
+        raise ValueError(
+            "Database URL is not configured. Set FINGUARD_BANK_DATABASE_URL."
+        )
+    return _create_engine_from_url(settings.database_url.get_secret_value(), settings)
+
+
+def create_migration_engine(settings: Settings) -> Engine:
+    """Create the Alembic migration Engine strictly from ``migration_database_url``.
+
+    Never falls back to the runtime or administrator URL.
+    """
+    if settings.migration_database_url is None:
+        raise ValueError(
+            "Migration database URL is not configured. "
+            "Set FINGUARD_BANK_MIGRATION_DATABASE_URL."
+        )
+    return _create_engine_from_url(
+        settings.migration_database_url.get_secret_value(),
+        settings,
+    )
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:

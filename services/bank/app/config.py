@@ -18,10 +18,12 @@ class Settings(BaseSettings):
     debug: bool = False
     log_level: str = "INFO"
 
-    # Loaded from FINGUARD_BANK_DATABASE_URL. Kept optional so importing the app
-    # and running non-DB tests never require database credentials.
-    # SecretStr masks the URL in repr()/str() so credentials are not logged.
+    # Loaded from FINGUARD_BANK_DATABASE_URL (runtime) and
+    # FINGUARD_BANK_MIGRATION_DATABASE_URL (Alembic migrations). Kept optional
+    # so importing the app and non-DB tests never require database credentials.
+    # SecretStr masks both URLs in repr()/str() so credentials are not logged.
     database_url: SecretStr | None = None
+    migration_database_url: SecretStr | None = None
     db_pool_size: int = Field(default=5, ge=1)
     db_max_overflow: int = Field(default=5, ge=0)
     db_pool_timeout: int = Field(default=30, ge=1)
@@ -38,13 +40,13 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    @field_validator("database_url")
+    @field_validator("database_url", "migration_database_url")
     @classmethod
     def _reject_blank_database_url(
         cls, value: SecretStr | None
     ) -> SecretStr | None:
         if value is not None and not value.get_secret_value().strip():
-            raise ValueError("database_url must not be empty or whitespace")
+            raise ValueError("database URL must not be empty or whitespace")
         return value
 
 

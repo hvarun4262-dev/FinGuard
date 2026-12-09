@@ -11,7 +11,7 @@ from alembic import context
 from sqlalchemy import Connection
 
 from app.config import Settings, get_settings
-from app.db import Base, create_db_engine
+from app.db import Base, create_migration_engine
 import app.models  # noqa: F401 - register domain ORM models onto Base.metadata
 
 config = context.config
@@ -25,12 +25,13 @@ target_metadata = Base.metadata
 
 
 def _get_database_url(settings: Settings) -> str:
-    """Return the configured database URL without placing secrets into ConfigParser."""
-    if settings.database_url is None:
+    """Return the migration database URL without placing secrets into ConfigParser."""
+    if settings.migration_database_url is None:
         raise ValueError(
-            "Database URL is not configured. Set FINGUARD_BANK_DATABASE_URL."
+            "Migration database URL is not configured. "
+            "Set FINGUARD_BANK_MIGRATION_DATABASE_URL."
         )
-    return settings.database_url.get_secret_value()
+    return settings.migration_database_url.get_secret_value()
 
 
 def _run_migrations_with_connection(connection: Connection) -> None:
@@ -69,7 +70,7 @@ def run_migrations_online() -> None:
         _run_migrations_with_connection(provided_connection)
         return
 
-    engine = create_db_engine(get_settings())
+    engine = create_migration_engine(get_settings())
     try:
         with engine.connect() as connection:
             _run_migrations_with_connection(connection)
