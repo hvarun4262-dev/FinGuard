@@ -45,7 +45,7 @@ class LedgerEntry(Base):
         CheckConstraint("entry_index IN (1, 2)", name="entry_index_valid"),
         CheckConstraint("entry_type IN ('debit', 'credit')", name="entry_type_valid"),
         CheckConstraint("amount_minor > 0", name="amount_positive"),
-        CheckConstraint("currency = 'USD'", name="currency_usd_only"),
+        CheckConstraint("currency = 'INR'", name="currency_inr_only"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

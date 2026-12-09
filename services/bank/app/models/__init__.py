@@ -5,7 +5,11 @@ to ``app.db.Base.metadata`` without introducing circular imports into ``app.db``
 """
 
 from app.models.account import Account
-from app.models.audit_event import AuditEvent
+from app.models.audit_event import (
+    GENESIS_AUDIT_PREV_HASH,
+    AuditEvent,
+    compute_audit_event_hash,
+)
 from app.models.enums import (
     ACCOUNT_TYPE_NORMAL_BALANCE,
     CURRENCY_MINOR_UNITS,
@@ -30,10 +34,12 @@ __all__ = [
     "AccountType",
     "AuditEvent",
     "AuditOutcome",
+    "GENESIS_AUDIT_PREV_HASH",
     "LedgerEntry",
     "LedgerEntryType",
     "NormalBalance",
     "Transaction",
     "TransactionStatus",
     "TransactionType",
+    "compute_audit_event_hash",
 ]

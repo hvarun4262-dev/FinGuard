@@ -7,9 +7,9 @@ migrations straightforward and unit tests portable across SQLite and PostgreSQL.
 
 from enum import Enum
 
-# Single-currency USD simulation initially; minor-unit scaling stays explicit so
-# future multi-currency support cannot accidentally treat cents uniformly.
-CURRENCY_MINOR_UNITS: dict[str, int] = {"USD": 2}
+# Single-currency INR simulation initially (1 INR = 100 paise); integer minor
+# units keep financial arithmetic exact and avoid floating-point rounding.
+CURRENCY_MINOR_UNITS: dict[str, int] = {"INR": 2}
 SUPPORTED_CURRENCIES: tuple[str, ...] = tuple(CURRENCY_MINOR_UNITS.keys())
 
 

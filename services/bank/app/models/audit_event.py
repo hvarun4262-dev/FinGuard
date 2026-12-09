@@ -1,10 +1,14 @@
 """SQLAlchemy ORM model for security and financial audit events (`audit_events`)."""
 
-from datetime import datetime
+from datetime import datetime, timezone
+import hashlib
+import json
 from typing import TYPE_CHECKING, Any
 import uuid
 
 from sqlalchemy import (
+    BigInteger,
+    CHAR,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -26,16 +30,83 @@ if TYPE_CHECKING:
     from app.models.transaction import Transaction
 
 
+GENESIS_AUDIT_PREV_HASH: str = "0" * 64
+
+
+def compute_audit_event_hash(
+    *,
+    seq: int,
+    prev_hash: str,
+    event_type: str,
+    outcome: str,
+    actor_type: str,
+    actor_id: str,
+    correlation_id: str | None,
+    account_id: uuid.UUID | None,
+    transaction_id: uuid.UUID | None,
+    attempt_id: uuid.UUID | None,
+    details: dict[str, Any],
+    created_at: datetime,
+) -> str:
+    """Compute a deterministic SHA-256 hex digest over immutable audit fields."""
+    if seq < 1:
+        raise ValueError("Audit sequence number must be >= 1.")
+    if len(prev_hash) != 64 or not all(ch in "0123456789abcdef" for ch in prev_hash):
+        raise ValueError("prev_hash must be a 64-character lowercase hex string.")
+    if created_at.tzinfo is None:
+        raise ValueError("created_at must be timezone-aware for canonical hashing.")
+
+    payload = {
+        "seq": seq,
+        "prev_hash": prev_hash,
+        "event_type": event_type,
+        "outcome": outcome,
+        "actor_type": actor_type,
+        "actor_id": actor_id,
+        "correlation_id": correlation_id,
+        "account_id": str(account_id) if account_id is not None else None,
+        "transaction_id": str(transaction_id) if transaction_id is not None else None,
+        "attempt_id": str(attempt_id) if attempt_id is not None else None,
+        "details": details,
+        "created_at": created_at.astimezone(timezone.utc).isoformat(),
+    }
+    canonical_bytes = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
 class AuditEvent(Base):
     """Structured security and financial event log row (`audit_events`).
 
     Uses ``JSONB`` on PostgreSQL with a portable ``JSON`` fallback so SQLite
-    unit tests run without PostgreSQL extensions. Append-only triggers and
-    audit logging services are intentionally deferred to later domain stages.
+    unit tests run without PostgreSQL extensions. Append-only triggers and the
+    audit append service are intentionally deferred to later domain stages.
+
+    Hash-Chain & Concurrency Protocol:
+        - ``seq`` is a strictly positive monotonic sequence number.
+        - ``prev_hash`` links to the prior event's ``event_hash`` (or
+          ``GENESIS_AUDIT_PREV_HASH`` for ``seq = 1``).
+        - ``event_hash`` stores the SHA-256 digest from
+          ``compute_audit_event_hash``.
+        - Concurrent writers in PostgreSQL serialize chain appends inside the
+          database transaction using ``pg_advisory_xact_lock(...)``:
+          (1) acquire chain lock, (2) read latest ``seq`` and ``event_hash``,
+          (3) construct next event, (4) compute ``event_hash``, (5) insert row,
+          (6) commit atomically with the business operation.
+        - Hash chaining provides tamper evidence upon independent verification;
+          it does not prevent a PostgreSQL superuser or table owner from
+          rewriting history.
     """
 
     __tablename__ = "audit_events"
     __table_args__ = (
+        CheckConstraint("seq >= 1", name="seq_positive"),
+        CheckConstraint("length(prev_hash) = 64", name="prev_hash_length"),
+        CheckConstraint("length(event_hash) = 64", name="event_hash_length"),
         CheckConstraint(
             "outcome IN ('allowed', 'denied', 'error', 'info')",
             name="outcome_valid",
@@ -59,6 +130,9 @@ class AuditEvent(Base):
         primary_key=True,
         default=uuid.uuid4,
     )
+    seq: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    prev_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    event_hash: Mapped[str] = mapped_column(CHAR(64), unique=True, nullable=False)
     event_type: Mapped[str] = mapped_column(String(64), nullable=False)
     outcome: Mapped[str] = mapped_column(String(24), nullable=False)
     actor_type: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -67,7 +67,7 @@ class Transaction(Base):
             name="status_valid",
         ),
         CheckConstraint("amount_minor > 0", name="amount_positive"),
-        CheckConstraint("currency = 'USD'", name="currency_usd_only"),
+        CheckConstraint("currency = 'INR'", name="currency_inr_only"),
         CheckConstraint(
             "source_account_id <> destination_account_id",
             name="source_destination_differ",

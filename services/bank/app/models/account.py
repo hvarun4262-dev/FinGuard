@@ -26,10 +26,10 @@ if TYPE_CHECKING:
 
 
 class Account(Base):
-    """Simulated bank account holding cached USD minor-unit balances.
+    """Simulated bank account holding cached INR minor-unit (paise) balances.
 
     Ordinary database CHECK constraints protect account classification, the
-    exact account_type -> normal_balance mapping, USD-only currency, valid
+    exact account_type -> normal_balance mapping, INR-only currency, valid
     operational states, non-empty identity fields, and non-negative balances.
     Triggers preventing unauthorized mutation or enforcing ledger-derived
     balances belong to later database stages.
@@ -50,7 +50,7 @@ class Account(Base):
             "OR (account_type = 'clearing' AND normal_balance = 'debit')",
             name="account_type_normal_balance_match",
         ),
-        CheckConstraint("currency = 'USD'", name="currency_usd_only"),
+        CheckConstraint("currency = 'INR'", name="currency_inr_only"),
         CheckConstraint("balance_minor >= 0", name="balance_non_negative"),
         CheckConstraint(
             "status IN ('active', 'frozen', 'closed')",
