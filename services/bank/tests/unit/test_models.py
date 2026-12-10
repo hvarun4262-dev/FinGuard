@@ -56,6 +56,8 @@ from app.models import (
     LedgerEntry,
     LedgerEntryType,
     NormalBalance,
+    Payment,
+    PaymentStatus,
     Transaction,
     TransactionStatus,
     TransactionType,
@@ -160,6 +162,30 @@ def _make_invoice(
     return Invoice(**fields)
 
 
+def _make_payment(
+    invoice_id: uuid.UUID | None,
+    beneficiary_id: uuid.UUID | None,
+    source_account_id: uuid.UUID | None,
+    **overrides: Any,
+) -> Payment:
+    """Build a valid synthetic Payment with customizable fields."""
+    suffix = uuid.uuid4().hex[:8]
+    fields: dict[str, Any] = {
+        "payment_reference": f"PAY-{suffix}",
+        "idempotency_key": f"PAY-IDEM-{suffix}",
+        "invoice_id": invoice_id,
+        "beneficiary_id": beneficiary_id,
+        "source_account_id": source_account_id,
+        "amount_minor": 125_000,
+        "currency": "INR",
+        "proposed_by_type": "operator",
+        "proposed_by_id": "op-alice",
+        "purpose": f"Settle invoice {suffix}",
+    }
+    fields.update(overrides)
+    return Payment(**fields)
+
+
 def _make_transaction(
     source_account_id: uuid.UUID | None,
     destination_account_id: uuid.UUID | None,
@@ -253,13 +279,22 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
         "accounts",
         "beneficiaries",
         "invoices",
+        "payments",
         "transactions",
         "ledger_entries",
         "audit_events",
     }
     assert set(Base.metadata.tables.keys()) == expected_tables
 
-    for model in (Account, Beneficiary, Invoice, Transaction, LedgerEntry, AuditEvent):
+    for model in (
+        Account,
+        Beneficiary,
+        Invoice,
+        Payment,
+        Transaction,
+        LedgerEntry,
+        AuditEvent,
+    ):
         assert model.metadata is Base.metadata
 
     assert CURRENCY_MINOR_UNITS == {"INR": 2}
@@ -286,6 +321,14 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     invoice_indexes_pg = "\n".join(
         str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
         for index in Invoice.__table__.indexes
+    )
+    payment_pg = str(CreateTable(Payment.__table__).compile(dialect=pg_dialect)).upper()
+    payment_sqlite = str(
+        CreateTable(Payment.__table__).compile(dialect=sqlite_dialect)
+    ).upper()
+    payment_indexes_pg = "\n".join(
+        str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
+        for index in Payment.__table__.indexes
     )
     tx_pg = str(CreateTable(Transaction.__table__).compile(dialect=pg_dialect)).upper()
     ledger_pg = str(
@@ -335,6 +378,33 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "IX_INVOICES_BENEFICIARY_ID" in invoice_indexes_pg
     assert "CREATE TABLE INVOICES" in invoice_sqlite
     assert "ON DELETE RESTRICT" in invoice_sqlite
+    assert "CREATE TABLE PAYMENTS" in payment_pg
+    assert "UUID" in payment_pg
+    assert "VARCHAR(64)" in payment_pg
+    assert "VARCHAR(128)" in payment_pg
+    assert "BIGINT" in payment_pg
+    assert "CHAR(3)" in payment_pg
+    assert "VARCHAR(24)" in payment_pg
+    assert "VARCHAR(32)" in payment_pg
+    assert "VARCHAR(255)" in payment_pg
+    assert "TIMESTAMP WITH TIME ZONE" in payment_pg
+    assert "UQ_PAYMENTS_PAYMENT_REFERENCE" in payment_pg
+    assert "UQ_PAYMENTS_IDEMPOTENCY_KEY" in payment_pg
+    assert "UQ_PAYMENTS_TRANSACTION_ID" in payment_pg
+    assert "ON DELETE RESTRICT" in payment_pg
+    assert "CK_PAYMENTS_AMOUNT_POSITIVE" in payment_pg
+    assert "CK_PAYMENTS_CURRENCY_INR_ONLY" in payment_pg
+    assert "CK_PAYMENTS_STATUS_VALID" in payment_pg
+    assert "CK_PAYMENTS_EXECUTED_AT_CONSISTENCY" in payment_pg
+    assert "CK_PAYMENTS_REVERSED_AT_CONSISTENCY" in payment_pg
+    assert "IX_PAYMENTS_INVOICE_ID" in payment_indexes_pg
+    assert "IX_PAYMENTS_BENEFICIARY_ID" in payment_indexes_pg
+    assert "IX_PAYMENTS_SOURCE_ACCOUNT_ID" in payment_indexes_pg
+    assert "IX_PAYMENTS_GATEWAY_DECISION_AUDIT_ID" in payment_indexes_pg
+    assert "CREATE UNIQUE INDEX UQ_PAYMENTS_ACTIVE_INVOICE" in payment_indexes_pg
+    assert "WHERE STATUS IN ('PROPOSED', 'GATEWAY_APPROVED', 'APPROVED', 'EXECUTED')" in payment_indexes_pg
+    assert "CREATE TABLE PAYMENTS" in payment_sqlite
+    assert "ON DELETE RESTRICT" in payment_sqlite
     assert "ON DELETE RESTRICT" in tx_pg
     assert "SMALLINT" in ledger_pg
     assert "ON DELETE RESTRICT" in ledger_pg
@@ -1705,3 +1775,496 @@ def test_foreign_keys_use_restrict_on_delete(db_session: Session) -> None:
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def _create_payment_prerequisites(
+    db_session: Session,
+) -> tuple[Beneficiary, Invoice, Account]:
+    """Create and persist a valid Beneficiary, Invoice, and operating Account."""
+    beneficiary = _make_beneficiary()
+    db_session.add(beneficiary)
+    db_session.flush()
+
+    invoice = _make_invoice(beneficiary.id)
+    source_account = _make_account(
+        account_type=AccountType.OPERATING.value,
+        normal_balance=NormalBalance.CREDIT.value,
+    )
+    db_session.add_all([invoice, source_account])
+    db_session.commit()
+    return beneficiary, invoice, source_account
+
+
+def test_payment_column_types_and_lengths() -> None:
+    """Payment columns must match documented SQLAlchemy types and string lengths."""
+    cols = Payment.__table__.columns
+
+    assert isinstance(cols["id"].type, Uuid)
+    assert isinstance(cols["payment_reference"].type, String)
+    assert cols["payment_reference"].type.length == 64
+    assert isinstance(cols["idempotency_key"].type, String)
+    assert cols["idempotency_key"].type.length == 128
+    assert isinstance(cols["invoice_id"].type, Uuid)
+    assert isinstance(cols["beneficiary_id"].type, Uuid)
+    assert isinstance(cols["source_account_id"].type, Uuid)
+    assert isinstance(cols["amount_minor"].type, BigInteger)
+    assert isinstance(cols["currency"].type, CHAR)
+    assert cols["currency"].type.length == 3
+    assert isinstance(cols["status"].type, String)
+    assert cols["status"].type.length == 24
+    assert isinstance(cols["proposed_by_type"].type, String)
+    assert cols["proposed_by_type"].type.length == 32
+    assert isinstance(cols["proposed_by_id"].type, String)
+    assert cols["proposed_by_id"].type.length == 128
+    for text_col in (
+        "purpose",
+        "rejection_reason",
+        "failure_reason",
+        "cancellation_reason",
+    ):
+        assert isinstance(cols[text_col].type, String)
+        assert cols[text_col].type.length == 255
+    assert isinstance(cols["gateway_decision_audit_id"].type, Uuid)
+    assert isinstance(cols["approval_id"].type, Uuid)
+    assert isinstance(cols["transaction_id"].type, Uuid)
+    for ts_col in ("created_at", "updated_at", "executed_at", "reversed_at"):
+        assert isinstance(cols[ts_col].type, DateTime)
+        assert cols[ts_col].type.timezone is True
+
+
+def test_payment_defaults_proposed_and_generates_distinct_uuids(
+    db_session: Session,
+) -> None:
+    """New Payment instances default to proposed with distinct UUID primary keys."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    second_invoice = _make_invoice(beneficiary.id)
+    db_session.add(second_invoice)
+    db_session.commit()
+
+    first = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        purpose=None,
+    )
+    second = _make_payment(
+        second_invoice.id,
+        beneficiary.id,
+        source_account.id,
+    )
+
+    assert first.status == PaymentStatus.PROPOSED.value
+    assert isinstance(first.id, uuid.UUID)
+    assert isinstance(second.id, uuid.UUID)
+    assert first.id != second.id
+
+    db_session.add_all([first, second])
+    db_session.commit()
+    db_session.expire_all()
+
+    reloaded = db_session.get(Payment, first.id)
+    assert reloaded is not None
+    assert reloaded.invoice is not None
+    assert reloaded.invoice.id == invoice.id
+    assert reloaded.beneficiary is not None
+    assert reloaded.beneficiary.id == beneficiary.id
+    assert reloaded.source_account is not None
+    assert reloaded.source_account.id == source_account.id
+    assert reloaded.purpose is None
+    assert reloaded.rejection_reason is None
+    assert reloaded.failure_reason is None
+    assert reloaded.cancellation_reason is None
+    assert reloaded.gateway_decision_audit_id is None
+    assert reloaded.approval_id is None
+    assert reloaded.transaction_id is None
+    assert reloaded.executed_at is None
+    assert reloaded.reversed_at is None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        PaymentStatus.PROPOSED.value,
+        PaymentStatus.GATEWAY_APPROVED.value,
+        PaymentStatus.APPROVED.value,
+        PaymentStatus.EXECUTED.value,
+        PaymentStatus.REJECTED.value,
+        PaymentStatus.FAILED.value,
+        PaymentStatus.CANCELLED.value,
+        PaymentStatus.REVERSED.value,
+    ],
+)
+def test_payment_valid_statuses_persist(
+    db_session: Session,
+    status: str,
+) -> None:
+    """All 8 approved PaymentStatus values persist with valid timestamp combinations."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    now = utc_now()
+    executed_at = (
+        now
+        if status in {PaymentStatus.EXECUTED.value, PaymentStatus.REVERSED.value}
+        else None
+    )
+    reversed_at = now if status == PaymentStatus.REVERSED.value else None
+
+    payment = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        status=status,
+        executed_at=executed_at,
+        reversed_at=reversed_at,
+    )
+    db_session.add(payment)
+    db_session.commit()
+
+    reloaded = db_session.get(Payment, payment.id)
+    assert reloaded is not None
+    assert reloaded.status == status
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "payment_reference",
+        "idempotency_key",
+        "invoice_id",
+        "beneficiary_id",
+        "source_account_id",
+        "amount_minor",
+        "currency",
+        "status",
+        "proposed_by_type",
+        "proposed_by_id",
+    ],
+)
+def test_payment_required_fields_reject_null(
+    db_session: Session,
+    missing_field: str,
+) -> None:
+    """Setting any required Payment column to None must fail NOT NULL constraints."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+
+    payment_kwargs: dict[str, Any] = {
+        "invoice_id": invoice.id,
+        "beneficiary_id": beneficiary.id,
+        "source_account_id": source_account.id,
+        missing_field: None,
+    }
+    payment = _make_payment(**payment_kwargs)
+    db_session.add(payment)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    "blank_field",
+    ["payment_reference", "idempotency_key", "proposed_by_type", "proposed_by_id"],
+)
+@pytest.mark.parametrize("blank_value", ["", "   "])
+def test_payment_required_text_fields_reject_empty_or_whitespace(
+    db_session: Session,
+    blank_field: str,
+    blank_value: str,
+) -> None:
+    """Blank or whitespace-only required Payment text fields must fail CHECK."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+
+    payment = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        **{blank_field: blank_value},
+    )
+    db_session.add(payment)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_payment_amount_currency_status_and_timestamp_consistency_constraints(
+    db_session: Session,
+) -> None:
+    """Payment CHECK constraints guard > 0 amount, INR currency, status, and timestamps."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    now = utc_now()
+
+    invalid_cases: list[dict[str, Any]] = [
+        {"amount_minor": 0},
+        {"amount_minor": -1},
+        {"amount_minor": -50_000},
+        {"currency": "USD"},
+        {"currency": "EUR"},
+        {"currency": "IN"},
+        {"currency": "inr"},
+        {"currency": "₹"},
+        {"status": "pending"},
+        {"status": "authorized"},
+        {"status": "settled"},
+        {"status": "PROPOSED"},
+        {"status": ""},
+        {"status": PaymentStatus.EXECUTED.value, "executed_at": None},
+        {"status": PaymentStatus.REVERSED.value, "executed_at": None, "reversed_at": now},
+        {"status": PaymentStatus.REVERSED.value, "executed_at": now, "reversed_at": None},
+        {"status": PaymentStatus.PROPOSED.value, "executed_at": now},
+        {"status": PaymentStatus.APPROVED.value, "executed_at": now},
+        {"status": PaymentStatus.CANCELLED.value, "reversed_at": now},
+        {"status": PaymentStatus.EXECUTED.value, "executed_at": now, "reversed_at": now},
+    ]
+
+    for overrides in invalid_cases:
+        bad_payment = _make_payment(
+            invoice.id,
+            beneficiary.id,
+            source_account.id,
+            **overrides,
+        )
+        db_session.add(bad_payment)
+        try:
+            db_session.flush()
+        except IntegrityError:
+            db_session.rollback()
+        else:
+            db_session.rollback()
+            pytest.fail(
+                f"Expected IntegrityError for invalid Payment case: {overrides!r}"
+            )
+
+    # Boundary valid case: 1 paisa minimum.
+    boundary = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        amount_minor=1,
+    )
+    db_session.add(boundary)
+    db_session.commit()
+    assert boundary.amount_minor == 1
+
+
+def test_payment_foreign_keys_and_on_delete_restrict(
+    db_session: Session,
+) -> None:
+    """Payment enforces valid FKs and ON DELETE RESTRICT across all referenced tables."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    clearing = _make_account(
+        account_type=AccountType.CLEARING.value,
+        normal_balance=NormalBalance.DEBIT.value,
+    )
+    unreferenced_ben = _make_beneficiary()
+    db_session.add_all([clearing, unreferenced_ben])
+    db_session.flush()
+
+    audit_event = _make_audit_event(event_type="gateway.payment.allowed")
+    tx = _make_transaction(
+        source_account.id,
+        clearing.id,
+        transaction_type=TransactionType.SIMULATED_PAYOUT.value,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add_all([audit_event, tx])
+    db_session.commit()
+
+    # Nonexistent FKs must fail immediately.
+    for bad_fk in (
+        {"invoice_id": uuid.uuid4()},
+        {"beneficiary_id": uuid.uuid4()},
+        {"source_account_id": uuid.uuid4()},
+        {"gateway_decision_audit_id": uuid.uuid4()},
+        {"transaction_id": uuid.uuid4()},
+    ):
+        orphan_kwargs: dict[str, Any] = {
+            "invoice_id": invoice.id,
+            "beneficiary_id": beneficiary.id,
+            "source_account_id": source_account.id,
+            **bad_fk,
+        }
+        orphan = _make_payment(**orphan_kwargs)
+        db_session.add(orphan)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    payment = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.EXECUTED.value,
+        gateway_decision_audit_id=audit_event.id,
+        approval_id=uuid.uuid4(),
+        transaction_id=tx.id,
+        executed_at=utc_now(),
+    )
+    db_session.add(payment)
+    db_session.commit()
+
+    # Deleting any referenced row must fail with ON DELETE RESTRICT.
+    for referenced in (invoice, beneficiary, source_account, audit_event, tx):
+        db_session.delete(referenced)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # Unreferenced beneficiary can still be deleted.
+    db_session.delete(unreferenced_ben)
+    db_session.commit()
+    assert db_session.get(Payment, payment.id) is not None
+
+
+def test_payment_uniqueness_and_active_invoice_partial_index(
+    db_session: Session,
+) -> None:
+    """Payment enforces unique reference/idempotency/tx and one active payment per invoice."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    second_invoice = _make_invoice(beneficiary.id)
+    clearing = _make_account(
+        account_type=AccountType.CLEARING.value,
+        normal_balance=NormalBalance.DEBIT.value,
+    )
+    db_session.add_all([second_invoice, clearing])
+    db_session.flush()
+
+    tx = _make_transaction(
+        source_account.id,
+        clearing.id,
+        transaction_type=TransactionType.SIMULATED_PAYOUT.value,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add(tx)
+    db_session.commit()
+
+    # Inactive terminal states (rejected, failed, cancelled, reversed) do not block
+    # a subsequent active proposal for the same invoice.
+    now = utc_now()
+    for terminal_status, exec_ts, rev_ts in (
+        (PaymentStatus.REJECTED.value, None, None),
+        (PaymentStatus.FAILED.value, None, None),
+        (PaymentStatus.CANCELLED.value, None, None),
+        (PaymentStatus.REVERSED.value, now, now),
+    ):
+        prior = _make_payment(
+            invoice.id,
+            beneficiary.id,
+            source_account.id,
+            status=terminal_status,
+            executed_at=exec_ts,
+            reversed_at=rev_ts,
+        )
+        db_session.add(prior)
+    db_session.commit()
+
+    active_payment = _make_payment(
+        invoice.id,
+        beneficiary.id,
+        source_account.id,
+        payment_reference="PAY-ACTIVE-1",
+        idempotency_key="PAY-IDEM-ACTIVE-1",
+        status=PaymentStatus.PROPOSED.value,
+        transaction_id=tx.id,
+    )
+    db_session.add(active_payment)
+    db_session.commit()
+
+    # Duplicate payment_reference fails.
+    dup_ref = _make_payment(
+        second_invoice.id,
+        beneficiary.id,
+        source_account.id,
+        payment_reference="PAY-ACTIVE-1",
+    )
+    db_session.add(dup_ref)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Duplicate idempotency_key fails.
+    dup_idem = _make_payment(
+        second_invoice.id,
+        beneficiary.id,
+        source_account.id,
+        idempotency_key="PAY-IDEM-ACTIVE-1",
+    )
+    db_session.add(dup_idem)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Duplicate non-null transaction_id fails.
+    dup_tx = _make_payment(
+        second_invoice.id,
+        beneficiary.id,
+        source_account.id,
+        transaction_id=tx.id,
+    )
+    db_session.add(dup_tx)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Second active/executed payment for the same invoice fails partial unique index.
+    for conflicting_status, exec_ts in (
+        (PaymentStatus.PROPOSED.value, None),
+        (PaymentStatus.GATEWAY_APPROVED.value, None),
+        (PaymentStatus.APPROVED.value, None),
+        (PaymentStatus.EXECUTED.value, now),
+    ):
+        dup_active_invoice = _make_payment(
+            invoice.id,
+            beneficiary.id,
+            source_account.id,
+            status=conflicting_status,
+            executed_at=exec_ts,
+        )
+        db_session.add(dup_active_invoice)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+
+def test_payment_timestamp_defaults_timezone_awareness_and_onupdate(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Payment timestamps default to UTC, stay timezone-aware, and advance updated_at."""
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    second_invoice = _make_invoice(beneficiary.id)
+    db_session.add(second_invoice)
+    db_session.commit()
+
+    defaulted = _make_payment(invoice.id, beneficiary.id, source_account.id)
+    db_session.add(defaulted)
+    db_session.flush()
+
+    assert defaulted.created_at is not None
+    assert defaulted.updated_at is not None
+    assert defaulted.created_at.tzinfo is not None
+    assert defaulted.updated_at.tzinfo is not None
+    assert defaulted.created_at.utcoffset() == timedelta(0)
+    assert defaulted.updated_at.utcoffset() == timedelta(0)
+
+    t1 = datetime(2026, 12, 10, 10, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 11, 15, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(clock, "utc_now", lambda: t1)
+    tracked = _make_payment(second_invoice.id, beneficiary.id, source_account.id)
+    db_session.add(tracked)
+    db_session.flush()
+
+    assert tracked.created_at == t1
+    assert tracked.updated_at == t1
+
+    monkeypatch.setattr(clock, "utc_now", lambda: t2)
+    tracked.status = PaymentStatus.CANCELLED.value
+    tracked.cancellation_reason = "Operator cancelled duplicate proposal"
+    db_session.flush()
+
+    assert tracked.created_at == t1
+    assert tracked.updated_at == t2
+    assert tracked.updated_at.tzinfo is timezone.utc
+

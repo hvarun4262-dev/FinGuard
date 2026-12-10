@@ -62,6 +62,7 @@ def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> Non
         "accounts",
         "beneficiaries",
         "invoices",
+        "payments",
         "transactions",
         "ledger_entries",
         "audit_events",
