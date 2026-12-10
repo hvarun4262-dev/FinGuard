@@ -13,14 +13,29 @@ and ``docs/adr/0006-principal-authorization.md``:
   derived strictly server-side from ``principal_type`` and cannot be supplied or
   overridden by callers.
 
-Configuration-based token digest verification, multi-digest rotation, FastAPI
-authentication middleware, and route dependencies belong to subsequent tasks.
+Configuration-based token digest verification and multi-digest rotation are
+implemented via ``BearerTokenVerifier`` using SHA-256 hex digests and
+``hmac.compare_digest``. FastAPI authentication middleware and route
+dependencies belong to subsequent tasks.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
+import hashlib
+import hmac
+import logging
 from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+from fastapi import HTTPException, status
+
+if TYPE_CHECKING:
+    from app.config import Settings
+
+logger = logging.getLogger(__name__)
+
+_HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdef")
 
 
 class AuthorizationTypeError(ValueError):
@@ -37,6 +52,21 @@ class ForbiddenHttpPrincipalTypeError(AuthorizationTypeError):
 
 class UnknownPermissionError(AuthorizationTypeError):
     """Raised when a permission string is not in the approved 16-item catalogue."""
+
+
+class AuthenticationConfigError(AuthorizationTypeError):
+    """Raised when bearer-token configuration is malformed or ambiguous."""
+
+
+class AuthenticationError(HTTPException):
+    """Fail-closed HTTP 401 authentication error with zero credential leakage."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
 
 class PrincipalType(str, Enum):
@@ -224,3 +254,153 @@ class Principal:
 
         object.__setattr__(self, "principal_type", resolved_type)
         object.__setattr__(self, "permissions", derived_permissions)
+
+
+def validate_sha256_hex_digest(value: object) -> str:
+    """Validate a 64-character lowercase hexadecimal SHA-256 digest.
+
+    Never includes the supplied value in error messages so accidental
+    plaintext tokens in configuration are not exposed.
+    """
+    if not isinstance(value, str):
+        raise AuthenticationConfigError("Token digest must be a string.")
+    if len(value) != 64 or not all(ch in _HEX_DIGITS for ch in value):
+        raise AuthenticationConfigError(
+            "Token digest must be a 64-character lowercase hexadecimal SHA-256 digest."
+        )
+    return value
+
+
+def hash_bearer_token(token: str) -> str:
+    """Return the lowercase hexadecimal SHA-256 digest of a bearer token."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def extract_bearer_token(authorization_header: object) -> str:
+    """Extract an opaque bearer token from an Authorization header value.
+
+    Fails closed with ``AuthenticationError`` (HTTP 401) on missing,
+    non-string, non-Bearer, empty, whitespace-containing, or non-printable
+    headers without logging or echoing header contents.
+    """
+    if not isinstance(authorization_header, str):
+        logger.warning("Bearer token authentication failed.")
+        raise AuthenticationError()
+
+    scheme, sep, token = authorization_header.partition(" ")
+    if (
+        sep != " "
+        or scheme.lower() != "bearer"
+        or not token
+        or not token.isprintable()
+        or any(ch.isspace() for ch in token)
+    ):
+        logger.warning("Bearer token authentication failed.")
+        raise AuthenticationError()
+
+    return token
+
+
+def _extract_digest_value(raw_digest: object) -> str:
+    """Read a digest string from ``SecretStr`` or ``str`` and validate SHA-256 hex."""
+    get_secret = getattr(raw_digest, "get_secret_value", None)
+    digest_value = get_secret() if callable(get_secret) else raw_digest
+    return validate_sha256_hex_digest(digest_value)
+
+
+class BearerTokenVerifier:
+    """Configuration-backed verifier mapping SHA-256 token digests to Principals.
+
+    Each configured entry binds one or more validated SHA-256 hex digests to a
+    ``(principal_id, principal_type)`` pair. Incoming tokens are hashed with
+    SHA-256 and compared via ``hmac.compare_digest``; permissions are derived
+    strictly server-side from ``PRINCIPAL_TYPE_PERMISSIONS``.
+    """
+
+    def __init__(self, principal_configs: Sequence[object]) -> None:
+        entries: list[tuple[str, Principal]] = []
+        seen_principals: set[str] = set()
+        seen_digests: set[str] = set()
+
+        for config_item in principal_configs:
+            principal_id = getattr(config_item, "principal_id", None)
+            principal_type = getattr(config_item, "principal_type", None)
+            raw_digests = getattr(config_item, "token_digests", None)
+
+            if not isinstance(principal_id, str) or not principal_id.strip():
+                raise AuthenticationConfigError(
+                    "Configured principal_id must be a non-empty string."
+                )
+            if principal_id in seen_principals:
+                raise AuthenticationConfigError(
+                    f"Duplicate principal_id {principal_id!r} in auth configuration."
+                )
+            seen_principals.add(principal_id)
+
+            principal = Principal(
+                principal_id=principal_id,
+                principal_type=principal_type,  # type: ignore[arg-type]
+            )
+
+            if (
+                raw_digests is None
+                or isinstance(raw_digests, (str, bytes))
+                or not isinstance(raw_digests, Sequence)
+                or len(raw_digests) == 0
+            ):
+                raise AuthenticationConfigError(
+                    "Configured principal must define at least one SHA-256 token digest."
+                )
+
+            for raw_digest in raw_digests:
+                digest = _extract_digest_value(raw_digest)
+                if digest in seen_digests:
+                    raise AuthenticationConfigError(
+                        "Duplicate token digest in auth configuration."
+                    )
+                seen_digests.add(digest)
+                entries.append((digest, principal))
+
+        self._digest_entries: tuple[tuple[str, Principal], ...] = tuple(entries)
+
+    @classmethod
+    def from_settings(cls, settings: "Settings") -> "BearerTokenVerifier":
+        """Build a ``BearerTokenVerifier`` from ``Settings.auth_principals``."""
+        return cls(settings.auth_principals)
+
+    @property
+    def is_configured(self) -> bool:
+        """Return True when at least one principal digest is configured."""
+        return len(self._digest_entries) > 0
+
+    def verify_token(self, token: object) -> Principal:
+        """Verify an extracted opaque bearer token using constant-time digest matching."""
+        if (
+            not isinstance(token, str)
+            or not token
+            or not token.isprintable()
+            or any(ch.isspace() for ch in token)
+        ):
+            logger.warning("Bearer token authentication failed.")
+            raise AuthenticationError()
+
+        if not self._digest_entries:
+            logger.warning("Bearer token authentication failed.")
+            raise AuthenticationError()
+
+        presented_digest = hash_bearer_token(token)
+        matched_principal: Principal | None = None
+        for configured_digest, principal in self._digest_entries:
+            if hmac.compare_digest(presented_digest, configured_digest):
+                matched_principal = principal
+
+        if matched_principal is None:
+            logger.warning("Bearer token authentication failed.")
+            raise AuthenticationError()
+
+        return matched_principal
+
+    def verify_authorization_header(self, authorization_header: object) -> Principal:
+        """Extract and verify a bearer token from an Authorization header value."""
+        token = extract_bearer_token(authorization_header)
+        return self.verify_token(token)

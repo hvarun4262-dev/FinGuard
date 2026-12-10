@@ -5,8 +5,55 @@ and fall back to safe local development defaults. Secrets and database
 credentials must never be hardcoded here.
 """
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.auth import parse_http_principal_type, validate_sha256_hex_digest
+
+
+class AuthPrincipalConfig(BaseModel):
+    """Configured HTTP principal identity and its SHA-256 hex token digests.
+
+    Supports multiple valid digests per principal for zero-downtime token
+    rotation and forbids extra fields (such as untrusted permission overrides).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    principal_id: str
+    principal_type: str
+    token_digests: tuple[SecretStr, ...]
+
+    @field_validator("principal_id")
+    @classmethod
+    def _validate_principal_id(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("principal_id must not be empty or whitespace")
+        return value
+
+    @field_validator("principal_type")
+    @classmethod
+    def _validate_principal_type(cls, value: str) -> str:
+        return parse_http_principal_type(value).value
+
+    @field_validator("token_digests")
+    @classmethod
+    def _validate_token_digests(
+        cls, value: tuple[SecretStr, ...]
+    ) -> tuple[SecretStr, ...]:
+        if not value:
+            raise ValueError(
+                "configured principal must define at least one SHA-256 token digest"
+            )
+        seen: set[str] = set()
+        for item in value:
+            digest = validate_sha256_hex_digest(item.get_secret_value())
+            if digest in seen:
+                raise ValueError(
+                    "duplicate token digest configured for the same principal"
+                )
+            seen.add(digest)
+        return value
 
 
 class Settings(BaseSettings):
@@ -31,6 +78,8 @@ class Settings(BaseSettings):
     db_pool_pre_ping: bool = True
     # Keep SQL statement echoing disabled by default to avoid noisy or sensitive logs.
     db_echo: bool = False
+    # Configured HTTP principals and SHA-256 token digests (no plaintext tokens).
+    auth_principals: tuple[AuthPrincipalConfig, ...] = ()
 
     # Prefixing env vars isolates Bank Service settings from OS vars and
     # future services (such as the Agent Service).
@@ -47,6 +96,28 @@ class Settings(BaseSettings):
     ) -> SecretStr | None:
         if value is not None and not value.get_secret_value().strip():
             raise ValueError("database URL must not be empty or whitespace")
+        return value
+
+    @field_validator("auth_principals")
+    @classmethod
+    def _validate_unique_principals_and_digests(
+        cls, value: tuple[AuthPrincipalConfig, ...]
+    ) -> tuple[AuthPrincipalConfig, ...]:
+        seen_principals: set[str] = set()
+        seen_digests: set[str] = set()
+        for entry in value:
+            if entry.principal_id in seen_principals:
+                raise ValueError(
+                    f"duplicate principal_id {entry.principal_id!r} in auth_principals"
+                )
+            seen_principals.add(entry.principal_id)
+            for digest_secret in entry.token_digests:
+                digest = digest_secret.get_secret_value()
+                if digest in seen_digests:
+                    raise ValueError(
+                        "duplicate token digest shared across principals in auth_principals"
+                    )
+                seen_digests.add(digest)
         return value
 
 
