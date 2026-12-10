@@ -22,6 +22,7 @@ def _clear_bank_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "FINGUARD_BANK_DB_POOL_RECYCLE",
         "FINGUARD_BANK_DB_POOL_PRE_PING",
         "FINGUARD_BANK_DB_ECHO",
+        "FINGUARD_BANK_AUTH_PRINCIPALS",
     ):
         monkeypatch.delenv(var_name, raising=False)
 
@@ -45,6 +46,7 @@ def test_default_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert settings.db_pool_recycle == 1800
     assert settings.db_pool_pre_ping is True
     assert settings.db_echo is False
+    assert settings.auth_principals == ()
 
 
 def test_environment_overrides_settings(monkeypatch: pytest.MonkeyPatch) -> None:
