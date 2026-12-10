@@ -16,11 +16,12 @@ and ``docs/adr/0006-principal-authorization.md``:
 Configuration-based token digest verification and multi-digest rotation are
 implemented via ``BearerTokenVerifier`` using SHA-256 hex digests and
 ``hmac.compare_digest``. Reusable FastAPI dependency injection is provided by
-``get_bearer_token_verifier`` and ``get_current_principal``; endpoint-level
-permission enforcement belongs to subsequent tasks.
+``get_bearer_token_verifier``, ``get_current_principal``, and
+``require_permission``; applying permissions to production routes and Security
+Gateway checks belong to subsequent tasks.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
@@ -69,6 +70,16 @@ class AuthenticationError(HTTPException):
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required.",
             headers={"WWW-Authenticate": "Bearer"},
+        )
+
+
+class AuthorizationError(HTTPException):
+    """Fail-closed HTTP 403 authorization error without leaking role/permission config."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Insufficient permissions.",
         )
 
 
@@ -448,3 +459,35 @@ def get_current_principal(
         logger.warning("Bearer token authentication failed.")
         raise AuthenticationError()
     return verifier.verify_authorization_header(auth_headers[0])
+
+
+def require_permission(
+    permission: Permission | str,
+) -> Callable[[Principal], Principal]:
+    """Return a FastAPI dependency enforcing that the Principal holds ``permission``.
+
+    Reuses ``get_current_principal`` for authentication (yielding HTTP 401 on
+    missing/invalid credentials), verifies the requested permission against both
+    ``PRINCIPAL_TYPE_PERMISSIONS`` and ``principal.permissions``, and raises
+    ``AuthorizationError`` (HTTP 403) when unauthorized.
+    """
+    required_permission = parse_permission(permission)
+
+    def _authorize_principal(
+        principal: Principal = Depends(get_current_principal),
+    ) -> Principal:
+        if not isinstance(principal, Principal):
+            logger.warning("Authorization denied.")
+            raise AuthenticationError()
+
+        expected_permissions = permissions_for_principal_type(principal.principal_type)
+        if (
+            required_permission not in expected_permissions
+            or required_permission not in principal.permissions
+        ):
+            logger.warning("Authorization denied.")
+            raise AuthorizationError()
+
+        return principal
+
+    return _authorize_principal
