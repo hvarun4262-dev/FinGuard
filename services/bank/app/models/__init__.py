@@ -10,6 +10,7 @@ from app.models.audit_event import (
     AuditEvent,
     compute_audit_event_hash,
 )
+from app.models.beneficiary import Beneficiary
 from app.models.enums import (
     ACCOUNT_TYPE_NORMAL_BALANCE,
     CURRENCY_MINOR_UNITS,
@@ -17,6 +18,7 @@ from app.models.enums import (
     AccountStatus,
     AccountType,
     AuditOutcome,
+    BeneficiaryStatus,
     LedgerEntryType,
     NormalBalance,
     TransactionStatus,
@@ -34,6 +36,8 @@ __all__ = [
     "AccountType",
     "AuditEvent",
     "AuditOutcome",
+    "Beneficiary",
+    "BeneficiaryStatus",
     "GENESIS_AUDIT_PREV_HASH",
     "LedgerEntry",
     "LedgerEntryType",

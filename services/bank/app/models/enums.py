@@ -43,6 +43,14 @@ class AccountStatus(str, Enum):
     CLOSED = "closed"
 
 
+class BeneficiaryStatus(str, Enum):
+    """Operational lifecycle states for synthetic external payees."""
+
+    ACTIVE = "active"
+    SUSPENDED = "suspended"
+    ARCHIVED = "archived"
+
+
 class TransactionType(str, Enum):
     """Supported simulated financial operation classifications."""
 
