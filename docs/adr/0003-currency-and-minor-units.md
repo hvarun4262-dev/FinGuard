@@ -1,6 +1,6 @@
 # ADR 0003: Currency and Minor-Unit Monetary Representation
 
-- **Status:** Proposed — Codifies Stage 1 `INR` / Minor-Unit Baseline for Stage 2 `Money` Value Type
+- **Status:** Accepted — Codifies Stage 1 `INR` / Minor-Unit Baseline and Stage 2 `Money` Value Type
 - **Date:** 2026-12-09
 
 ## Context
@@ -13,7 +13,7 @@ In Stage 1, `services/bank/app/models/enums.py` (`CURRENCY_MINOR_UNITS = {"INR":
 
 1. **Single Supported Currency (Stage 2):** FinGuard operates strictly in Indian Rupees (`'INR'`), represented as an ISO-4217 uppercase 3-character code (`CHAR(3)`).
 2. **Integer Minor Units Only:** All monetary amounts and balances are stored and calculated as exact 64-bit signed integers (`BIGINT` in PostgreSQL, `int` in Python) representing **paise** (`1 INR = 100 paise`).
-3. **`Money` Value Type (Stage 2):** Python domain logic will wrap `(amount_minor: int, currency: str)` in an immutable `Money` type that rejects `float`, `bool`, non-integer scales, and cross-currency arithmetic/comparisons.
+3. **`Money` Value Type (Stage 2):** Python domain logic wraps `(amount_minor: int, currency: str)` in an immutable `Money` type (`services/bank/app/money.py`) that enforces int64 bounds and rejects `float`, `bool`, non-integer scales, and cross-currency arithmetic/ordering.
 
 ## Rationale (Why)
 
@@ -32,7 +32,7 @@ In Stage 1, `services/bank/app/models/enums.py` (`CURRENCY_MINOR_UNITS = {"INR":
 - UI and API consumers must convert integer paise to/from rupee display strings (`10050` <-> `₹100.50`) cleanly.
 
 ### Mitigations
-- Centralize display formatting and parsing inside the Stage 2 `Money` module.
+- Centralize INR display formatting inside the Stage 2 `Money` module (`services/bank/app/money.py`); any future string-input parsing helper will likewise live inside `Money` once an explicit input contract is approved (without using `float`).
 - Keep `CURRENCY_MINOR_UNITS` table-driven (`{"INR": 2}`) so currency metadata remains explicit.
 
 ## Alternatives Considered
@@ -46,7 +46,7 @@ In Stage 1, `services/bank/app/models/enums.py` (`CURRENCY_MINOR_UNITS = {"INR":
 
 ## Open Decisions
 
-- None for monetary representation; API JSON field naming (`amount_minor` vs. paired display string) will be finalized in Stage 2 schema specifications.
+- None remaining for monetary storage or `Money` representation; API JSON field naming (`amount_minor` vs. paired display string) and any string-input parsing grammar will be finalized in upcoming Stage 2 schema specifications.
 
 ## Related Documents
 

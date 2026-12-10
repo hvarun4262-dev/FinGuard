@@ -1,6 +1,6 @@
 # ADR 0004: Separation of Payments and Transactions
 
-- **Status:** Proposed — Stage 2
+- **Status:** Accepted — Stage 2
 - **Date:** 2026-12-09
 
 ## Context
@@ -15,8 +15,9 @@ Stage 1 created `Transaction` (`services/bank/app/models/transaction.py`) with e
 
 FinGuard keeps **`Payment`** (`payments`) and **`Transaction`** (`transactions`) as distinct entities with separate state machines:
 - **`Payment`** models the invoice-bound payout workflow (`proposed`, `gateway_approved`, `approved`, `executed`, `rejected`, `failed`, `cancelled`, `reversed`) and captures immutable proposed terms (`invoice_id`, `beneficiary_id`, `source_account_id`, `amount_minor`, `currency`) alongside gateway and approval references.
-- **`Transaction`** models the double-entry financial posting lifecycle (`pending`, `authorized`, `executed`, `rejected`, `failed`) for payouts (`simulated_payout`), internal transfers (`internal_transfer`), credits (`simulated_credit` / `opening_balance`), and reversals (`reversal`).
+- **`Transaction`** models the double-entry financial posting lifecycle (`pending`, `authorized`, `executed`, `rejected`, `failed`) for payouts (`simulated_payout`), internal transfers (`internal_transfer`), bootstrap opening balances (`opening_balance`), simulated inbound credits (`simulated_credit`), and reversals (`reversal`).
 - A `Payment` creates/links a `Transaction` (`Payment.transaction_id`, `1:1`) only when entering Stage 4 execution (creating `Transaction` in `pending`, transitioning `pending -> authorized -> executed` atomically alongside ledger postings in Transaction 1, and recording failures separately in Transaction 2 after rollback); rejected or cancelled payments never create a `Transaction` or `LedgerEntry`. Reversing an `executed` `Payment` creates a *new* `Transaction(transaction_type='reversal')` while keeping the original `Transaction` immutable in `executed` and moving `Payment.status` to `reversed`.
+- **Payment Audit Relationship (`audit_events.payment_id` — Approved Decision #5):** `AuditEvent` includes a real nullable `payment_id` foreign-key column referencing `payments(id)` with `ON DELETE RESTRICT` and an explicit index on `payment_id`. `payment_id` is included in `compute_audit_event_hash()` so payment attribution is part of the tamper-evident hash chain, while `details` (`JSONB`) stores supplementary event metadata only (not primary payment linkage). Payment-specific audit queries filter relationally on the indexed `audit_events.payment_id` column.
 
 ## Rationale (Why)
 
@@ -32,6 +33,7 @@ FinGuard keeps **`Payment`** (`payments`) and **`Transaction`** (`transactions`)
 
 ### Negative / Costs
 - Requires maintaining two linked state machines (`Payment` and `Transaction`) and ensuring atomic synchronization during execution and reversal.
+- Adding nullable `payment_id` FK (`ON DELETE RESTRICT`, indexed) to `audit_events` requires extending Stage 1 `AuditEvent`, `compute_audit_event_hash()`, and hash-chain test fixtures (`services/bank/app/models/audit_event.py`, `test_models.py`) in Stage 2 before migration `0002` runs.
 
 ### Mitigations
 - Document the exact state mapping in [PAYMENT_STATE_MACHINE.md](../PAYMENT_STATE_MACHINE.md) and enforce atomic updates inside one PostgreSQL transaction.
@@ -40,10 +42,12 @@ FinGuard keeps **`Payment`** (`payments`) and **`Transaction`** (`transactions`)
 
 1. **Single Combined `Transaction` Table for Proposals, Approvals, and Ledger Execution:**
    - *Rejected:* Forces nullable `invoice_id`/`beneficiary_id`, pollutes financial accounting tables with unapproved/cancelled AI proposals, and breaks Stage 1 `TransactionStatus` constraints.
+2. **Storing `payment_id` Only Inside `audit_events.details` JSONB:**
+   - *Rejected:* Lacks foreign-key referential integrity (`ON DELETE RESTRICT`) and weakens relational indexing for payment audit trails compared to a dedicated nullable `payment_id` FK included directly in `compute_audit_event_hash()`.
 
 ## Open Decisions
 
-- **Payment correlation on `audit_events` (Decision 5):** Recommended keeping Stage 1 `AuditEvent` columns and `compute_audit_event_hash()` unchanged by storing `payment_id`, `invoice_id`, and `beneficiary_id` inside `audit_events.details` (`JSONB`, hashed in `event_hash`) alongside `correlation_id` and `payments.gateway_decision_audit_id` FK (alternative: adding a nullable `payment_id` FK column). Pending project-owner approval.
+- None remaining; Decisions 1 and 5 are approved.
 
 ## Related Documents
 

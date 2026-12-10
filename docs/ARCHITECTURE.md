@@ -1,7 +1,7 @@
 # FinGuard Architecture
 
-> **Project Status:** Planning / Pre-Implementation (Stage 1 preparation).  
-> As of this document, only repository scaffolding (`README.md`, `AGENTS.md`, `.gitignore`) and design documentation exist. No Python application code, database schemas, or Docker configurations have been implemented yet.
+> **Project Status:** Stage 1 Foundation Completed; Stage 2 Domain Design Approved (Decisions 1–8 Approved; Stage 2 Task 1 `Money` Implemented, Remaining Domain/API Tasks Pending).  
+> Stage 1 established the Bank Service FastAPI foundation, SQLAlchemy/Alembic `0001_baseline`, Docker/WSL PostgreSQL setup, least-privilege roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), startup privilege guard, and initial ORM models. ADRs `0001`–`0006` are `Accepted`; [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), and [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md) govern Stage 2 implementation.
 
 ## 1. Overview & Simulation Boundaries
 
@@ -22,7 +22,7 @@ AI models and retrieval systems (RAG) are inherently probabilistic and vulnerabl
 
 FinGuard is structured around a **two-service architecture** (see [ADR 0001](adr/0001-two-service-trust-boundary.md)):
 
-1. **Bank Service** *(Planned for Stage 1)*
+1. **Bank Service** *(Stage 1 Foundation Completed; Stage 2 Domain & API Pending)*
 2. **Agent Service** *(Planned for a later stage)*
 
 ### 3.1 Bank Service (Trusted Core)
@@ -92,21 +92,21 @@ Neither an LLM nor a RAG system is permitted to make or override any of these ch
 
 ## 6. Planned Flow of a Simulated Financial Operation
 
-The following sequence describes the **planned** end-to-end flow once both services are implemented (in Stage 1, proposals and approvals can be exercised directly against the Bank Service API and test suite before the Agent Service is added):
+The following sequence describes the **planned** end-to-end flow once the Bank Service stages and Agent Service are implemented (payment proposals enter via Stage 2 Bank Service APIs, deterministic gateway checks run in Stage 3, and approvals/execution run in Stage 4—before the Agent Service is added in Stage 5):
 
 1. **Invoice Ingestion (Untrusted Data):** A synthetic invoice exists in the system. Its text is treated as untrusted input.
-2. **Proposal Generation (Later Stage — Agent Service):** The Agent Service reads the invoice and proposes a payment (payee, amount, currency, invoice reference) via the Bank Service API.
-3. **Proposal Validation (Stage 1 — Bank Service Gateway):** The Deterministic Security Gateway checks the proposal against the stored invoice, beneficiary records, and replay/duplicate rules. Invalid proposals are rejected and logged.
-4. **Human Approval (Stage 1 — Bank Service):** For valid proposals requiring authorization, a human reviewer approves the exact transaction payload, producing a cryptographically bound approval record.
-5. **Independent Execution Check (Stage 1 — Bank Service):** When execution is requested, the Bank Service independently verifies the cryptographic approval binding and re-checks gateway invariants.
-6. **Append-Only Ledger Write (Stage 1 — Bank Service):** If all checks pass, the simulated transfer is recorded as an append-only ledger entry and audit event.
+2. **Proposal Generation (Stage 5 — Agent Service; or Stage 2 API Proposal):** The Agent Service (or authorized human operator) reads the invoice and submits a `proposed` payment (payee, amount, currency, invoice reference) via the Bank Service API.
+3. **Proposal Validation (Stage 3 — Bank Service Gateway):** The Deterministic Security Gateway checks the proposal against the stored invoice, beneficiary records, limits, and replay/duplicate rules. Invalid proposals are rejected and logged.
+4. **Human Approval (Stage 4 — Bank Service):** For valid proposals requiring authorization, an independent human `approver` approves the exact transaction payload, producing a cryptographically bound approval record.
+5. **Independent Execution Check (Stage 4 — Bank Service):** When execution is requested, the Bank Service independently verifies the cryptographic approval binding and re-checks gateway invariants.
+6. **Append-Only Ledger Write (Stage 4 — Bank Service):** If all checks pass, the simulated transfer is recorded atomically as double-entry ledger postings and a hash-chained audit event.
 
 ## 7. Domain Model Concepts & Accounting Perspective
 
 ### 7.1 Payments, Transactions, and Ledger Entries
 FinGuard separates business payment workflows from financial execution and accounting:
 
-- **Payment:** A business workflow request (to be introduced in the later payment/API stage) that may involve beneficiary validation, invoice association, human approval, rejection, and retry. When implemented, each approved payment workflow will connect to its resulting `Transaction`.
+- **Payment:** A business workflow request ([PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), Stage 2 domain entity) covering proposal, beneficiary/invoice association, deterministic gateway validation (Stage 3), human approval, cancellation, failure, execution, and reversal (Stage 4). Approved payments link `1:1` to their executed `Transaction`.
 - **Transaction:** The Bank Service's financial operation and execution lifecycle record (`pending`, `authorized`, `rejected`, `failed`, `executed`). An executed transaction always produces corresponding double-entry ledger postings.
 - **Ledger Entries:** Immutable double-entry debit and credit accounting records—the authoritative source of truth for all accounting movements.
 
@@ -117,35 +117,36 @@ FinGuard separates business payment workflows from financial execution and accou
 | Account Type | Normal Balance | Accounting Meaning (Bank Perspective) |
 |---|---|---|
 | `operating` | `credit` | Customer / entity deposit liability owed by the bank |
-| `treasury` | `credit` | Internal bank funding / liability pool |
+| `treasury` | `credit` | Internal bank funding / synthetic capital pool (equity-like funding reserve) |
 | `clearing` | `debit` | External settlement asset bridge |
 
 - **Balance Formulas & Global Invariant:**
   - `credit`-normal accounts (`operating`, `treasury`): `balance_minor = SUM(credits) - SUM(debits)`
   - `debit`-normal accounts (`clearing`): `balance_minor = SUM(debits) - SUM(credits)`
-  - Institution-wide invariant: `SUM(clearing.balance_minor) = SUM(treasury.balance_minor) + SUM(operating.balance_minor)`
+  - Institution-wide invariant (`INR`-scoped closed system, not a universal GAAP identity; see [LEDGER_DESIGN.md](LEDGER_DESIGN.md) §3.2): `SUM(clearing.balance_minor) = SUM(treasury.balance_minor) + SUM(operating.balance_minor)`
 
 ## 8. Phased Implementation Roadmap
 
-### Planned for Stage 1 (Bank Service Foundation)
-- Bank Service project structure (Python + FastAPI).
-- PostgreSQL database setup (Docker via WSL) with SQLAlchemy models and Alembic migrations.
-- Least-privilege database security setup (runtime vs. migration separation).
-- Core domain entities: synthetic accounts, beneficiaries, invoices, payment proposals, approvals, and append-only ledger.
-- Deterministic Security Gateway validation logic and cryptographic approval binding.
-- Pytest test suite covering deterministic security invariants.
+### Stage 1 — Bank Service Foundation (Completed)
+- Bank Service project structure (Python + FastAPI), settings, UTC clock, and `GET /health`.
+- PostgreSQL database setup (Docker via WSL), initial SQLAlchemy ORM models (`Account`, `Transaction`, `LedgerEntry`, `AuditEvent`), and empty Alembic `0001_baseline`.
+- Least-privilege database security setup (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`, initial grants/default-privileges, startup privilege guard) and Stage 1 Pytest suite.
 
-### Planned for Later Stages
-- **Agent Service:** LangGraph-based agent orchestration, optional Gemini Developer API integration, and deterministic mock LLM for CI.
-- **Policy RAG:** Policy retrieval using PostgreSQL Full-Text Search (implemented after core security controls).
-- **Frontend Dashboard:** React + TypeScript UI limited initially to agent runs/human approvals, ledger explorer, and evaluation dashboard.
-- **Security Evaluation Harness:** Three-arm comparison (no guard vs. LLM-judge guard vs. deterministic security gateway) with repeated trials.
-- **Static Replay Mode:** Offline/backend-free demonstration mode.
+### Stage 2 — Simulated Bank Domain (Design Approved; In Progress)
+- Immutable `Money` value type (`services/bank/app/money.py` — implemented).
+- Stage 2 domain entities (`beneficiaries`, `invoices`, `payments`), approved Stage 1 model extensions (`opening_balance`, partial reversal uniqueness index, `AuditEvent.payment_id` FK), column-level `UPDATE` hardening, append-only & deferred double-entry/balance triggers, synthetic seed data, and RBAC API + permission-matrix tests (pending implementation).
 
-## 9. Open Architectural Decisions
+### Stages 3–8 — Security Controls, Agent & Evaluation (Planned)
+- **Stage 3 — Deterministic Security Gateway:** Invoice binding, allowlist checks, limits, duplicate prevention, explicit gateway decisions, and audit verification.
+- **Stage 4 — Approvals & Execution:** Cryptographically payload-bound human approvals, separation of duties, atomic execution, full reversals, and idempotent recovery.
+- **Stage 5 — Agent Service:** LangGraph orchestration, optional Gemini Developer API integration, and deterministic mock LLM for CI.
+- **Stage 6 — Frontend Dashboard:** React + TypeScript UI limited initially to agent runs/human approvals, ledger explorer, and evaluation dashboard.
+- **Stage 7 — Security Evaluation Harness:** Three-arm comparison (no guard vs. LLM-judge guard vs. deterministic security gateway) with repeated trials.
+- **Stage 8 — Polish:** PostgreSQL Full-Text Search Policy RAG, additional attacks, static replay mode, and documentation.
 
-The following implementation details are intentionally left open for Stage 1 design and approval:
-- Exact service ports, API versioning, and endpoint paths.
-- Service-to-service authentication mechanism between the future Agent Service and Bank Service.
-- Exact cryptographic algorithm and key management approach for binding human approvals.
-- Exact PostgreSQL role names and migration workflow commands (see [DATABASE_SECURITY.md](DATABASE_SECURITY.md)).
+## 9. Architectural Decisions Status
+
+The Stage 1 and Stage 2 foundational decisions are now captured in **Accepted** [ADRs 0001–0006](adr/). Remaining items intentionally deferred to later stages:
+- Exact Docker/runtime container port bindings and inter-service wiring for the Stage 5 Agent Service and Stage 6 UI. *(Stage 2 API versioning `/api/v1/...` and Bank Service routes are specified in [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md); Bank Service opaque bearer authentication is finalized in [ADR 0006](adr/0006-principal-authorization.md).)*
+- Exact cryptographic signing algorithm and key management approach for Stage 4 human approval binding.
+- Whether the future Stage 5 Agent Service maintains isolated non-bank persistence (e.g., LangGraph checkpoints) completely separate from the Bank Service PostgreSQL database.

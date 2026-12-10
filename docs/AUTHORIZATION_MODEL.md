@@ -1,6 +1,6 @@
 # FinGuard Authorization Model
 
-> **Document Status:** Stage 2 Domain Design Revision (Design-Only Specification)  
+> **Document Status:** Stage 2 Approved Design Specification (Decisions 1–8 Approved)  
 > **Scope:** Principal categories, identity and authentication separation, least-privilege permissions, complete Bank Service API permission matrix, restricted/denied operations, and automated route-to-permission verification.  
 > **Related Documents:** [ADR 0001](adr/0001-two-service-trust-boundary.md), [ADR 0002](adr/0002-agent-has-no-bank-db-credentials.md), [ADR 0006](adr/0006-principal-authorization.md), [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md).
 
@@ -12,8 +12,8 @@ FinGuard strictly separates four security layers so no single misconfiguration o
 
 | Layer | Question Answered | Implemented Where | Failure Outcome |
 |---|---|---|---|
-| **1. Authentication** | *Is the caller holding a valid, verified credential?* | Bank Service HTTP auth dependency (`Bearer` / signed token verifier) | `401 Unauthorized` + `AuditEvent(outcome='denied')` |
-| **2. Principal Identification** | *Which verified `(principal_type, principal_id)` does this credential represent?* | Server-side credential lookup / verified token claims (never self-asserted `X-Role` headers) | Populates request `Principal` context and `AuditEvent.actor_*` |
+| **1. Authentication** | *Is the caller holding a valid, verified credential?* | Bank Service HTTP auth dependency (opaque `Bearer` token SHA-256 verifier) | `401 Unauthorized` + `AuditEvent(outcome='denied')` |
+| **2. Principal Identification** | *Which verified `(principal_type, principal_id)` does this credential represent?* | Server-side SHA-256 digest lookup mapped to principal record (never self-asserted `X-Role` headers or request fields) | Populates request `Principal` context and `AuditEvent.actor_*` |
 | **3. Route Authorization (RBAC / Permission Matrix)** | *Is this principal category permitted to invoke this Bank Service endpoint?* | FastAPI route dependency checking explicit `Permission` grants (Stage 2) | `403 Forbidden` + `AuditEvent(outcome='denied')` |
 | **4. Financial Policy & Approval Decisions** | *Does this specific payment payload obey invoice binding, beneficiary allowlists, limits, and hold a valid cryptographic human approval?* | Stage 3 Deterministic Security Gateway & Stage 4 Cryptographic Approval Verifier | `Payment` -> `rejected` (or `403`/`422`) + `AuditEvent(outcome='denied')` |
 
@@ -40,7 +40,7 @@ FinGuard uses **five API principal categories** (plus an internal non-HTTP `syst
 Every authenticated request resolves to a server-verified `Principal` object:
 - `principal_id`: stable unique identifier string (e.g., `"agent-langgraph-1"`, `"op-alice"`, `"appr-bob"`, `"admin-root"`, `"eval-runner"`), stored in `AuditEvent.actor_id` and `Payment.proposed_by_id`.
 - `principal_type`: one of the 5 categories above (`AuditEvent.actor_type` / `Payment.proposed_by_type`).
-- `permissions`: immutable `frozenset[Permission]` derived strictly from `principal_type` on the Bank Service side.
+- `permissions`: immutable `frozenset[Permission]` derived **strictly server-side** from the matched `Principal`'s `principal_type` (never read from HTTP headers, query parameters, or request JSON bodies).
 
 ---
 
@@ -48,15 +48,17 @@ Every authenticated request resolves to a server-verified `Principal` object:
 
 1. **Fail-Closed Default:** Every Bank Service route—except `GET /health` (minimal liveness payload verified by Stage 1 `test_health.py`)—requires valid authentication. Missing, malformed, or unrecognized credentials always fail closed with `401 Unauthorized`.
 2. **Never Trust Unauthenticated Headers:** Raw headers such as `X-Role`, `X-Principal-Type`, or `X-User-Id` must **never** be trusted without cryptographic verification or an authenticated token lookup.
-3. **Stage 2 Credential Mechanism (Zero-Budget, Lightweight, Zero New Dependencies):**
+3. **Stage 2 Credential Mechanism (Approved Decision #6 — Zero-Budget, Zero New Dependencies):**
    - No paid identity provider (Auth0/Cognito) or heavy sidecar service is introduced, and **no JWT dependency** (e.g., `PyJWT`) is added, respecting `AGENTS.md` minimal-dependency constraints.
-   - **Recommended Stage 2 mechanism (Python stdlib `hashlib` + `hmac`):**
-     - Callers present high-entropy opaque bearer tokens via `Authorization: Bearer <token>`.
-     - The Bank Service loads environment-configured **hashed token entries** (e.g., SHA-256 digests mapped to `(principal_id, principal_type)`—never storing plaintext tokens in source code or configuration comparisons).
-     - On each request, the Bank Service hashes the incoming bearer token and verifies it in constant time using `hmac.compare_digest` against configured digests.
-     - **Configuration Fail-Closed Rule:** If authentication token configuration is missing, malformed, or empty (outside an explicit unit test harness), requests fail closed (`401 Unauthorized` / startup rejection) rather than falling back to a default principal.
-     - **Zero Token Logging:** `Authorization` headers and raw tokens must never be logged, placed in exception messages, or recorded in `AuditEvent.details`.
-   - FastAPI tests exercise real Bearer token verification against hashed test tokens (`FINGUARD_BANK_...` test configuration), using `401` assertions for missing/invalid tokens.
+   - **Approved Opaque Bearer Token Specification (Python stdlib `secrets`, `hashlib`, `hmac`):**
+     - **Generation & Entropy:** Tokens are high-entropy opaque strings generated with **at least 32 random bytes** via Python's `secrets.token_urlsafe` (e.g., `secrets.token_urlsafe(32)`), presented by callers in `Authorization: Bearer <token>`.
+     - **SHA-256 Digest Storage Only:** The Bank Service stores and reads **only SHA-256 hex token digests** mapped to `(principal_id, principal_type)` from configuration—never storing or checking plaintext tokens in code or configuration comparisons.
+     - **Constant-Time Verification:** On each request, the Bank Service computes the SHA-256 digest of the presented bearer token and compares it using **`hmac.compare_digest`**.
+     - **Key Rotation (Multiple Valid Digests per Principal):** Each configured principal supports **multiple simultaneous valid SHA-256 token digests**, allowing seamless zero-downtime token rotation before retiring the old digest.
+     - **Per-Principal Token Isolation:** **Each principal must have a unique, distinct token**; startup/config validation rejects duplicate token digests shared across principals so attribution (`actor_id`, `proposed_by_id`) is always unambiguous.
+     - **Server-Side Permission Derivation Only:** Resolved permissions come strictly server-side from the matched principal's `principal_type`—never from request headers, query params, or JSON body fields.
+     - **Configuration Fail-Closed Rule:** If authentication token configuration is missing, malformed, contains duplicate digests across principals, or is empty, requests fail closed (`401 Unauthorized` / startup rejection) rather than falling back to a default principal.
+     - **Zero `Authorization` Header Logging & Redaction Tests:** The `Authorization` header and raw bearer tokens must **never** appear in application logs, exception messages, HTTP error responses, or `AuditEvent.details`. Stage 2 tests must include explicit **`Authorization` header redaction tests** alongside fail-closed `401` and multi-digest rotation tests.
 
 ---
 
@@ -121,7 +123,7 @@ Each capability maps to a single, explicit `Permission` string:
 | **Audit Events** | `GET /api/v1/audit-events` | `audit:read` | **DENY (403)** | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **Stage 2** |
 | **Audit Events** | `GET /api/v1/audit-events/verify` | `audit:read` | **DENY (403)** | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **Stage 3** |
 
-*(Notes: `( +SoD )` on `payments:approve` denotes Stage 4 runtime separation of duties: even an `approver` cannot approve or reject a payment where `approver.principal_id == payment.proposed_by_id`. Likewise, `admin` has `payments:execute` at Layer 3 only when Stage 4 execution is introduced—Layer 4 still strictly blocks `admin` from bypassing Stage 3 gateway evaluation or Stage 4 independent cryptographic `approver` approval.)*
+*(Notes: `( +SoD )` on `payments:approve` denotes Stage 4 runtime separation of duties: even an `approver` cannot approve or reject a payment where `approver.principal_id == payment.proposed_by_id`. Likewise, `admin` has `payments:execute` at Layer 3 only when Stage 4 execution is introduced—Layer 4 still strictly blocks `admin` from bypassing Stage 3 gateway evaluation or Stage 4 independent cryptographic `approver` approval. `GET /api/v1/audit-events` supports payment-specific filtering (`?payment_id=...`) backed by the indexed nullable `audit_events.payment_id` FK (`ON DELETE RESTRICT`) for principals holding `audit:read`, while remaining `403`-denied to `agent_service`.)*
 
 ---
 
@@ -161,12 +163,9 @@ To make missing authorization checks structurally detectable in CI:
 
 ---
 
-## 8. Open Decisions Requiring Project-Owner Approval
+## 8. Approved Stage 2 Authorization Decisions
 
-These items correspond to Decisions **6** and **7** in [LEDGER_DESIGN.md](LEDGER_DESIGN.md) Section 10:
+These items correspond to explicitly **Approved** Decisions **6** and **7** in [LEDGER_DESIGN.md](LEDGER_DESIGN.md) Section 10:
 
-1. **Stage 2 Bearer Credential Format (Decision 6):**
-   - *Recommended:* Environment-configured high-entropy opaque bearer tokens verified via stored SHA-256 hashes and `hmac.compare_digest` (zero new dependencies, no plaintext token storage/logging).
-   - *Alternative:* Symmetric HMAC-SHA256 JWT tokens (requires adding a JWT dependency without clear Stage 2 benefit).
-2. **`operator` vs. `admin` boundary & `agent_service` read restrictions (Decision 7):**
-   - *Recommended:* Keep `POST`/`PATCH` on `beneficiaries` and `invoices` restricted strictly to `admin`, and keep `GET /api/v1/ledger-entries` and `GET /api/v1/audit-events` denied (`403 Forbidden`) to `agent_service` under least privilege.
+1. **Stage 2 Opaque Bearer Credentials (Approved Decision 6):** Environment-configured high-entropy opaque bearer tokens generated with `secrets.token_urlsafe` (>= 32 random bytes), verified solely via stored SHA-256 digests and `hmac.compare_digest`, supporting multiple valid digests per principal for rotation, requiring unique tokens per principal, deriving permissions strictly server-side from the matched principal, never logging `Authorization` headers (enforced with automated redaction tests), and adding zero JWT dependencies.
+2. **Permission Boundaries (`admin` Setup & `agent_service` Read Restrictions — Approved Decision 7):** `POST`/`PATCH` on `beneficiaries` and `invoices` remain restricted strictly to `admin`, `GET /api/v1/ledger-entries` and `GET /api/v1/audit-events` (`GET /api/v1/audit-events/verify`) remain denied (`403 Forbidden`) to `agent_service`, and the Stage 3 Deterministic Security Gateway remains sole authority for financial authorization.
