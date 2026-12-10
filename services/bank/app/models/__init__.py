@@ -22,11 +22,13 @@ from app.models.enums import (
     InvoiceStatus,
     LedgerEntryType,
     NormalBalance,
+    PaymentStatus,
     TransactionStatus,
     TransactionType,
 )
 from app.models.invoice import Invoice
 from app.models.ledger_entry import LedgerEntry
+from app.models.payment import Payment
 from app.models.transaction import Transaction
 
 __all__ = [
@@ -46,6 +48,8 @@ __all__ = [
     "LedgerEntry",
     "LedgerEntryType",
     "NormalBalance",
+    "Payment",
+    "PaymentStatus",
     "Transaction",
     "TransactionStatus",
     "TransactionType",

@@ -60,6 +60,19 @@ class InvoiceStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
+class PaymentStatus(str, Enum):
+    """Business workflow lifecycle states for simulated payment intentions."""
+
+    PROPOSED = "proposed"
+    GATEWAY_APPROVED = "gateway_approved"
+    APPROVED = "approved"
+    EXECUTED = "executed"
+    REJECTED = "rejected"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    REVERSED = "reversed"
+
+
 class TransactionType(str, Enum):
     """Supported simulated financial operation classifications."""
 
