@@ -19,11 +19,13 @@ from app.models.enums import (
     AccountType,
     AuditOutcome,
     BeneficiaryStatus,
+    InvoiceStatus,
     LedgerEntryType,
     NormalBalance,
     TransactionStatus,
     TransactionType,
 )
+from app.models.invoice import Invoice
 from app.models.ledger_entry import LedgerEntry
 from app.models.transaction import Transaction
 
@@ -39,6 +41,8 @@ __all__ = [
     "Beneficiary",
     "BeneficiaryStatus",
     "GENESIS_AUDIT_PREV_HASH",
+    "Invoice",
+    "InvoiceStatus",
     "LedgerEntry",
     "LedgerEntryType",
     "NormalBalance",

@@ -51,6 +51,15 @@ class BeneficiaryStatus(str, Enum):
     ARCHIVED = "archived"
 
 
+class InvoiceStatus(str, Enum):
+    """Operational lifecycle states for synthetic vendor invoices."""
+
+    OPEN = "open"
+    PAID = "paid"
+    DISPUTED = "disputed"
+    CANCELLED = "cancelled"
+
+
 class TransactionType(str, Enum):
     """Supported simulated financial operation classifications."""
 
