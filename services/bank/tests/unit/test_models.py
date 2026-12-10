@@ -12,19 +12,20 @@ Stage 2+.
 """
 
 from collections.abc import Generator
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import itertools
 from typing import Any
 import uuid
 
 from pydantic import SecretStr
 import pytest
-from sqlalchemy import event, text
+from sqlalchemy import Boolean, CHAR, DateTime, String, Uuid, event, text
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, configure_mappers
 from sqlalchemy.schema import CreateTable
 
+from app import clock
 from app.clock import utc_now
 from app.config import Settings
 from app.db import Base, create_db_engine, create_session_factory
@@ -37,6 +38,8 @@ from app.models import (
     AccountType,
     AuditEvent,
     AuditOutcome,
+    Beneficiary,
+    BeneficiaryStatus,
     LedgerEntry,
     LedgerEntryType,
     NormalBalance,
@@ -101,6 +104,25 @@ def _make_account(**overrides: Any) -> Account:
     }
     fields.update(overrides)
     return Account(**fields)
+
+
+def _make_beneficiary(**overrides: Any) -> Beneficiary:
+    """Build a valid synthetic Beneficiary with explicit fields."""
+    suffix = uuid.uuid4().hex[:8]
+    fields: dict[str, Any] = {
+        "beneficiary_code": f"BEN-{suffix}",
+        "legal_name": f"Vendor {suffix} Private Limited",
+        "display_name": f"Vendor {suffix}",
+        "bank_name": "Simulated National Bank",
+        "bank_account_number": f"501000{suffix.upper()}",
+        "routing_code": f"SBIN00{suffix[:5].upper()}",
+        "currency": "INR",
+        "status": BeneficiaryStatus.ACTIVE.value,
+        "is_allowlisted": True,
+        "created_by": "admin-root",
+    }
+    fields.update(overrides)
+    return Beneficiary(**fields)
 
 
 def _make_transaction(
@@ -189,13 +211,19 @@ def _make_audit_event(**overrides: Any) -> AuditEvent:
 
 
 def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None:
-    """All four models must attach to app.db.Base and configure cleanly."""
+    """All registered domain models must attach to app.db.Base and configure cleanly."""
     configure_mappers()
 
-    expected_tables = {"accounts", "transactions", "ledger_entries", "audit_events"}
+    expected_tables = {
+        "accounts",
+        "beneficiaries",
+        "transactions",
+        "ledger_entries",
+        "audit_events",
+    }
     assert set(Base.metadata.tables.keys()) == expected_tables
 
-    for model in (Account, Transaction, LedgerEntry, AuditEvent):
+    for model in (Account, Beneficiary, Transaction, LedgerEntry, AuditEvent):
         assert model.metadata is Base.metadata
 
     assert CURRENCY_MINOR_UNITS == {"INR": 2}
@@ -210,6 +238,9 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     sqlite_dialect = sqlite.dialect()
 
     account_pg = str(CreateTable(Account.__table__).compile(dialect=pg_dialect)).upper()
+    beneficiary_pg = str(
+        CreateTable(Beneficiary.__table__).compile(dialect=pg_dialect)
+    ).upper()
     tx_pg = str(CreateTable(Transaction.__table__).compile(dialect=pg_dialect)).upper()
     ledger_pg = str(
         CreateTable(LedgerEntry.__table__).compile(dialect=pg_dialect)
@@ -223,6 +254,22 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "BIGINT" in account_pg
     assert "CHAR(3)" in account_pg
     assert "TIMESTAMP WITH TIME ZONE" in account_pg
+    assert "CREATE TABLE BENEFICIARIES" in beneficiary_pg
+    assert "UUID" in beneficiary_pg
+    assert "VARCHAR(32)" in beneficiary_pg
+    assert "VARCHAR(160)" in beneficiary_pg
+    assert "VARCHAR(120)" in beneficiary_pg
+    assert "VARCHAR(34)" in beneficiary_pg
+    assert "VARCHAR(24)" in beneficiary_pg
+    assert "VARCHAR(64)" in beneficiary_pg
+    assert "CHAR(3)" in beneficiary_pg
+    assert "BOOLEAN" in beneficiary_pg
+    assert "TIMESTAMP WITH TIME ZONE" in beneficiary_pg
+    assert "UQ_BENEFICIARIES_BENEFICIARY_CODE" in beneficiary_pg
+    assert "UQ_BENEFICIARIES_BANK_ACCOUNT_NUMBER_ROUTING_CODE" in beneficiary_pg
+    assert "(BANK_ACCOUNT_NUMBER, ROUTING_CODE)" in beneficiary_pg
+    assert "CK_BENEFICIARIES_CURRENCY_INR_ONLY" in beneficiary_pg
+    assert "CK_BENEFICIARIES_STATUS_VALID" in beneficiary_pg
     assert "ON DELETE RESTRICT" in tx_pg
     assert "SMALLINT" in ledger_pg
     assert "ON DELETE RESTRICT" in ledger_pg
@@ -382,6 +429,280 @@ def test_account_number_must_be_unique(db_session: Session) -> None:
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def test_beneficiary_column_types_lengths_and_nullability() -> None:
+    """Beneficiary columns match approved Stage 2 SQL types, lengths, and nullability."""
+    cols = Beneficiary.__table__.columns
+
+    assert isinstance(cols["id"].type, Uuid)
+    assert cols["id"].primary_key is True
+    assert cols["id"].nullable is False
+
+    expected_string_lengths = {
+        "beneficiary_code": 32,
+        "legal_name": 160,
+        "display_name": 120,
+        "bank_name": 120,
+        "bank_account_number": 34,
+        "routing_code": 32,
+        "status": 24,
+        "created_by": 64,
+    }
+    for column_name, expected_length in expected_string_lengths.items():
+        column = cols[column_name]
+        assert isinstance(column.type, String)
+        assert column.type.length == expected_length
+        assert column.nullable is False
+
+    assert isinstance(cols["currency"].type, CHAR)
+    assert cols["currency"].type.length == 3
+    assert cols["currency"].nullable is False
+
+    assert isinstance(cols["is_allowlisted"].type, Boolean)
+    assert cols["is_allowlisted"].nullable is False
+    # No universal allowlist default should be invented silently.
+    assert cols["is_allowlisted"].default is None
+    assert cols["is_allowlisted"].server_default is None
+
+    for ts_col_name in ("created_at", "updated_at"):
+        ts_col = cols[ts_col_name]
+        assert isinstance(ts_col.type, DateTime)
+        assert ts_col.type.timezone is True
+        assert ts_col.nullable is False
+        assert ts_col.default is not None
+        assert ts_col.server_default is not None
+    assert cols["updated_at"].onupdate is not None
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        BeneficiaryStatus.ACTIVE.value,
+        BeneficiaryStatus.SUSPENDED.value,
+        BeneficiaryStatus.ARCHIVED.value,
+    ],
+)
+@pytest.mark.parametrize("is_allowlisted", [True, False])
+def test_beneficiary_valid_construction_uuid_statuses_and_allowlist(
+    db_session: Session,
+    status: str,
+    is_allowlisted: bool,
+) -> None:
+    """Valid Beneficiary construction generates distinct UUIDs and persists all fields."""
+    first = _make_beneficiary(status=status, is_allowlisted=is_allowlisted)
+    second = _make_beneficiary(status=status, is_allowlisted=not is_allowlisted)
+
+    assert isinstance(first.id, uuid.UUID)
+    assert isinstance(second.id, uuid.UUID)
+    assert first.id != second.id
+
+    db_session.add_all([first, second])
+    db_session.commit()
+    db_session.expire_all()
+
+    reloaded_first = db_session.get(Beneficiary, first.id)
+    reloaded_second = db_session.get(Beneficiary, second.id)
+    assert reloaded_first is not None
+    assert reloaded_second is not None
+    assert reloaded_first.beneficiary_code == first.beneficiary_code
+    assert reloaded_first.legal_name == first.legal_name
+    assert reloaded_first.display_name == first.display_name
+    assert reloaded_first.bank_name == first.bank_name
+    assert reloaded_first.bank_account_number == first.bank_account_number
+    assert reloaded_first.routing_code == first.routing_code
+    assert reloaded_first.currency == "INR"
+    assert reloaded_first.status == status
+    assert reloaded_first.is_allowlisted is is_allowlisted
+    assert reloaded_second.is_allowlisted is (not is_allowlisted)
+    assert reloaded_first.created_by == "admin-root"
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "beneficiary_code",
+        "legal_name",
+        "display_name",
+        "bank_name",
+        "bank_account_number",
+        "routing_code",
+        "currency",
+        "status",
+        "is_allowlisted",
+        "created_by",
+    ],
+)
+def test_beneficiary_required_fields_reject_null(
+    db_session: Session,
+    missing_field: str,
+) -> None:
+    """Setting any required Beneficiary column to None must fail NOT NULL."""
+    beneficiary = _make_beneficiary(**{missing_field: None})
+    db_session.add(beneficiary)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_beneficiary_omitted_allowlist_requires_explicit_value(
+    db_session: Session,
+) -> None:
+    """Omitting is_allowlisted must fail NOT NULL rather than assuming a default."""
+    beneficiary = Beneficiary(
+        beneficiary_code="BEN-NO-ALLOW-1",
+        legal_name="Explicit Allowlist Required Pvt Ltd",
+        display_name="Explicit Allowlist",
+        bank_name="Simulated National Bank",
+        bank_account_number="50100088990011",
+        routing_code="SBIN0000111",
+        currency="INR",
+        status=BeneficiaryStatus.ACTIVE.value,
+        created_by="admin-root",
+    )
+    db_session.add(beneficiary)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+@pytest.mark.parametrize(
+    "blank_field",
+    [
+        "beneficiary_code",
+        "legal_name",
+        "display_name",
+        "bank_name",
+        "bank_account_number",
+        "routing_code",
+        "created_by",
+    ],
+)
+@pytest.mark.parametrize("blank_value", ["", "   "])
+def test_beneficiary_required_text_fields_reject_empty_or_whitespace(
+    db_session: Session,
+    blank_field: str,
+    blank_value: str,
+) -> None:
+    """Blank or whitespace-only Beneficiary text fields must fail CHECK constraints."""
+    beneficiary = _make_beneficiary(**{blank_field: blank_value})
+    db_session.add(beneficiary)
+
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_beneficiary_rejects_non_inr_currency_and_invalid_status(
+    db_session: Session,
+) -> None:
+    """Beneficiary CHECK constraints enforce INR currency and active/suspended/archived status."""
+    for bad_currency in ("USD", "EUR", "GBP", "IN", "inr", "₹"):
+        bad_ccy = _make_beneficiary(currency=bad_currency)
+        db_session.add(bad_ccy)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    for bad_status in ("pending", "frozen", "closed", "ACTIVE", "deleted", ""):
+        bad_row = _make_beneficiary(status=bad_status)
+        db_session.add(bad_row)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+
+def test_beneficiary_unique_code_and_bank_coordinates(
+    db_session: Session,
+) -> None:
+    """beneficiary_code and (bank_account_number, routing_code) must each be unique."""
+    initial = _make_beneficiary(
+        beneficiary_code="BEN-ACME-001",
+        bank_account_number="50100011223344",
+        routing_code="SBIN0001234",
+        is_allowlisted=True,
+    )
+    db_session.add(initial)
+    db_session.commit()
+
+    # Duplicate beneficiary_code with distinct bank coordinates fails.
+    dup_code = _make_beneficiary(
+        beneficiary_code="BEN-ACME-001",
+        bank_account_number="50100099998888",
+        routing_code="HDFC0009999",
+    )
+    db_session.add(dup_code)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Duplicate (bank_account_number, routing_code) with distinct beneficiary_code fails.
+    dup_bank_pair = _make_beneficiary(
+        beneficiary_code="BEN-CLONE-001",
+        bank_account_number="50100011223344",
+        routing_code="SBIN0001234",
+    )
+    db_session.add(dup_bank_pair)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Same bank_account_number with a different routing_code is permitted.
+    diff_routing = _make_beneficiary(
+        beneficiary_code="BEN-ACME-002",
+        bank_account_number="50100011223344",
+        routing_code="HDFC0004321",
+    )
+    # Different bank_account_number with the same routing_code is permitted.
+    diff_acct = _make_beneficiary(
+        beneficiary_code="BEN-ACME-003",
+        bank_account_number="50100055667788",
+        routing_code="SBIN0001234",
+    )
+    db_session.add_all([diff_routing, diff_acct])
+    db_session.commit()
+
+
+def test_beneficiary_timestamp_defaults_timezone_awareness_and_onupdate(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timestamps default to UTC, retain timezone info on write, and advance updated_at."""
+    defaulted = _make_beneficiary()
+    db_session.add(defaulted)
+    db_session.flush()
+
+    assert defaulted.created_at is not None
+    assert defaulted.updated_at is not None
+    assert defaulted.created_at.tzinfo is not None
+    assert defaulted.updated_at.tzinfo is not None
+    assert defaulted.created_at.utcoffset() == timedelta(0)
+    assert defaulted.updated_at.utcoffset() == timedelta(0)
+
+    t1 = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+    t2 = datetime(2026, 12, 10, 9, 30, 0, tzinfo=timezone.utc)
+
+    monkeypatch.setattr(clock, "utc_now", lambda: t1)
+    tracked = _make_beneficiary(
+        status=BeneficiaryStatus.ACTIVE.value,
+        is_allowlisted=True,
+    )
+    db_session.add(tracked)
+    db_session.flush()
+
+    assert tracked.created_at == t1
+    assert tracked.updated_at == t1
+
+    monkeypatch.setattr(clock, "utc_now", lambda: t2)
+    tracked.status = BeneficiaryStatus.SUSPENDED.value
+    tracked.is_allowlisted = False
+    db_session.flush()
+
+    assert tracked.created_at == t1
+    assert tracked.updated_at == t2
+    assert tracked.updated_at.tzinfo is timezone.utc
 
 
 def test_transaction_defaults_pending_and_generates_distinct_uuids(

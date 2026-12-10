@@ -46,8 +46,8 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
 
 
 def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> None:
-    """Baseline revision remains the sole head and Base.metadata registers Stage 1 tables."""
-    import app.models  # noqa: F401 - ensure all Stage 1 models attach to Base.metadata
+    """Baseline revision remains the sole head and Base.metadata registers domain tables."""
+    import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
     scripts = ScriptDirectory.from_config(config)
@@ -60,6 +60,7 @@ def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> Non
     assert baseline.down_revision is None
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
+        "beneficiaries",
         "transactions",
         "ledger_entries",
         "audit_events",
