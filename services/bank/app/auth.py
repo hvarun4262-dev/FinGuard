@@ -15,8 +15,9 @@ and ``docs/adr/0006-principal-authorization.md``:
 
 Configuration-based token digest verification and multi-digest rotation are
 implemented via ``BearerTokenVerifier`` using SHA-256 hex digests and
-``hmac.compare_digest``. FastAPI authentication middleware and route
-dependencies belong to subsequent tasks.
+``hmac.compare_digest``. Reusable FastAPI dependency injection is provided by
+``get_bearer_token_verifier`` and ``get_current_principal``; endpoint-level
+permission enforcement belongs to subsequent tasks.
 """
 
 from collections.abc import Mapping, Sequence
@@ -25,10 +26,11 @@ from enum import Enum
 import hashlib
 import hmac
 import logging
+import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
-from fastapi import HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 
 if TYPE_CHECKING:
     from app.config import Settings
@@ -36,6 +38,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _HEX_DIGITS: frozenset[str] = frozenset("0123456789abcdef")
+_verifier_init_lock = threading.Lock()
 
 
 class AuthorizationTypeError(ValueError):
@@ -404,3 +407,44 @@ class BearerTokenVerifier:
         """Extract and verify a bearer token from an Authorization header value."""
         token = extract_bearer_token(authorization_header)
         return self.verify_token(token)
+
+
+def get_bearer_token_verifier(request: Request) -> BearerTokenVerifier:
+    """Return the app-scoped ``BearerTokenVerifier`` for FastAPI dependencies.
+
+    Lazily constructs and caches the verifier on ``request.app.state`` from
+    ``request.app.state.settings`` (falling back to ``get_settings()``) so no
+    module-level global credential state is required.
+    """
+    verifier: BearerTokenVerifier | None = getattr(
+        request.app.state, "bearer_token_verifier", None
+    )
+    if verifier is None:
+        with _verifier_init_lock:
+            verifier = getattr(request.app.state, "bearer_token_verifier", None)
+            if verifier is None:
+                settings = getattr(request.app.state, "settings", None)
+                if settings is None:
+                    from app.config import get_settings
+
+                    settings = get_settings()
+                verifier = BearerTokenVerifier.from_settings(settings)
+                request.app.state.bearer_token_verifier = verifier
+    return verifier
+
+
+def get_current_principal(
+    request: Request,
+    verifier: BearerTokenVerifier = Depends(get_bearer_token_verifier),
+) -> Principal:
+    """FastAPI dependency returning the authenticated ``Principal`` for a request.
+
+    Reads only the HTTP ``Authorization`` header (rejecting missing or duplicate
+    headers) and delegates verification to ``BearerTokenVerifier`` without
+    inspecting query parameters, request bodies, or non-credential headers.
+    """
+    auth_headers = request.headers.getlist("authorization")
+    if len(auth_headers) != 1:
+        logger.warning("Bearer token authentication failed.")
+        raise AuthenticationError()
+    return verifier.verify_authorization_header(auth_headers[0])
