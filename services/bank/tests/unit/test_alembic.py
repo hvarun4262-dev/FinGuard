@@ -46,7 +46,7 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
 
 
 def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
-    """Revision chain links 0001_baseline -> 0002_stage2_domain_schema and 7 tables."""
+    """Revision chain links 0001 -> 0002 -> 0003 and registers all 7 domain tables."""
     import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
@@ -55,12 +55,15 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     heads = scripts.get_heads()
     baseline = scripts.get_revision("0001_baseline")
     stage2 = scripts.get_revision("0002_stage2_domain_schema")
+    reversal_idx_rev = scripts.get_revision("0003_tx_reversal_lookup_index")
 
-    assert heads == ["0002_stage2_domain_schema"]
+    assert heads == ["0003_tx_reversal_lookup_index"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
     assert stage2.down_revision == "0001_baseline"
+    assert reversal_idx_rev is not None
+    assert reversal_idx_rev.down_revision == "0002_stage2_domain_schema"
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
         "beneficiaries",
@@ -112,6 +115,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "CREATE TABLE alembic_version" in sql_output
     assert "0001_baseline" in sql_output
     assert "0002_stage2_domain_schema" in sql_output
+    assert "0003_tx_reversal_lookup_index" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -123,6 +127,10 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     ):
         assert table_name in sql_output
     assert "opening_balance" in sql_output
+    assert (
+        "CREATE INDEX ix_transactions_reverses_transaction_id "
+        "ON transactions (reverses_transaction_id)"
+    ) in sql_output
     assert "uq_transactions_active_reversal" in sql_output
     assert "uq_payments_active_invoice" in sql_output
     assert "ix_audit_events_payment_id" in sql_output
@@ -150,10 +158,8 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 2: Upgrade to head (0002_stage2_domain_schema) creates all 7 domain tables.
-    command.upgrade(config, "head")
-    command.current(config)
-    assert "0002_stage2_domain_schema" in output.getvalue()
+    # Step 2: Upgrade to 0002_stage2_domain_schema creates all 7 domain tables.
+    command.upgrade(config, "0002_stage2_domain_schema")
 
     expected_tables = {
         "accounts",
@@ -188,9 +194,12 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
             for fk in audit_fks
         )
 
-        tx_indexes = {idx["name"]: idx for idx in inspector.get_indexes("transactions")}
-        assert "uq_transactions_active_reversal" in tx_indexes
-        assert tx_indexes["uq_transactions_active_reversal"]["unique"] in (1, True)
+        tx_indexes_0002 = {
+            idx["name"]: idx for idx in inspector.get_indexes("transactions")
+        }
+        assert "ix_transactions_reverses_transaction_id" not in tx_indexes_0002
+        assert "uq_transactions_active_reversal" in tx_indexes_0002
+        assert tx_indexes_0002["uq_transactions_active_reversal"]["unique"] in (1, True)
         tx_uqs = {
             tuple(uq["column_names"])
             for uq in inspector.get_unique_constraints("transactions")
@@ -203,7 +212,60 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 3: Downgrade to 0001_baseline drops all 7 domain tables cleanly.
+    # Step 3: Upgrade to head (0003_tx_reversal_lookup_index) adds only the lookup index.
+    command.upgrade(config, "head")
+    command.current(config)
+    assert "0003_tx_reversal_lookup_index" in output.getvalue()
+
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0003_tx_reversal_lookup_index"
+
+        inspector = inspect(verify_engine)
+        tx_indexes_0003 = {
+            idx["name"]: idx for idx in inspector.get_indexes("transactions")
+        }
+        assert "ix_transactions_reverses_transaction_id" in tx_indexes_0003
+        assert tx_indexes_0003["ix_transactions_reverses_transaction_id"]["unique"] in (
+            0,
+            False,
+        )
+        assert tx_indexes_0003["ix_transactions_reverses_transaction_id"][
+            "column_names"
+        ] == ["reverses_transaction_id"]
+        assert "uq_transactions_active_reversal" in tx_indexes_0003
+        assert tx_indexes_0003["uq_transactions_active_reversal"]["unique"] in (1, True)
+    finally:
+        verify_engine.dispose()
+
+    # Step 4: Downgrade 0003 -> 0002 drops only ix_transactions_reverses_transaction_id.
+    command.downgrade(config, "0002_stage2_domain_schema")
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0002_stage2_domain_schema"
+        inspector = inspect(verify_engine)
+        assert (set(inspector.get_table_names()) - {"alembic_version"}) == expected_tables
+        tx_indexes_after_down = {
+            idx["name"]: idx for idx in inspector.get_indexes("transactions")
+        }
+        assert "ix_transactions_reverses_transaction_id" not in tx_indexes_after_down
+        assert "uq_transactions_active_reversal" in tx_indexes_after_down
+        assert tx_indexes_after_down["uq_transactions_active_reversal"]["unique"] in (
+            1,
+            True,
+        )
+    finally:
+        verify_engine.dispose()
+
+    # Step 5: Downgrade to 0001_baseline drops all 7 domain tables cleanly.
     command.downgrade(config, "0001_baseline")
     verify_engine = create_engine(sqlite_url)
     try:
@@ -217,7 +279,7 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4: Re-upgrade to head and downgrade to base.
+    # Step 6: Re-upgrade to head and downgrade to base.
     command.upgrade(config, "head")
     command.downgrade(config, "base")
 

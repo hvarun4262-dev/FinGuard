@@ -18,24 +18,22 @@ from sqlalchemy import inspect, text
 import app.models  # noqa: F401 - register all ORM tables on Base.metadata
 from app.config import Settings, get_settings
 from app.db import Base, create_db_engine, create_migration_engine, create_session_factory
+from tests.postgres_guard import TEST_MIGRATOR_URL_ENV, TEST_POSTGRES_URL_ENV
 
-POSTGRES_TEST_URL = os.getenv("FINGUARD_BANK_TEST_POSTGRES_URL")
-POSTGRES_MIGRATOR_URL = os.getenv("FINGUARD_BANK_TEST_MIGRATOR_URL")
 ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_TEST_URL,
+    os.getenv(TEST_POSTGRES_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance; set "
-        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+        "FINGUARD_BANK_TEST_POSTGRES_URL for finguard_bank_test to execute."
     ),
 )
-def test_postgres_connectivity_select_one() -> None:
+def test_postgres_connectivity_select_one(postgres_test_admin_url: str) -> None:
     """Verify real PostgreSQL connection and session execution via psycopg."""
-    assert POSTGRES_TEST_URL is not None
-    settings = Settings(database_url=SecretStr(POSTGRES_TEST_URL))
+    settings = Settings(database_url=SecretStr(postgres_test_admin_url))
     engine = create_db_engine(settings)
     session_factory = create_session_factory(engine)
 
@@ -49,27 +47,29 @@ def test_postgres_connectivity_select_one() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_MIGRATOR_URL,
+    os.getenv(TEST_MIGRATOR_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance with initialized migrator role; set "
-        "FINGUARD_BANK_TEST_MIGRATOR_URL to execute."
+        "FINGUARD_BANK_TEST_MIGRATOR_URL for finguard_bank_test to execute."
     ),
 )
 def test_postgres_alembic_baseline_upgrade_and_downgrade(
-    monkeypatch: pytest.MonkeyPatch,
+    postgres_test_migrator_url: str,
 ) -> None:
     """Verify Alembic runs as finguard_migrator and creates migrator-owned alembic_version."""
-    assert POSTGRES_MIGRATOR_URL is not None
-    monkeypatch.delenv("FINGUARD_BANK_DATABASE_URL", raising=False)
-    monkeypatch.setenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", POSTGRES_MIGRATOR_URL)
+    assert postgres_test_migrator_url
 
     # Verify the authenticated migration connection identity before running Alembic.
     migration_engine = create_migration_engine(get_settings())
     try:
         with migration_engine.connect() as conn:
             identity = conn.execute(
-                text("SELECT current_user AS current_user, session_user AS session_user")
+                text(
+                    "SELECT current_database() AS current_db, "
+                    "current_user AS current_user, session_user AS session_user"
+                )
             ).mappings().one()
+        assert identity["current_db"] == "finguard_bank_test"
         assert identity["current_user"] == "finguard_migrator"
         assert identity["session_user"] == "finguard_migrator"
     finally:
@@ -102,19 +102,17 @@ def test_postgres_alembic_baseline_upgrade_and_downgrade(
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_MIGRATOR_URL,
+    os.getenv(TEST_MIGRATOR_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance with initialized migrator role; set "
-        "FINGUARD_BANK_TEST_MIGRATOR_URL to execute."
+        "FINGUARD_BANK_TEST_MIGRATOR_URL for finguard_bank_test to execute."
     ),
 )
 def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
-    monkeypatch: pytest.MonkeyPatch,
+    postgres_test_migrator_url: str,
 ) -> None:
-    """Verify 0002 PostgreSQL upgrade, exact 7-table schema, metadata parity, and downgrade."""
-    assert POSTGRES_MIGRATOR_URL is not None
-    monkeypatch.delenv("FINGUARD_BANK_DATABASE_URL", raising=False)
-    monkeypatch.setenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", POSTGRES_MIGRATOR_URL)
+    """Verify Stage 2 PostgreSQL migrations (0002 + 0003), metadata parity, and downgrade."""
+    assert postgres_test_migrator_url
 
     config = Config(str(ALEMBIC_INI_PATH))
     expected_tables = {
@@ -135,7 +133,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 revision = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                assert revision == "0002_stage2_domain_schema"
+                assert revision == "0003_tx_reversal_lookup_index"
 
                 inspector = inspect(conn)
                 public_tables = set(inspector.get_table_names(schema="public"))
@@ -240,6 +238,23 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 assert "proposed" in pay_pred and "gateway_approved" in pay_pred
                 assert "approved" in pay_pred and "executed" in pay_pred
 
+                # Verify full non-unique lookup index on transactions.reverses_transaction_id.
+                tx_lookup_idx = conn.execute(
+                    text(
+                        "SELECT idx.indisunique, "
+                        "pg_get_expr(idx.indpred, idx.indrelid) AS predicate, "
+                        "pg_get_indexdef(idx.indexrelid) AS indexdef "
+                        "FROM pg_index idx "
+                        "JOIN pg_class idx_cls ON idx_cls.oid = idx.indexrelid "
+                        "JOIN pg_namespace ns ON ns.oid = idx_cls.relnamespace "
+                        "WHERE ns.nspname = 'public' "
+                        "AND idx_cls.relname = 'ix_transactions_reverses_transaction_id'"
+                    )
+                ).mappings().one()
+                assert tx_lookup_idx["indisunique"] is False
+                assert tx_lookup_idx["predicate"] is None
+                assert "(reverses_transaction_id)" in tx_lookup_idx["indexdef"]
+
                 # Verify ORM metadata matches migrated PostgreSQL schema.
                 migration_ctx = MigrationContext.configure(
                     conn,
@@ -250,6 +265,24 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 )
                 diffs = compare_metadata(migration_ctx, Base.metadata)
                 assert diffs == []
+
+            # Verify downgrade 0003 -> 0002 drops only ix_transactions_reverses_transaction_id.
+            command.downgrade(config, "0002_stage2_domain_schema")
+            with engine.connect() as conn:
+                revision_0002 = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                assert revision_0002 == "0002_stage2_domain_schema"
+                remaining_tx_indexes = set(
+                    conn.execute(
+                        text(
+                            "SELECT indexname FROM pg_indexes "
+                            "WHERE schemaname = 'public' AND tablename = 'transactions'"
+                        )
+                    ).scalars().all()
+                )
+                assert "ix_transactions_reverses_transaction_id" not in remaining_tx_indexes
+                assert "uq_transactions_active_reversal" in remaining_tx_indexes
 
             # Verify downgrade to 0001_baseline removes all 7 domain tables cleanly.
             command.downgrade(config, "0001_baseline")

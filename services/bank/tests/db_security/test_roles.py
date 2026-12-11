@@ -20,13 +20,15 @@ from app.config import Settings
 from app.db import create_db_engine
 from app.db_security import DatabasePrivilegeError
 from app.main import create_app
+from tests.postgres_guard import (
+    TEST_MIGRATOR_URL_ENV,
+    TEST_POSTGRES_URL_ENV,
+    TEST_RUNTIME_URL_ENV,
+    IsolatedPostgresTestUrls,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 INFRA_DB_DIR = REPO_ROOT / "infra" / "db"
-
-POSTGRES_ADMIN_URL = os.getenv("FINGUARD_BANK_TEST_POSTGRES_URL")
-POSTGRES_MIGRATOR_URL = os.getenv("FINGUARD_BANK_TEST_MIGRATOR_URL")
-POSTGRES_RUNTIME_URL = os.getenv("FINGUARD_BANK_TEST_RUNTIME_URL")
 
 EXPECTED_ROLES = {
     "finguard_db_owner",
@@ -90,16 +92,17 @@ def test_bank_settings_exposes_no_agent_db_credentials(
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_ADMIN_URL,
+    os.getenv(TEST_POSTGRES_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance with initialized roles; set "
-        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+        "FINGUARD_BANK_TEST_POSTGRES_URL for finguard_bank_test to execute."
     ),
 )
-def test_live_postgres_required_roles_exist_and_no_agent_role() -> None:
+def test_live_postgres_required_roles_exist_and_no_agent_role(
+    postgres_test_admin_url: str,
+) -> None:
     """Verify required Bank roles exist, login flags match, and no agent role exists."""
-    assert POSTGRES_ADMIN_URL is not None
-    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
     try:
         with engine.connect() as conn:
             rows = conn.execute(
@@ -136,16 +139,17 @@ def test_live_postgres_required_roles_exist_and_no_agent_role() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_ADMIN_URL,
+    os.getenv(TEST_POSTGRES_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance with initialized roles; set "
-        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+        "FINGUARD_BANK_TEST_POSTGRES_URL for finguard_bank_test to execute."
     ),
 )
-def test_live_postgres_database_ownership_and_schema_privileges() -> None:
+def test_live_postgres_database_ownership_and_schema_privileges(
+    postgres_test_admin_url: str,
+) -> None:
     """Verify DB ownership and catalog schema/database privileges match least privilege."""
-    assert POSTGRES_ADMIN_URL is not None
-    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
     try:
         with engine.connect() as conn:
             db_owner = conn.execute(
@@ -191,22 +195,26 @@ def test_live_postgres_database_ownership_and_schema_privileges() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not (POSTGRES_MIGRATOR_URL and POSTGRES_RUNTIME_URL),
+    os.getenv(TEST_POSTGRES_URL_ENV) is None
+    or os.getenv(TEST_MIGRATOR_URL_ENV) is None
+    or os.getenv(TEST_RUNTIME_URL_ENV) is None,
     reason=(
-        "Requires live PostgreSQL migrator and runtime URLs; set "
-        "FINGUARD_BANK_TEST_MIGRATOR_URL and FINGUARD_BANK_TEST_RUNTIME_URL to execute."
+        "Requires live PostgreSQL admin, migrator, and runtime URLs for "
+        "finguard_bank_test; set FINGUARD_BANK_TEST_* to execute."
     ),
 )
-def test_live_postgres_migrator_and_runtime_enforcement() -> None:
+def test_live_postgres_migrator_and_runtime_enforcement(
+    postgres_test_all_urls: IsolatedPostgresTestUrls,
+) -> None:
     """Verify migrator DDL, default privileges, and runtime restrictions empirically."""
-    assert POSTGRES_MIGRATOR_URL is not None
-    assert POSTGRES_RUNTIME_URL is not None
+    assert postgres_test_all_urls.migrator_url is not None
+    assert postgres_test_all_urls.runtime_url is not None
 
     migrator_engine = create_db_engine(
-        Settings(database_url=SecretStr(POSTGRES_MIGRATOR_URL))
+        Settings(database_url=SecretStr(postgres_test_all_urls.migrator_url))
     )
     runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(POSTGRES_RUNTIME_URL))
+        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
     )
 
     probe_table = "finguard_role_security_probe"
@@ -283,16 +291,17 @@ def test_live_postgres_migrator_and_runtime_enforcement() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not POSTGRES_ADMIN_URL,
+    os.getenv(TEST_POSTGRES_URL_ENV) is None,
     reason=(
         "Requires a running PostgreSQL instance with initialized roles; set "
-        "FINGUARD_BANK_TEST_POSTGRES_URL to execute."
+        "FINGUARD_BANK_TEST_POSTGRES_URL for finguard_bank_test to execute."
     ),
 )
-def test_live_postgres_catalog_table_grants_are_deny_by_default() -> None:
+def test_live_postgres_catalog_table_grants_are_deny_by_default(
+    postgres_test_admin_url: str,
+) -> None:
     """Inspect PostgreSQL catalog table grants to verify deny-by-default enforcement."""
-    assert POSTGRES_ADMIN_URL is not None
-    engine = create_db_engine(Settings(database_url=SecretStr(POSTGRES_ADMIN_URL)))
+    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
     justified_update_tables = {"accounts", "transactions"}
     try:
         with engine.connect() as conn:
@@ -319,26 +328,33 @@ def test_live_postgres_catalog_table_grants_are_deny_by_default() -> None:
 
 @pytest.mark.postgres
 @pytest.mark.skipif(
-    not (POSTGRES_ADMIN_URL and POSTGRES_MIGRATOR_URL and POSTGRES_RUNTIME_URL),
+    os.getenv(TEST_POSTGRES_URL_ENV) is None
+    or os.getenv(TEST_MIGRATOR_URL_ENV) is None
+    or os.getenv(TEST_RUNTIME_URL_ENV) is None,
     reason=(
-        "Requires live PostgreSQL admin, migrator, and runtime URLs to verify "
-        "startup privilege guard enforcement."
+        "Requires live PostgreSQL admin, migrator, and runtime URLs for "
+        "finguard_bank_test to verify startup privilege guard enforcement."
     ),
 )
-def test_live_postgres_startup_privilege_guard_enforcement() -> None:
+def test_live_postgres_startup_privilege_guard_enforcement(
+    postgres_test_all_urls: IsolatedPostgresTestUrls,
+) -> None:
     """Bank Service startup must accept runtime role and reject admin/migrator roles."""
-    assert POSTGRES_ADMIN_URL is not None
-    assert POSTGRES_MIGRATOR_URL is not None
-    assert POSTGRES_RUNTIME_URL is not None
+    assert postgres_test_all_urls.admin_url is not None
+    assert postgres_test_all_urls.migrator_url is not None
+    assert postgres_test_all_urls.runtime_url is not None
 
     runtime_app = create_app(
-        Settings(database_url=SecretStr(POSTGRES_RUNTIME_URL))
+        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
     )
     with TestClient(runtime_app) as client:
         response = client.get("/health")
     assert response.status_code == 200
 
-    for privileged_url in (POSTGRES_ADMIN_URL, POSTGRES_MIGRATOR_URL):
+    for privileged_url in (
+        postgres_test_all_urls.admin_url,
+        postgres_test_all_urls.migrator_url,
+    ):
         rejected_app = create_app(
             Settings(database_url=SecretStr(privileged_url))
         )

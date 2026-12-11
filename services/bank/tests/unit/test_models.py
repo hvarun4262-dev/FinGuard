@@ -417,6 +417,7 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "ON DELETE RESTRICT" in payment_sqlite
     assert "ON DELETE RESTRICT" in tx_pg
     assert "'OPENING_BALANCE'" in tx_pg
+    assert "CREATE INDEX IX_TRANSACTIONS_REVERSES_TRANSACTION_ID" in tx_indexes_pg
     assert "CREATE UNIQUE INDEX UQ_TRANSACTIONS_ACTIVE_REVERSAL" in tx_indexes_pg
     assert (
         "WHERE REVERSES_TRANSACTION_ID IS NOT NULL "
@@ -1571,6 +1572,31 @@ def test_transaction_partial_reversal_uniqueness_allows_retries_after_rejected_o
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def test_transaction_reversal_lookup_index_and_partial_unique_coexist() -> None:
+    """Transaction defines both the full non-unique lookup index and partial unique index."""
+    indexes_by_name = {idx.name: idx for idx in Transaction.__table__.indexes}
+
+    assert "ix_transactions_reverses_transaction_id" in indexes_by_name
+    lookup_idx = indexes_by_name["ix_transactions_reverses_transaction_id"]
+    assert [col.name for col in lookup_idx.columns] == ["reverses_transaction_id"]
+    assert lookup_idx.unique is False
+    assert lookup_idx.dialect_options.get("postgresql", {}).get("where") is None
+    assert lookup_idx.dialect_options.get("sqlite", {}).get("where") is None
+
+    for dialect_obj in (postgresql.dialect(), sqlite.dialect()):
+        compiled_ddl = str(CreateIndex(lookup_idx).compile(dialect=dialect_obj)).upper()
+        assert "CREATE INDEX IX_TRANSACTIONS_REVERSES_TRANSACTION_ID" in compiled_ddl
+        assert "UNIQUE" not in compiled_ddl
+        assert "WHERE" not in compiled_ddl
+
+    assert "uq_transactions_active_reversal" in indexes_by_name
+    partial_idx = indexes_by_name["uq_transactions_active_reversal"]
+    assert [col.name for col in partial_idx.columns] == ["reverses_transaction_id"]
+    assert partial_idx.unique is True
+    assert partial_idx.dialect_options["postgresql"]["where"] is not None
+    assert partial_idx.dialect_options["sqlite"]["where"] is not None
 
 
 def test_ledger_entry_constraints_uniqueness_and_relationships(
