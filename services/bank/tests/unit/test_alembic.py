@@ -10,7 +10,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, inspect, text
 
 from app.db import Base
 
@@ -45,8 +45,8 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
     assert Path(script_location).resolve() == (BANK_ROOT / "alembic").resolve()
 
 
-def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> None:
-    """Baseline revision remains the sole head and Base.metadata registers domain tables."""
+def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
+    """Revision chain links 0001_baseline -> 0002_stage2_domain_schema and 7 tables."""
     import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
@@ -54,10 +54,13 @@ def test_alembic_discovers_single_baseline_revision_and_domain_metadata() -> Non
 
     heads = scripts.get_heads()
     baseline = scripts.get_revision("0001_baseline")
+    stage2 = scripts.get_revision("0002_stage2_domain_schema")
 
-    assert heads == ["0001_baseline"]
+    assert heads == ["0002_stage2_domain_schema"]
     assert baseline is not None
     assert baseline.down_revision is None
+    assert stage2 is not None
+    assert stage2.down_revision == "0001_baseline"
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
         "beneficiaries",
@@ -95,7 +98,7 @@ def test_alembic_offline_sql_generation_requires_migration_database_url(
 def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Offline mode should emit PostgreSQL version SQL without connecting or leaking secrets."""
+    """Offline mode should emit Stage 2 PostgreSQL DDL without connecting or leaking secrets."""
     monkeypatch.setenv(
         "FINGUARD_BANK_MIGRATION_DATABASE_URL",
         "postgresql+psycopg://finguard_migrator:super-secret-pass@localhost:5432/finguard",
@@ -108,24 +111,100 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
 
     assert "CREATE TABLE alembic_version" in sql_output
     assert "0001_baseline" in sql_output
+    assert "0002_stage2_domain_schema" in sql_output
+    for table_name in (
+        "CREATE TABLE accounts",
+        "CREATE TABLE beneficiaries",
+        "CREATE TABLE invoices",
+        "CREATE TABLE transactions",
+        "CREATE TABLE ledger_entries",
+        "CREATE TABLE audit_events",
+        "CREATE TABLE payments",
+    ):
+        assert table_name in sql_output
+    assert "opening_balance" in sql_output
+    assert "uq_transactions_active_reversal" in sql_output
+    assert "uq_payments_active_invoice" in sql_output
+    assert "ix_audit_events_payment_id" in sql_output
+    assert "fk_audit_events_payment_id_payments" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
 def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Online migrations should upgrade to baseline, report current, and downgrade cleanly."""
-    db_file = tmp_path / "alembic_baseline_test.db"
+    """Online migrations upgrade baseline -> 0002, inspect schema, and downgrade cleanly."""
+    db_file = tmp_path / "alembic_stage2_test.db"
     sqlite_url = f"sqlite+pysqlite:///{db_file.as_posix()}"
     monkeypatch.setenv("FINGUARD_BANK_MIGRATION_DATABASE_URL", sqlite_url)
 
     output = io.StringIO()
     config = _make_alembic_config(stdout=output)
 
+    # Step 1: 0001_baseline leaves zero domain tables.
+    command.upgrade(config, "0001_baseline")
+    verify_engine = create_engine(sqlite_url)
+    try:
+        inspector = inspect(verify_engine)
+        assert set(inspector.get_table_names()) == {"alembic_version"}
+    finally:
+        verify_engine.dispose()
+
+    # Step 2: Upgrade to head (0002_stage2_domain_schema) creates all 7 domain tables.
     command.upgrade(config, "head")
     command.current(config)
-    assert "0001_baseline" in output.getvalue()
+    assert "0002_stage2_domain_schema" in output.getvalue()
 
+    expected_tables = {
+        "accounts",
+        "beneficiaries",
+        "invoices",
+        "payments",
+        "transactions",
+        "ledger_entries",
+        "audit_events",
+    }
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0002_stage2_domain_schema"
+
+        inspector = inspect(verify_engine)
+        assert expected_tables.issubset(set(inspector.get_table_names()))
+        assert (set(inspector.get_table_names()) - {"alembic_version"}) == expected_tables
+
+        audit_cols = {col["name"] for col in inspector.get_columns("audit_events")}
+        assert "payment_id" in audit_cols
+        audit_indexes = {idx["name"] for idx in inspector.get_indexes("audit_events")}
+        assert "ix_audit_events_payment_id" in audit_indexes
+        audit_fks = inspector.get_foreign_keys("audit_events")
+        assert any(
+            fk["referred_table"] == "payments"
+            and fk["constrained_columns"] == ["payment_id"]
+            and fk["options"].get("ondelete") == "RESTRICT"
+            for fk in audit_fks
+        )
+
+        tx_indexes = {idx["name"]: idx for idx in inspector.get_indexes("transactions")}
+        assert "uq_transactions_active_reversal" in tx_indexes
+        assert tx_indexes["uq_transactions_active_reversal"]["unique"] in (1, True)
+        tx_uqs = {
+            tuple(uq["column_names"])
+            for uq in inspector.get_unique_constraints("transactions")
+        }
+        assert ("reverses_transaction_id",) not in tx_uqs
+
+        payment_indexes = {idx["name"]: idx for idx in inspector.get_indexes("payments")}
+        assert "uq_payments_active_invoice" in payment_indexes
+        assert payment_indexes["uq_payments_active_invoice"]["unique"] in (1, True)
+    finally:
+        verify_engine.dispose()
+
+    # Step 3: Downgrade to 0001_baseline drops all 7 domain tables cleanly.
+    command.downgrade(config, "0001_baseline")
     verify_engine = create_engine(sqlite_url)
     try:
         with verify_engine.connect() as conn:
@@ -133,9 +212,13 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
         assert revision == "0001_baseline"
+        inspector = inspect(verify_engine)
+        assert set(inspector.get_table_names()) == {"alembic_version"}
     finally:
         verify_engine.dispose()
 
+    # Step 4: Re-upgrade to head and downgrade to base.
+    command.upgrade(config, "head")
     command.downgrade(config, "base")
 
     verify_engine = create_engine(sqlite_url)
@@ -145,5 +228,7 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
                 text("SELECT version_num FROM alembic_version")
             ).fetchall()
         assert remaining == []
+        inspector = inspect(verify_engine)
+        assert expected_tables.isdisjoint(set(inspector.get_table_names()))
     finally:
         verify_engine.dispose()

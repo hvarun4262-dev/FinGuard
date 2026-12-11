@@ -244,6 +244,7 @@ def _make_audit_event(**overrides: Any) -> AuditEvent:
         "correlation_id": None,
         "account_id": None,
         "transaction_id": None,
+        "payment_id": None,
         "attempt_id": None,
         "created_at": created_at,
     }
@@ -264,6 +265,7 @@ def _make_audit_event(**overrides: Any) -> AuditEvent:
             correlation_id=fields["correlation_id"],
             account_id=fields["account_id"],
             transaction_id=fields["transaction_id"],
+            payment_id=fields["payment_id"],
             attempt_id=fields["attempt_id"],
             details=details_for_hash if isinstance(details_for_hash, dict) else {},
             created_at=created_at,
@@ -331,6 +333,10 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
         for index in Payment.__table__.indexes
     )
     tx_pg = str(CreateTable(Transaction.__table__).compile(dialect=pg_dialect)).upper()
+    tx_indexes_pg = "\n".join(
+        str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
+        for index in Transaction.__table__.indexes
+    )
     ledger_pg = str(
         CreateTable(LedgerEntry.__table__).compile(dialect=pg_dialect)
     ).upper()
@@ -338,6 +344,10 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     audit_sqlite = str(
         CreateTable(AuditEvent.__table__).compile(dialect=sqlite_dialect)
     ).upper()
+    audit_indexes_pg = "\n".join(
+        str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
+        for index in AuditEvent.__table__.indexes
+    )
 
     assert "UUID" in account_pg
     assert "BIGINT" in account_pg
@@ -406,10 +416,18 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "CREATE TABLE PAYMENTS" in payment_sqlite
     assert "ON DELETE RESTRICT" in payment_sqlite
     assert "ON DELETE RESTRICT" in tx_pg
+    assert "'OPENING_BALANCE'" in tx_pg
+    assert "CREATE UNIQUE INDEX UQ_TRANSACTIONS_ACTIVE_REVERSAL" in tx_indexes_pg
+    assert (
+        "WHERE REVERSES_TRANSACTION_ID IS NOT NULL "
+        "AND STATUS IN ('PENDING', 'AUTHORIZED', 'EXECUTED')"
+    ) in tx_indexes_pg
     assert "SMALLINT" in ledger_pg
     assert "ON DELETE RESTRICT" in ledger_pg
     assert "JSONB" in audit_pg
     assert "CHAR(64)" in audit_pg
+    assert "PAYMENT_ID UUID" in audit_pg
+    assert "IX_AUDIT_EVENTS_PAYMENT_ID" in audit_indexes_pg
     assert "ON DELETE RESTRICT" in audit_pg
     assert "JSONB" not in audit_sqlite
     assert "JSON" in audit_sqlite
@@ -1241,6 +1259,7 @@ def test_transaction_required_fields_reject_null(
 @pytest.mark.parametrize(
     "tx_type",
     [
+        TransactionType.OPENING_BALANCE.value,
         TransactionType.SIMULATED_CREDIT.value,
         TransactionType.INTERNAL_TRANSFER.value,
         TransactionType.SIMULATED_PAYOUT.value,
@@ -1455,7 +1474,7 @@ def test_transaction_uniqueness_and_reversal_rules(db_session: Session) -> None:
     assert valid_reversal.reversed_transaction is original
     assert original.reversal_transaction is valid_reversal
 
-    # Second reversal targeting the same original transaction must fail uniqueness.
+    # Second active reversal targeting the same original transaction must fail uniqueness.
     second_reversal = _make_transaction(
         dst.id,
         src.id,
@@ -1463,6 +1482,92 @@ def test_transaction_uniqueness_and_reversal_rules(db_session: Session) -> None:
         reverses_transaction_id=original.id,
     )
     db_session.add(second_reversal)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+
+def test_transaction_partial_reversal_uniqueness_allows_retries_after_rejected_or_failed(
+    db_session: Session,
+) -> None:
+    """Only active/executed reversals conflict; rejected/failed attempts allow retries."""
+    src = _make_account()
+    dst = _make_account()
+    db_session.add_all([src, dst])
+    db_session.flush()
+
+    original = _make_transaction(
+        src.id,
+        dst.id,
+        status=TransactionStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add(original)
+    db_session.commit()
+
+    # Multiple rejected/failed reversal attempts for the same original tx are permitted.
+    rejected_attempt = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+        status=TransactionStatus.REJECTED.value,
+        executed_at=None,
+    )
+    failed_attempt = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+        status=TransactionStatus.FAILED.value,
+        executed_at=None,
+    )
+    db_session.add_all([rejected_attempt, failed_attempt])
+    db_session.commit()
+
+    # Subsequent active reversal succeeds once prior attempts are terminal non-active.
+    active_reversal = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+        status=TransactionStatus.PENDING.value,
+    )
+    db_session.add(active_reversal)
+    db_session.commit()
+
+    # While an active/executed reversal exists, another active/executed attempt fails.
+    for active_status, exec_ts in (
+        (TransactionStatus.PENDING.value, None),
+        (TransactionStatus.AUTHORIZED.value, None),
+        (TransactionStatus.EXECUTED.value, utc_now()),
+    ):
+        conflicting = _make_transaction(
+            dst.id,
+            src.id,
+            transaction_type=TransactionType.REVERSAL.value,
+            reverses_transaction_id=original.id,
+            status=active_status,
+            executed_at=exec_ts,
+        )
+        db_session.add(conflicting)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # Transitioning the active reversal to executed still blocks another executed reversal.
+    active_reversal.status = TransactionStatus.EXECUTED.value
+    active_reversal.executed_at = utc_now()
+    db_session.commit()
+
+    duplicate_after_executed = _make_transaction(
+        dst.id,
+        src.id,
+        transaction_type=TransactionType.REVERSAL.value,
+        reverses_transaction_id=original.id,
+        status=TransactionStatus.PENDING.value,
+    )
+    db_session.add(duplicate_after_executed)
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
@@ -1738,6 +1843,103 @@ def test_audit_event_hash_chain_constraints_and_canonical_hashing(
     with pytest.raises(IntegrityError):
         db_session.flush()
     db_session.rollback()
+
+
+def test_audit_event_payment_id_column_relationship_and_hash_inclusion(
+    db_session: Session,
+) -> None:
+    """AuditEvent.payment_id is nullable, indexed, RESTRICT-linked, and hashed."""
+    payment_id_col = AuditEvent.__table__.columns["payment_id"]
+    assert isinstance(payment_id_col.type, Uuid)
+    assert payment_id_col.nullable is True
+    assert payment_id_col.index is True
+    assert "ix_audit_events_payment_id" in {
+        idx.name for idx in AuditEvent.__table__.indexes
+    }
+    fks = list(payment_id_col.foreign_keys)
+    assert len(fks) == 1
+    assert fks[0].target_fullname == "payments.id"
+    assert fks[0].ondelete == "RESTRICT"
+    assert fks[0].name == "fk_audit_events_payment_id_payments"
+
+    beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
+    payment = _make_payment(invoice.id, beneficiary.id, source_account.id)
+    db_session.add(payment)
+    db_session.commit()
+
+    ts_utc = utc_now()
+    hash_omitted = compute_audit_event_hash(
+        seq=1,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_type="payment.proposed",
+        outcome="info",
+        actor_type="operator",
+        actor_id="op-alice",
+        correlation_id="corr-pay-1",
+        account_id=source_account.id,
+        transaction_id=None,
+        attempt_id=None,
+        details={"invoice_id": str(invoice.id)},
+        created_at=ts_utc,
+    )
+    hash_explicit_none = compute_audit_event_hash(
+        seq=1,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_type="payment.proposed",
+        outcome="info",
+        actor_type="operator",
+        actor_id="op-alice",
+        correlation_id="corr-pay-1",
+        account_id=source_account.id,
+        transaction_id=None,
+        payment_id=None,
+        attempt_id=None,
+        details={"invoice_id": str(invoice.id)},
+        created_at=ts_utc,
+    )
+    hash_with_payment = compute_audit_event_hash(
+        seq=1,
+        prev_hash=GENESIS_AUDIT_PREV_HASH,
+        event_type="payment.proposed",
+        outcome="info",
+        actor_type="operator",
+        actor_id="op-alice",
+        correlation_id="corr-pay-1",
+        account_id=source_account.id,
+        transaction_id=None,
+        payment_id=payment.id,
+        attempt_id=None,
+        details={"invoice_id": str(invoice.id)},
+        created_at=ts_utc,
+    )
+    assert hash_omitted == hash_explicit_none
+    assert hash_with_payment != hash_explicit_none
+
+    linked_event = _make_audit_event(
+        seq=201,
+        event_type="payment.proposed",
+        outcome=AuditOutcome.INFO.value,
+        actor_type="operator",
+        actor_id="op-alice",
+        account_id=source_account.id,
+        payment_id=payment.id,
+        event_hash=hash_with_payment,
+        created_at=ts_utc,
+    )
+    unlinked_event = _make_audit_event(seq=202, prev_hash=linked_event.event_hash)
+    db_session.add_all([linked_event, unlinked_event])
+    db_session.commit()
+    db_session.expire_all()
+
+    reloaded_linked = db_session.get(AuditEvent, linked_event.id)
+    reloaded_unlinked = db_session.get(AuditEvent, unlinked_event.id)
+    assert reloaded_linked is not None
+    assert reloaded_unlinked is not None
+    assert reloaded_linked.payment_id == payment.id
+    assert reloaded_linked.payment is not None
+    assert reloaded_linked.payment.id == payment.id
+    assert reloaded_unlinked.payment_id is None
+    assert reloaded_unlinked.payment is None
 
 
 def test_foreign_keys_use_restrict_on_delete(db_session: Session) -> None:
