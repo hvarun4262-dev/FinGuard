@@ -10,9 +10,11 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Index,
     String,
     Uuid,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -59,7 +61,8 @@ class Transaction(Base):
     __table_args__ = (
         CheckConstraint(
             "transaction_type IN "
-            "('simulated_credit', 'internal_transfer', 'simulated_payout', 'reversal')",
+            "('opening_balance', 'simulated_credit', 'internal_transfer', "
+            "'simulated_payout', 'reversal')",
             name="transaction_type_valid",
         ),
         CheckConstraint(
@@ -97,6 +100,19 @@ class Transaction(Base):
         CheckConstraint(
             "length(trim(initiated_by)) > 0",
             name="initiated_by_non_empty",
+        ),
+        Index(
+            "uq_transactions_active_reversal",
+            "reverses_transaction_id",
+            unique=True,
+            sqlite_where=text(
+                "reverses_transaction_id IS NOT NULL "
+                "AND status IN ('pending', 'authorized', 'executed')"
+            ),
+            postgresql_where=text(
+                "reverses_transaction_id IS NOT NULL "
+                "AND status IN ('pending', 'authorized', 'executed')"
+            ),
         ),
     )
 
@@ -136,7 +152,6 @@ class Transaction(Base):
         Uuid(as_uuid=True),
         ForeignKey("transactions.id", ondelete="RESTRICT"),
         nullable=True,
-        unique=True,
     )
     transaction_type: Mapped[str] = mapped_column(String(32), nullable=False)
     # Defaulted at the application/model level only; omitting server_default

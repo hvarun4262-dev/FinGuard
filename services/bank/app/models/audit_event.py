@@ -27,6 +27,7 @@ from app.db import Base
 
 if TYPE_CHECKING:
     from app.models.account import Account
+    from app.models.payment import Payment
     from app.models.transaction import Transaction
 
 
@@ -47,6 +48,7 @@ def compute_audit_event_hash(
     attempt_id: uuid.UUID | None,
     details: dict[str, Any],
     created_at: datetime,
+    payment_id: uuid.UUID | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 hex digest over immutable audit fields."""
     if seq < 1:
@@ -66,6 +68,7 @@ def compute_audit_event_hash(
         "correlation_id": correlation_id,
         "account_id": str(account_id) if account_id is not None else None,
         "transaction_id": str(transaction_id) if transaction_id is not None else None,
+        "payment_id": str(payment_id) if payment_id is not None else None,
         "attempt_id": str(attempt_id) if attempt_id is not None else None,
         "details": details,
         "created_at": created_at.astimezone(timezone.utc).isoformat(),
@@ -150,6 +153,17 @@ class AuditEvent(Base):
         nullable=True,
         index=True,
     )
+    payment_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(
+            "payments.id",
+            ondelete="RESTRICT",
+            name="fk_audit_events_payment_id_payments",
+            use_alter=True,
+        ),
+        nullable=True,
+        index=True,
+    )
     attempt_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
         nullable=True,
@@ -180,6 +194,10 @@ class AuditEvent(Base):
         "Transaction",
         foreign_keys=[transaction_id],
         back_populates="audit_events",
+    )
+    payment: Mapped["Payment | None"] = relationship(
+        "Payment",
+        foreign_keys=[payment_id],
     )
 
     def __init__(self, **kwargs: Any) -> None:

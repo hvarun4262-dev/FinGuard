@@ -76,6 +76,7 @@ class PaymentStatus(str, Enum):
 class TransactionType(str, Enum):
     """Supported simulated financial operation classifications."""
 
+    OPENING_BALANCE = "opening_balance"
     SIMULATED_CREDIT = "simulated_credit"
     INTERNAL_TRANSFER = "internal_transfer"
     SIMULATED_PAYOUT = "simulated_payout"
