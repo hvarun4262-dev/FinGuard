@@ -58,30 +58,33 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "account_type IN ('operating', 'treasury', 'clearing')",
-            name="ck_accounts_account_type_valid",
+            name=op.f("ck_accounts_account_type_valid"),
         ),
         sa.CheckConstraint(
             "normal_balance IN ('credit', 'debit')",
-            name="ck_accounts_normal_balance_valid",
+            name=op.f("ck_accounts_normal_balance_valid"),
         ),
         sa.CheckConstraint(
             "(account_type IN ('operating', 'treasury') AND normal_balance = 'credit') "
             "OR (account_type = 'clearing' AND normal_balance = 'debit')",
-            name="ck_accounts_account_type_normal_balance_match",
+            name=op.f("ck_accounts_account_type_normal_balance_match"),
         ),
-        sa.CheckConstraint("currency = 'INR'", name="ck_accounts_currency_inr_only"),
-        sa.CheckConstraint("balance_minor >= 0", name="ck_accounts_balance_non_negative"),
+        sa.CheckConstraint("currency = 'INR'", name=op.f("ck_accounts_currency_inr_only")),
+        sa.CheckConstraint(
+            "balance_minor >= 0",
+            name=op.f("ck_accounts_balance_non_negative"),
+        ),
         sa.CheckConstraint(
             "status IN ('active', 'frozen', 'closed')",
-            name="ck_accounts_status_valid",
+            name=op.f("ck_accounts_status_valid"),
         ),
         sa.CheckConstraint(
             "length(trim(account_number)) > 0",
-            name="ck_accounts_account_number_non_empty",
+            name=op.f("ck_accounts_account_number_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(owner_name)) > 0",
-            name="ck_accounts_owner_name_non_empty",
+            name=op.f("ck_accounts_owner_name_non_empty"),
         ),
         sa.PrimaryKeyConstraint("id", name="pk_accounts"),
         sa.UniqueConstraint("account_number", name="uq_accounts_account_number"),
@@ -114,39 +117,39 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "currency = 'INR'",
-            name="ck_beneficiaries_currency_inr_only",
+            name=op.f("ck_beneficiaries_currency_inr_only"),
         ),
         sa.CheckConstraint(
             "status IN ('active', 'suspended', 'archived')",
-            name="ck_beneficiaries_status_valid",
+            name=op.f("ck_beneficiaries_status_valid"),
         ),
         sa.CheckConstraint(
             "length(trim(beneficiary_code)) > 0",
-            name="ck_beneficiaries_beneficiary_code_non_empty",
+            name=op.f("ck_beneficiaries_beneficiary_code_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(legal_name)) > 0",
-            name="ck_beneficiaries_legal_name_non_empty",
+            name=op.f("ck_beneficiaries_legal_name_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(display_name)) > 0",
-            name="ck_beneficiaries_display_name_non_empty",
+            name=op.f("ck_beneficiaries_display_name_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(bank_name)) > 0",
-            name="ck_beneficiaries_bank_name_non_empty",
+            name=op.f("ck_beneficiaries_bank_name_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(bank_account_number)) > 0",
-            name="ck_beneficiaries_bank_account_number_non_empty",
+            name=op.f("ck_beneficiaries_bank_account_number_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(routing_code)) > 0",
-            name="ck_beneficiaries_routing_code_non_empty",
+            name=op.f("ck_beneficiaries_routing_code_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(created_by)) > 0",
-            name="ck_beneficiaries_created_by_non_empty",
+            name=op.f("ck_beneficiaries_created_by_non_empty"),
         ),
         sa.PrimaryKeyConstraint("id", name="pk_beneficiaries"),
         sa.UniqueConstraint(
@@ -185,27 +188,27 @@ def upgrade() -> None:
             server_default=sa.func.now(),
             nullable=False,
         ),
-        sa.CheckConstraint("amount_minor > 0", name="ck_invoices_amount_positive"),
-        sa.CheckConstraint("currency = 'INR'", name="ck_invoices_currency_inr_only"),
+        sa.CheckConstraint("amount_minor > 0", name=op.f("ck_invoices_amount_positive")),
+        sa.CheckConstraint("currency = 'INR'", name=op.f("ck_invoices_currency_inr_only")),
         sa.CheckConstraint(
             "due_date >= issued_date",
-            name="ck_invoices_due_date_gte_issued_date",
+            name=op.f("ck_invoices_due_date_gte_issued_date"),
         ),
         sa.CheckConstraint(
             "status IN ('open', 'paid', 'disputed', 'cancelled')",
-            name="ck_invoices_status_valid",
+            name=op.f("ck_invoices_status_valid"),
         ),
         sa.CheckConstraint(
             "length(trim(invoice_number)) > 0",
-            name="ck_invoices_invoice_number_non_empty",
+            name=op.f("ck_invoices_invoice_number_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(description)) > 0",
-            name="ck_invoices_description_non_empty",
+            name=op.f("ck_invoices_description_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(created_by)) > 0",
-            name="ck_invoices_created_by_non_empty",
+            name=op.f("ck_invoices_created_by_non_empty"),
         ),
         sa.ForeignKeyConstraint(
             ["beneficiary_id"],
@@ -249,43 +252,43 @@ def upgrade() -> None:
             "transaction_type IN "
             "('opening_balance', 'simulated_credit', 'internal_transfer', "
             "'simulated_payout', 'reversal')",
-            name="ck_transactions_transaction_type_valid",
+            name=op.f("ck_transactions_transaction_type_valid"),
         ),
         sa.CheckConstraint(
             "status IN ('pending', 'authorized', 'executed', 'rejected', 'failed')",
-            name="ck_transactions_status_valid",
+            name=op.f("ck_transactions_status_valid"),
         ),
-        sa.CheckConstraint("amount_minor > 0", name="ck_transactions_amount_positive"),
-        sa.CheckConstraint("currency = 'INR'", name="ck_transactions_currency_inr_only"),
+        sa.CheckConstraint("amount_minor > 0", name=op.f("ck_transactions_amount_positive")),
+        sa.CheckConstraint("currency = 'INR'", name=op.f("ck_transactions_currency_inr_only")),
         sa.CheckConstraint(
             "source_account_id <> destination_account_id",
-            name="ck_transactions_source_destination_differ",
+            name=op.f("ck_transactions_source_destination_differ"),
         ),
         sa.CheckConstraint(
             "(transaction_type = 'reversal' AND reverses_transaction_id IS NOT NULL) "
             "OR (transaction_type <> 'reversal' AND reverses_transaction_id IS NULL)",
-            name="ck_transactions_reversal_reference_consistency",
+            name=op.f("ck_transactions_reversal_reference_consistency"),
         ),
         sa.CheckConstraint(
             "reverses_transaction_id IS NULL OR reverses_transaction_id <> id",
-            name="ck_transactions_no_self_reversal",
+            name=op.f("ck_transactions_no_self_reversal"),
         ),
         sa.CheckConstraint(
             "(status = 'executed' AND executed_at IS NOT NULL) "
             "OR (status <> 'executed' AND executed_at IS NULL)",
-            name="ck_transactions_executed_at_consistency",
+            name=op.f("ck_transactions_executed_at_consistency"),
         ),
         sa.CheckConstraint(
             "length(trim(reference_code)) > 0",
-            name="ck_transactions_reference_code_non_empty",
+            name=op.f("ck_transactions_reference_code_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(idempotency_key)) > 0",
-            name="ck_transactions_idempotency_key_non_empty",
+            name=op.f("ck_transactions_idempotency_key_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(initiated_by)) > 0",
-            name="ck_transactions_initiated_by_non_empty",
+            name=op.f("ck_transactions_initiated_by_non_empty"),
         ),
         sa.ForeignKeyConstraint(
             ["destination_account_id"],
@@ -353,19 +356,19 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint(
             "entry_index IN (1, 2)",
-            name="ck_ledger_entries_entry_index_valid",
+            name=op.f("ck_ledger_entries_entry_index_valid"),
         ),
         sa.CheckConstraint(
             "entry_type IN ('debit', 'credit')",
-            name="ck_ledger_entries_entry_type_valid",
+            name=op.f("ck_ledger_entries_entry_type_valid"),
         ),
         sa.CheckConstraint(
             "amount_minor > 0",
-            name="ck_ledger_entries_amount_positive",
+            name=op.f("ck_ledger_entries_amount_positive"),
         ),
         sa.CheckConstraint(
             "currency = 'INR'",
-            name="ck_ledger_entries_currency_inr_only",
+            name=op.f("ck_ledger_entries_currency_inr_only"),
         ),
         sa.ForeignKeyConstraint(
             ["account_id"],
@@ -431,30 +434,30 @@ def upgrade() -> None:
             server_default=sa.func.now(),
             nullable=False,
         ),
-        sa.CheckConstraint("seq >= 1", name="ck_audit_events_seq_positive"),
+        sa.CheckConstraint("seq >= 1", name=op.f("ck_audit_events_seq_positive")),
         sa.CheckConstraint(
             "length(prev_hash) = 64",
-            name="ck_audit_events_prev_hash_length",
+            name=op.f("ck_audit_events_prev_hash_length"),
         ),
         sa.CheckConstraint(
             "length(event_hash) = 64",
-            name="ck_audit_events_event_hash_length",
+            name=op.f("ck_audit_events_event_hash_length"),
         ),
         sa.CheckConstraint(
             "outcome IN ('allowed', 'denied', 'error', 'info')",
-            name="ck_audit_events_outcome_valid",
+            name=op.f("ck_audit_events_outcome_valid"),
         ),
         sa.CheckConstraint(
             "length(trim(event_type)) > 0",
-            name="ck_audit_events_event_type_non_empty",
+            name=op.f("ck_audit_events_event_type_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(actor_type)) > 0",
-            name="ck_audit_events_actor_type_non_empty",
+            name=op.f("ck_audit_events_actor_type_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(actor_id)) > 0",
-            name="ck_audit_events_actor_id_non_empty",
+            name=op.f("ck_audit_events_actor_id_non_empty"),
         ),
         sa.ForeignKeyConstraint(
             ["account_id"],
@@ -525,38 +528,38 @@ def upgrade() -> None:
         ),
         sa.Column("executed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("reversed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.CheckConstraint("amount_minor > 0", name="ck_payments_amount_positive"),
-        sa.CheckConstraint("currency = 'INR'", name="ck_payments_currency_inr_only"),
+        sa.CheckConstraint("amount_minor > 0", name=op.f("ck_payments_amount_positive")),
+        sa.CheckConstraint("currency = 'INR'", name=op.f("ck_payments_currency_inr_only")),
         sa.CheckConstraint(
             "status IN ('proposed', 'gateway_approved', 'approved', 'executed', "
             "'rejected', 'failed', 'cancelled', 'reversed')",
-            name="ck_payments_status_valid",
+            name=op.f("ck_payments_status_valid"),
         ),
         sa.CheckConstraint(
             "(status IN ('executed', 'reversed') AND executed_at IS NOT NULL) "
             "OR (status NOT IN ('executed', 'reversed') AND executed_at IS NULL)",
-            name="ck_payments_executed_at_consistency",
+            name=op.f("ck_payments_executed_at_consistency"),
         ),
         sa.CheckConstraint(
             "(status = 'reversed' AND reversed_at IS NOT NULL) "
             "OR (status <> 'reversed' AND reversed_at IS NULL)",
-            name="ck_payments_reversed_at_consistency",
+            name=op.f("ck_payments_reversed_at_consistency"),
         ),
         sa.CheckConstraint(
             "length(trim(payment_reference)) > 0",
-            name="ck_payments_payment_reference_non_empty",
+            name=op.f("ck_payments_payment_reference_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(idempotency_key)) > 0",
-            name="ck_payments_idempotency_key_non_empty",
+            name=op.f("ck_payments_idempotency_key_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(proposed_by_type)) > 0",
-            name="ck_payments_proposed_by_type_non_empty",
+            name=op.f("ck_payments_proposed_by_type_non_empty"),
         ),
         sa.CheckConstraint(
             "length(trim(proposed_by_id)) > 0",
-            name="ck_payments_proposed_by_id_non_empty",
+            name=op.f("ck_payments_proposed_by_id_non_empty"),
         ),
         sa.ForeignKeyConstraint(
             ["beneficiary_id"],

@@ -46,7 +46,7 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
 
 
 def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
-    """Revision chain links 0001 -> 0002 -> 0003 and registers all 7 domain tables."""
+    """Revision chain links 0001 -> 0002 -> 0003 -> 0004 and registers 7 domain tables."""
     import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
@@ -56,14 +56,17 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     baseline = scripts.get_revision("0001_baseline")
     stage2 = scripts.get_revision("0002_stage2_domain_schema")
     reversal_idx_rev = scripts.get_revision("0003_tx_reversal_lookup_index")
+    append_only_rev = scripts.get_revision("0004_append_only_triggers")
 
-    assert heads == ["0003_tx_reversal_lookup_index"]
+    assert heads == ["0004_append_only_triggers"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
     assert stage2.down_revision == "0001_baseline"
     assert reversal_idx_rev is not None
     assert reversal_idx_rev.down_revision == "0002_stage2_domain_schema"
+    assert append_only_rev is not None
+    assert append_only_rev.down_revision == "0003_tx_reversal_lookup_index"
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
         "beneficiaries",
@@ -116,6 +119,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0001_baseline" in sql_output
     assert "0002_stage2_domain_schema" in sql_output
     assert "0003_tx_reversal_lookup_index" in sql_output
+    assert "0004_append_only_triggers" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -127,6 +131,9 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     ):
         assert table_name in sql_output
     assert "opening_balance" in sql_output
+    assert "CONSTRAINT ck_accounts_account_type_valid CHECK" in sql_output
+    assert "CONSTRAINT ck_transactions_transaction_type_valid CHECK" in sql_output
+    assert "_ck_" not in sql_output
     assert (
         "CREATE INDEX ix_transactions_reverses_transaction_id "
         "ON transactions (reverses_transaction_id)"
@@ -135,6 +142,13 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "uq_payments_active_invoice" in sql_output
     assert "ix_audit_events_payment_id" in sql_output
     assert "fk_audit_events_payment_id_payments" in sql_output
+    assert "fn_ledger_entries_append_only" in sql_output
+    assert "fn_audit_events_append_only" in sql_output
+    assert "trg_ledger_entries_block_update_delete" in sql_output
+    assert "trg_ledger_entries_block_truncate" in sql_output
+    assert "trg_audit_events_block_update_delete" in sql_output
+    assert "trg_audit_events_block_truncate" in sql_output
+    assert "BEFORE TRUNCATE" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -212,10 +226,8 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 3: Upgrade to head (0003_tx_reversal_lookup_index) adds only the lookup index.
-    command.upgrade(config, "head")
-    command.current(config)
-    assert "0003_tx_reversal_lookup_index" in output.getvalue()
+    # Step 3: Upgrade to 0003_tx_reversal_lookup_index adds only the lookup index.
+    command.upgrade(config, "0003_tx_reversal_lookup_index")
 
     verify_engine = create_engine(sqlite_url)
     try:
@@ -242,7 +254,23 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4: Downgrade 0003 -> 0002 drops only ix_transactions_reverses_transaction_id.
+    # Step 4: Upgrade to head (0004_append_only_triggers) advances revision cleanly.
+    command.upgrade(config, "head")
+    command.current(config)
+    assert "0004_append_only_triggers" in output.getvalue()
+
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0004_append_only_triggers"
+    finally:
+        verify_engine.dispose()
+
+    # Step 5: Downgrade 0004 -> 0003 -> 0002 preserves tables and drops only 0003 index.
+    command.downgrade(config, "0003_tx_reversal_lookup_index")
     command.downgrade(config, "0002_stage2_domain_schema")
     verify_engine = create_engine(sqlite_url)
     try:

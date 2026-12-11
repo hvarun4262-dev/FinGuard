@@ -133,7 +133,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 revision = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                assert revision == "0003_tx_reversal_lookup_index"
+                assert revision == "0004_append_only_triggers"
 
                 inspector = inspect(conn)
                 public_tables = set(inspector.get_table_names(schema="public"))
@@ -189,12 +189,14 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                         )
                     ).mappings().all()
                 }
+                assert "ck_accounts_account_type_valid" in ck_rows
                 assert "ck_transactions_transaction_type_valid" in ck_rows
                 assert (
                     "opening_balance"
                     in ck_rows["ck_transactions_transaction_type_valid"]
                 )
                 assert "ck_payments_status_valid" in ck_rows
+                assert not any("_ck_" in name for name in ck_rows)
 
                 uq_names = set(
                     conn.execute(
@@ -265,6 +267,51 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 )
                 diffs = compare_metadata(migration_ctx, Base.metadata)
                 assert diffs == []
+
+                # Verify 0004 append-only triggers and functions exist in PostgreSQL catalogs.
+                trigger_names = set(
+                    conn.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger "
+                            "WHERE NOT tgisinternal "
+                            "AND tgrelid IN ('public.ledger_entries'::regclass, 'public.audit_events'::regclass)"
+                        )
+                    ).scalars().all()
+                )
+                assert {
+                    "trg_ledger_entries_block_update_delete",
+                    "trg_ledger_entries_block_truncate",
+                    "trg_audit_events_block_update_delete",
+                    "trg_audit_events_block_truncate",
+                }.issubset(trigger_names)
+
+            # Verify downgrade 0004 -> 0003 removes only the append-only triggers/functions.
+            command.downgrade(config, "0003_tx_reversal_lookup_index")
+            with engine.connect() as conn:
+                revision_0003 = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+                assert revision_0003 == "0003_tx_reversal_lookup_index"
+                remaining_triggers = set(
+                    conn.execute(
+                        text(
+                            "SELECT tgname FROM pg_trigger "
+                            "WHERE NOT tgisinternal "
+                            "AND tgrelid IN ('public.ledger_entries'::regclass, 'public.audit_events'::regclass)"
+                        )
+                    ).scalars().all()
+                )
+                assert remaining_triggers == set()
+                remaining_funcs = set(
+                    conn.execute(
+                        text(
+                            "SELECT proname FROM pg_proc "
+                            "WHERE pronamespace = 'public'::regnamespace "
+                            "AND proname IN ('fn_ledger_entries_append_only', 'fn_audit_events_append_only')"
+                        )
+                    ).scalars().all()
+                )
+                assert remaining_funcs == set()
 
             # Verify downgrade 0003 -> 0002 drops only ix_transactions_reverses_transaction_id.
             command.downgrade(config, "0002_stage2_domain_schema")
