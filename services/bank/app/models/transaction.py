@@ -152,6 +152,7 @@ class Transaction(Base):
         Uuid(as_uuid=True),
         ForeignKey("transactions.id", ondelete="RESTRICT"),
         nullable=True,
+        index=True,
     )
     transaction_type: Mapped[str] = mapped_column(String(32), nullable=False)
     # Defaulted at the application/model level only; omitting server_default
