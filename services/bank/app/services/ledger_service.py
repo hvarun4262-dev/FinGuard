@@ -1,0 +1,610 @@
+"""Double-entry ledger posting, querying, and reconciliation domain service."""
+
+import uuid
+
+from sqlalchemy import case, func, select
+from sqlalchemy.orm import Session
+
+from app import clock
+from app.auth import PrincipalType
+from app.exceptions import (
+    AuthorizationRequiredError,
+    ConflictError,
+    IdempotencyConflictError,
+    InvalidStateTransitionError,
+    LedgerIntegrityError,
+    NotFoundError,
+)
+from app.models import Account, LedgerEntry, Transaction
+from app.models.enums import (
+    AccountStatus,
+    AccountType,
+    AuditOutcome,
+    LedgerEntryType,
+    NormalBalance,
+    TransactionStatus,
+    TransactionType,
+)
+from app.money import Money
+from app.schemas.audit import AuditEventCreate
+from app.schemas.common import ActorContext
+from app.schemas.ledger import (
+    AccountReconciliationStatus,
+    LedgerEntryFilter,
+    LedgerReconciliationReport,
+)
+from app.schemas.transaction import (
+    InternalTransactionCreate,
+    ReversalTransactionCreate,
+)
+from app.services._db_utils import commit_session, flush_session
+from app.services.audit_service import AuditService
+
+_ACTIVE_REVERSAL_STATUSES: tuple[str, ...] = (
+    TransactionStatus.PENDING.value,
+    TransactionStatus.AUTHORIZED.value,
+    TransactionStatus.EXECUTED.value,
+)
+_INTERNAL_POST_ACTORS: frozenset[PrincipalType] = frozenset(
+    {PrincipalType.ADMIN, PrincipalType.SYSTEM}
+)
+
+
+def _generate_tx_reference() -> str:
+    """Generate a unique synthetic transaction reference code."""
+    return f"TXN-{uuid.uuid4().hex[:12].upper()}"
+
+
+def _lock_accounts_ordered(
+    session: Session,
+    first_id: uuid.UUID,
+    second_id: uuid.UUID,
+) -> dict[uuid.UUID, Account]:
+    """Acquire row locks on two distinct accounts in ascending UUID order."""
+    ordered_ids = sorted([first_id, second_id])
+    rows = list(
+        session.scalars(
+            select(Account)
+            .where(Account.id.in_(ordered_ids))
+            .order_by(Account.id.asc())
+            .with_for_update()
+        ).all()
+    )
+    by_id = {acct.id: acct for acct in rows}
+    if first_id not in by_id:
+        raise NotFoundError(f"Account {first_id} was not found.")
+    if second_id not in by_id:
+        raise NotFoundError(f"Account {second_id} was not found.")
+    return by_id
+
+
+def _apply_leg_balance_delta(
+    account: Account,
+    *,
+    entry_type: LedgerEntryType,
+    amount_minor: int,
+) -> int:
+    """Compute and validate new account balance after applying a debit or credit leg."""
+    current = Money(account.balance_minor, account.currency)
+    delta = Money(amount_minor, account.currency)
+
+    increases_balance = (
+        (
+            account.normal_balance == NormalBalance.CREDIT.value
+            and entry_type == LedgerEntryType.CREDIT
+        )
+        or (
+            account.normal_balance == NormalBalance.DEBIT.value
+            and entry_type == LedgerEntryType.DEBIT
+        )
+    )
+    updated = current + delta if increases_balance else current - delta
+    if updated.amount_minor < 0:
+        raise LedgerIntegrityError(
+            f"Insufficient balance on account {account.account_number!r} "
+            f"for {entry_type.value} of {amount_minor} {account.currency}."
+        )
+    return updated.amount_minor
+
+
+def _compute_account_ledger_balance(session: Session, account: Account) -> int:
+    """Derive exact account balance strictly from append-only ledger_entries."""
+    debit_sum, credit_sum = session.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            LedgerEntry.entry_type == LedgerEntryType.DEBIT.value,
+                            LedgerEntry.amount_minor,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            LedgerEntry.entry_type == LedgerEntryType.CREDIT.value,
+                            LedgerEntry.amount_minor,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        ).where(LedgerEntry.account_id == account.id)
+    ).one()
+
+    debit_total = int(debit_sum)
+    credit_total = int(credit_sum)
+    if account.normal_balance == NormalBalance.CREDIT.value:
+        return credit_total - debit_total
+    return debit_total - credit_total
+
+
+def _validate_account_pair_for_type(
+    *,
+    tx_type: TransactionType,
+    source_account: Account,
+    destination_account: Account,
+    currency: str,
+) -> None:
+    """Enforce documented account status, currency, and category pairing rules."""
+    if (
+        source_account.status != AccountStatus.ACTIVE.value
+        or destination_account.status != AccountStatus.ACTIVE.value
+    ):
+        raise LedgerIntegrityError(
+            "Both source and destination accounts must be in 'active' status."
+        )
+    if source_account.currency != currency or destination_account.currency != currency:
+        raise LedgerIntegrityError(
+            "Account currencies must match transaction currency."
+        )
+
+    if tx_type in {TransactionType.OPENING_BALANCE, TransactionType.SIMULATED_CREDIT}:
+        if (
+            source_account.account_type != AccountType.CLEARING.value
+            or destination_account.account_type
+            not in {AccountType.TREASURY.value, AccountType.OPERATING.value}
+        ):
+            raise LedgerIntegrityError(
+                f"{tx_type.value!r} requires clearing -> treasury/operating accounts."
+            )
+    elif tx_type == TransactionType.INTERNAL_TRANSFER:
+        if (
+            source_account.normal_balance != NormalBalance.CREDIT.value
+            or destination_account.normal_balance != NormalBalance.CREDIT.value
+        ):
+            raise LedgerIntegrityError(
+                "'internal_transfer' requires credit-normal (treasury/operating) accounts."
+            )
+    elif tx_type == TransactionType.SIMULATED_PAYOUT:
+        if (
+            source_account.account_type != AccountType.OPERATING.value
+            or destination_account.account_type != AccountType.CLEARING.value
+        ):
+            raise LedgerIntegrityError(
+                "'simulated_payout' requires operating -> clearing accounts."
+            )
+
+
+def _execute_atomic_double_entry(
+    session: Session,
+    *,
+    reference_code: str,
+    idempotency_key: str,
+    source_account: Account,
+    destination_account: Account,
+    transaction_type: TransactionType,
+    amount_minor: int,
+    currency: str,
+    description: str | None,
+    initiated_by: str,
+    reverses_transaction_id: uuid.UUID | None,
+    actor: ActorContext,
+    audit_event_type: str,
+    audit_details: dict[str, object],
+) -> Transaction:
+    """Insert pending -> authorized -> executed tx, 2 balanced entries, and balances."""
+    new_src_balance = _apply_leg_balance_delta(
+        source_account,
+        entry_type=LedgerEntryType.DEBIT,
+        amount_minor=amount_minor,
+    )
+    new_dst_balance = _apply_leg_balance_delta(
+        destination_account,
+        entry_type=LedgerEntryType.CREDIT,
+        amount_minor=amount_minor,
+    )
+
+    now = clock.utc_now()
+    tx = Transaction(
+        reference_code=reference_code,
+        idempotency_key=idempotency_key,
+        source_account_id=source_account.id,
+        destination_account_id=destination_account.id,
+        reverses_transaction_id=reverses_transaction_id,
+        transaction_type=transaction_type.value,
+        status=TransactionStatus.PENDING.value,
+        amount_minor=amount_minor,
+        currency=currency,
+        description=description,
+        initiated_by=initiated_by,
+        created_at=now,
+        executed_at=None,
+    )
+    session.add(tx)
+    flush_session(
+        session,
+        conflict_message="Transaction reference, idempotency key, or active reversal conflicts.",
+        validation_message="Transaction violates domain constraints.",
+    )
+
+    tx.status = TransactionStatus.AUTHORIZED.value
+    flush_session(
+        session,
+        conflict_message="Transaction conflicts with existing reversal or reference.",
+        validation_message="Transaction authorization transition failed.",
+    )
+
+    debit_entry = LedgerEntry(
+        transaction_id=tx.id,
+        account_id=source_account.id,
+        entry_index=1,
+        entry_type=LedgerEntryType.DEBIT.value,
+        amount_minor=amount_minor,
+        currency=currency,
+        created_at=now,
+    )
+    credit_entry = LedgerEntry(
+        transaction_id=tx.id,
+        account_id=destination_account.id,
+        entry_index=2,
+        entry_type=LedgerEntryType.CREDIT.value,
+        amount_minor=amount_minor,
+        currency=currency,
+        created_at=now,
+    )
+    session.add_all([debit_entry, credit_entry])
+
+    source_account.balance_minor = new_src_balance
+    source_account.updated_at = now
+    destination_account.balance_minor = new_dst_balance
+    destination_account.updated_at = now
+
+    tx.status = TransactionStatus.EXECUTED.value
+    tx.executed_at = now
+    flush_session(
+        session,
+        conflict_message="Ledger posting conflicts with existing entries.",
+        validation_message="Ledger posting violates double-entry constraints.",
+    )
+
+    AuditService.append_event(
+        session,
+        AuditEventCreate(
+            event_type=audit_event_type,
+            outcome=AuditOutcome.ALLOWED,
+            actor_type=actor.actor_type.value,
+            actor_id=actor.actor_id,
+            correlation_id=actor.correlation_id,
+            account_id=source_account.id,
+            transaction_id=tx.id,
+            attempt_id=tx.current_attempt_id,
+            details=audit_details,
+        ),
+    )
+    commit_session(
+        session,
+        conflict_message="Transaction conflicts with existing ledger or transaction records.",
+        validation_message="Ledger reconciliation rejected the transaction.",
+    )
+    return tx
+
+
+class LedgerService:
+    """Service for double-entry ledger queries, reconciliation, and internal posting."""
+
+    @staticmethod
+    def list_ledger_entries(
+        session: Session,
+        filters: LedgerEntryFilter,
+    ) -> list[LedgerEntry]:
+        """List immutable double-entry ledger rows with optional filters."""
+        stmt = select(LedgerEntry)
+        if filters.transaction_id is not None:
+            stmt = stmt.where(LedgerEntry.transaction_id == filters.transaction_id)
+        if filters.account_id is not None:
+            stmt = stmt.where(LedgerEntry.account_id == filters.account_id)
+        if filters.entry_type is not None:
+            stmt = stmt.where(LedgerEntry.entry_type == filters.entry_type.value)
+
+        stmt = (
+            stmt.order_by(
+                LedgerEntry.created_at.asc(),
+                LedgerEntry.transaction_id.asc(),
+                LedgerEntry.entry_index.asc(),
+            )
+            .offset(filters.offset)
+            .limit(filters.limit)
+        )
+        return list(session.scalars(stmt).all())
+
+    @staticmethod
+    def get_account_ledger_balance(
+        session: Session,
+        account_id: uuid.UUID,
+    ) -> int:
+        """Compute an account's authoritative balance from ``ledger_entries``."""
+        account = session.get(Account, account_id)
+        if account is None:
+            raise NotFoundError(f"Account {account_id} was not found.")
+        return _compute_account_ledger_balance(session, account)
+
+    @staticmethod
+    def verify_reconciliation(
+        session: Session,
+        *,
+        currency: str = "INR",
+    ) -> LedgerReconciliationReport:
+        """Verify per-account projections and FinGuard's closed-system INR identity."""
+        accounts = list(
+            session.scalars(
+                select(Account)
+                .where(Account.currency == currency)
+                .order_by(Account.account_number.asc())
+            ).all()
+        )
+        mismatches: list[AccountReconciliationStatus] = []
+        clearing_total = 0
+        treasury_total = 0
+        operating_total = 0
+
+        for account in accounts:
+            derived = _compute_account_ledger_balance(session, account)
+            is_reconciled = derived >= 0 and account.balance_minor == derived
+            if not is_reconciled:
+                mismatches.append(
+                    AccountReconciliationStatus(
+                        account_id=account.id,
+                        account_number=account.account_number,
+                        account_type=account.account_type,
+                        normal_balance=account.normal_balance,
+                        currency=account.currency,
+                        stored_balance_minor=account.balance_minor,
+                        ledger_derived_balance_minor=derived,
+                        is_reconciled=False,
+                    )
+                )
+            if account.account_type == AccountType.CLEARING.value:
+                clearing_total += account.balance_minor
+            elif account.account_type == AccountType.TREASURY.value:
+                treasury_total += account.balance_minor
+            elif account.account_type == AccountType.OPERATING.value:
+                operating_total += account.balance_minor
+
+        is_balanced = (
+            len(mismatches) == 0
+            and clearing_total == (treasury_total + operating_total)
+        )
+        return LedgerReconciliationReport(
+            currency=currency,
+            is_balanced=is_balanced,
+            clearing_total_minor=clearing_total,
+            treasury_total_minor=treasury_total,
+            operating_total_minor=operating_total,
+            mismatched_accounts=tuple(mismatches),
+        )
+
+    @staticmethod
+    def post_internal_transaction(
+        session: Session,
+        data: InternalTransactionCreate,
+        actor: ActorContext,
+    ) -> Transaction:
+        """Post an internal/bootstrap double-entry transaction atomically.
+
+        ``simulated_payout`` is always refused here until Stage 3 Security Gateway
+        and Stage 4 cryptographic human approval authorization exist.
+        ``opening_balance`` is restricted strictly to non-HTTP ``system`` actors.
+        """
+        if data.transaction_type == TransactionType.SIMULATED_PAYOUT:
+            raise AuthorizationRequiredError(
+                "Simulated payouts require Stage 3 Security Gateway validation and "
+                "Stage 4 human approval and cannot be posted directly."
+            )
+        if data.transaction_type == TransactionType.OPENING_BALANCE:
+            if actor.actor_type != PrincipalType.SYSTEM:
+                raise AuthorizationRequiredError(
+                    "opening_balance transactions are restricted strictly to internal system_seed execution."
+                )
+            initiated_by = "system_seed"
+            audit_event_type = "seed.opening_balance.executed"
+        else:
+            if actor.actor_type not in _INTERNAL_POST_ACTORS:
+                raise AuthorizationRequiredError(
+                    "Only admin or internal system actors may post internal ledger transactions."
+                )
+            initiated_by = (
+                "system_seed"
+                if actor.actor_type == PrincipalType.SYSTEM
+                and actor.actor_id in {"bank-seeder", "system_seed"}
+                else actor.actor_id
+            )
+            audit_event_type = f"transaction.{data.transaction_type.value}.executed"
+
+        existing_by_key = session.scalar(
+            select(Transaction).where(
+                Transaction.idempotency_key == data.idempotency_key
+            )
+        )
+        if existing_by_key is not None:
+            matches = (
+                existing_by_key.source_account_id == data.source_account_id
+                and existing_by_key.destination_account_id == data.destination_account_id
+                and existing_by_key.transaction_type == data.transaction_type.value
+                and existing_by_key.amount_minor == data.amount_minor
+                and existing_by_key.currency == data.currency
+                and existing_by_key.description == data.description
+                and existing_by_key.reverses_transaction_id is None
+            )
+            if matches:
+                return existing_by_key
+            raise IdempotencyConflictError(
+                "Idempotency key has already been used for a different transaction."
+            )
+
+        accounts = _lock_accounts_ordered(
+            session,
+            data.source_account_id,
+            data.destination_account_id,
+        )
+        source_account = accounts[data.source_account_id]
+        destination_account = accounts[data.destination_account_id]
+
+        _validate_account_pair_for_type(
+            tx_type=data.transaction_type,
+            source_account=source_account,
+            destination_account=destination_account,
+            currency=data.currency,
+        )
+
+        reference_code = data.reference_code or _generate_tx_reference()
+        return _execute_atomic_double_entry(
+            session,
+            reference_code=reference_code,
+            idempotency_key=data.idempotency_key,
+            source_account=source_account,
+            destination_account=destination_account,
+            transaction_type=data.transaction_type,
+            amount_minor=data.amount_minor,
+            currency=data.currency,
+            description=data.description,
+            initiated_by=initiated_by,
+            reverses_transaction_id=None,
+            actor=actor,
+            audit_event_type=audit_event_type,
+            audit_details={
+                "reference_code": reference_code,
+                "transaction_type": data.transaction_type.value,
+                "source_account_id": source_account.id,
+                "destination_account_id": destination_account.id,
+                "amount_minor": data.amount_minor,
+                "currency": data.currency,
+            },
+        )
+
+    @staticmethod
+    def post_reversal_transaction(
+        session: Session,
+        data: ReversalTransactionCreate,
+        actor: ActorContext,
+    ) -> Transaction:
+        """Post a full, mirrored reversal for an executed non-reversal transaction."""
+        if actor.actor_type not in _INTERNAL_POST_ACTORS:
+            raise AuthorizationRequiredError(
+                "Only admin or internal system actors may post transaction reversals."
+            )
+
+        existing_by_key = session.scalar(
+            select(Transaction).where(
+                Transaction.idempotency_key == data.idempotency_key
+            )
+        )
+        if existing_by_key is not None:
+            if (
+                existing_by_key.transaction_type == TransactionType.REVERSAL.value
+                and existing_by_key.reverses_transaction_id
+                == data.original_transaction_id
+                and existing_by_key.description == data.description
+            ):
+                return existing_by_key
+            raise IdempotencyConflictError(
+                "Idempotency key has already been used for a different transaction."
+            )
+
+        original = session.scalar(
+            select(Transaction)
+            .where(Transaction.id == data.original_transaction_id)
+            .with_for_update()
+        )
+        if original is None:
+            raise NotFoundError(
+                f"Original transaction {data.original_transaction_id} was not found."
+            )
+
+        if original.status != TransactionStatus.EXECUTED.value:
+            raise InvalidStateTransitionError(
+                f"Cannot reverse transaction in status {original.status!r}; only 'executed' transactions can be reversed."
+            )
+        if original.transaction_type in {
+            TransactionType.REVERSAL.value,
+            TransactionType.OPENING_BALANCE.value,
+        }:
+            raise LedgerIntegrityError(
+                f"Transactions of type {original.transaction_type!r} cannot be reversed."
+            )
+
+        existing_active_reversal = session.scalar(
+            select(Transaction.id).where(
+                Transaction.reverses_transaction_id == original.id,
+                Transaction.status.in_(_ACTIVE_REVERSAL_STATUSES),
+            )
+        )
+        if existing_active_reversal is not None:
+            raise ConflictError(
+                f"Transaction {original.id} already has an active or executed reversal."
+            )
+
+        # Mirror accounts: reversal debits original.destination and credits original.source.
+        accounts = _lock_accounts_ordered(
+            session,
+            original.destination_account_id,
+            original.source_account_id,
+        )
+        reversal_source = accounts[original.destination_account_id]
+        reversal_destination = accounts[original.source_account_id]
+
+        if (
+            reversal_source.status != AccountStatus.ACTIVE.value
+            or reversal_destination.status != AccountStatus.ACTIVE.value
+        ):
+            raise LedgerIntegrityError(
+                "Both involved accounts must be active to post a reversal."
+            )
+        if (
+            reversal_source.currency != original.currency
+            or reversal_destination.currency != original.currency
+        ):
+            raise LedgerIntegrityError(
+                "Account currencies must match original transaction currency."
+            )
+
+        reference_code = data.reference_code or _generate_tx_reference()
+        return _execute_atomic_double_entry(
+            session,
+            reference_code=reference_code,
+            idempotency_key=data.idempotency_key,
+            source_account=reversal_source,
+            destination_account=reversal_destination,
+            transaction_type=TransactionType.REVERSAL,
+            amount_minor=original.amount_minor,
+            currency=original.currency,
+            description=data.description,
+            initiated_by=actor.actor_id,
+            reverses_transaction_id=original.id,
+            actor=actor,
+            audit_event_type="transaction.reversal.executed",
+            audit_details={
+                "reference_code": reference_code,
+                "reverses_transaction_id": original.id,
+                "source_account_id": reversal_source.id,
+                "destination_account_id": reversal_destination.id,
+                "amount_minor": original.amount_minor,
+                "currency": original.currency,
+            },
+        )
