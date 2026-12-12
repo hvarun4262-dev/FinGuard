@@ -25,6 +25,17 @@ def _digest(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def _isolated_settings(**overrides: Any) -> Settings:
+    """Construct isolated test Settings decoupled from host database env vars."""
+    return Settings(
+        environment="test",
+        database_url=None,
+        migration_database_url=None,
+        _env_file=None,
+        **overrides,
+    )
+
+
 def _build_test_app_with_probe(settings: Settings) -> FastAPI:
     """Create a Bank Service app instance with an isolated test-only probe route."""
     application = create_app(settings=settings)
@@ -70,8 +81,7 @@ def test_dependency_resolves_authenticated_principal_and_permissions(
 ) -> None:
     """Valid bearer token resolves exact Principal identity and mapped permissions."""
     token = f"test-http-token-{principal_type.value}"
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id=principal_id,
@@ -119,8 +129,7 @@ def test_dependency_rejects_missing_malformed_or_unknown_credentials_with_401(
     headers: dict[str, str],
 ) -> None:
     """Missing, malformed, empty, or unmatched headers fail closed with HTTP 401."""
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id="op-alice",
@@ -142,8 +151,7 @@ def test_dependency_rejects_missing_malformed_or_unknown_credentials_with_401(
 def test_dependency_rejects_duplicate_authorization_headers_with_401() -> None:
     """Multiple Authorization headers in a single request must fail closed."""
     valid_token = "test-valid-operator-token"
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id="op-alice",
@@ -169,7 +177,7 @@ def test_dependency_rejects_duplicate_authorization_headers_with_401() -> None:
 
 def test_dependency_fails_closed_when_no_principals_configured() -> None:
     """Requests fail closed with 401 when auth_principals is empty."""
-    application = _build_test_app_with_probe(Settings(environment="test"))
+    application = _build_test_app_with_probe(_isolated_settings())
 
     with TestClient(application) as client:
         response = client.get(
@@ -184,8 +192,7 @@ def test_dependency_fails_closed_when_no_principals_configured() -> None:
 def test_system_identity_cannot_authenticate_via_http() -> None:
     """Internal system actor cannot be configured or used as an HTTP Principal."""
     with pytest.raises(ValidationError):
-        Settings(
-            environment="test",
+        _isolated_settings(
             auth_principals=(
                 AuthPrincipalConfig(
                     principal_id="bank-seeder",
@@ -199,8 +206,7 @@ def test_system_identity_cannot_authenticate_via_http() -> None:
 def test_untrusted_request_fields_cannot_override_principal_or_permissions() -> None:
     """Query params, JSON bodies, and custom headers never override Principal/permissions."""
     agent_token = "test-agent-isolated-token"
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id="agent-langgraph-1",
@@ -244,8 +250,7 @@ def test_dependency_delegates_to_bearer_token_verifier(
 ) -> None:
     """get_current_principal delegates verification directly to BearerTokenVerifier."""
     token = "test-delegation-check-token"
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id="appr-bob",
@@ -292,8 +297,7 @@ def test_dependency_redacts_authorization_headers_and_tokens_from_logs_and_error
     bad_header = f"Bearer {bad_token}"
     basic_header = f"Basic {bad_token}"
 
-    settings = Settings(
-        environment="test",
+    settings = _isolated_settings(
         auth_principals=(
             AuthPrincipalConfig(
                 principal_id="admin-root",

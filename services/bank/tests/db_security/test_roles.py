@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 
+from alembic import command
+from alembic.config import Config
 from fastapi.testclient import TestClient
 import psycopg.errors
 from pydantic import SecretStr
@@ -58,8 +60,13 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
     assert "GRANT SELECT, INSERT, UPDATE ON TABLES TO finguard_bank_runtime" not in defaults_sql
     assert "GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO finguard_bank_runtime" in grants_sql
     assert "GRANT SELECT, INSERT, UPDATE ON ALL TABLES" not in grants_sql
-    assert "GRANT UPDATE ON TABLE public.accounts TO finguard_bank_runtime" in grants_sql
-    assert "GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE ON TABLE public.accounts TO finguard_bank_runtime" not in grants_sql
+    assert "GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime" not in grants_sql
+    assert "GRANT UPDATE (balance_minor, status, updated_at) ON TABLE public.accounts TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, current_attempt_id, executed_at) ON TABLE public.transactions TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, is_allowlisted, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, updated_at) ON TABLE public.invoices TO finguard_bank_runtime" in grants_sql
+    assert "ON TABLE public.payments TO finguard_bank_runtime" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_events" in grants_sql
     assert "GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime" in defaults_sql
@@ -324,6 +331,92 @@ def test_live_postgres_catalog_table_grants_are_deny_by_default(
             assert privilege != "UPDATE"
         if privilege == "UPDATE":
             assert table_name in justified_update_tables
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    os.getenv(TEST_POSTGRES_URL_ENV) is None
+    or os.getenv(TEST_MIGRATOR_URL_ENV) is None
+    or os.getenv(TEST_RUNTIME_URL_ENV) is None,
+    reason=(
+        "Requires live PostgreSQL admin, migrator, and runtime URLs for "
+        "finguard_bank_test to verify Decision #2 column-level UPDATE grants."
+    ),
+)
+def test_live_postgres_column_level_update_grants_at_head(
+    postgres_test_all_urls: IsolatedPostgresTestUrls,
+    postgres_test_migrator_url: str,
+) -> None:
+    """At head (0008), runtime has zero table-wide UPDATE and exact column-level UPDATE."""
+    assert postgres_test_migrator_url
+    assert postgres_test_all_urls.runtime_url is not None
+    alembic_ini = Path(__file__).resolve().parents[2] / "alembic.ini"
+    config = Config(str(alembic_ini))
+    command.upgrade(config, "head")
+
+    runtime_engine = create_db_engine(
+        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
+    )
+    try:
+        with runtime_engine.connect() as conn:
+            table_updates = conn.execute(
+                text(
+                    "SELECT table_name FROM information_schema.role_table_grants "
+                    "WHERE grantee = 'finguard_bank_runtime' "
+                    "AND table_schema = 'public' "
+                    "AND privilege_type = 'UPDATE'"
+                )
+            ).scalars().all()
+            assert table_updates == []
+
+            col_rows = conn.execute(
+                text(
+                    "SELECT table_name, column_name "
+                    "FROM information_schema.column_privileges "
+                    "WHERE grantee = 'finguard_bank_runtime' "
+                    "AND table_schema = 'public' "
+                    "AND privilege_type = 'UPDATE'"
+                )
+            ).mappings().all()
+
+        actual_cols: dict[str, set[str]] = {}
+        for row in col_rows:
+            actual_cols.setdefault(row["table_name"], set()).add(row["column_name"])
+
+        assert actual_cols == {
+            "accounts": {"balance_minor", "status", "updated_at"},
+            "transactions": {"status", "current_attempt_id", "executed_at"},
+            "beneficiaries": {"status", "is_allowlisted", "updated_at"},
+            "invoices": {"status", "updated_at"},
+            "payments": {
+                "status",
+                "rejection_reason",
+                "failure_reason",
+                "cancellation_reason",
+                "gateway_decision_audit_id",
+                "approval_id",
+                "transaction_id",
+                "updated_at",
+                "executed_at",
+                "reversed_at",
+            },
+        }
+
+        # Updating an immutable column as runtime must fail with InsufficientPrivilege.
+        for bad_sql in (
+            "UPDATE public.accounts SET account_type = 'treasury'",
+            "UPDATE public.transactions SET amount_minor = 1",
+            "UPDATE public.beneficiaries SET bank_account_number = '0000'",
+            "UPDATE public.invoices SET amount_minor = 1",
+            "UPDATE public.payments SET amount_minor = 1",
+        ):
+            with pytest.raises(ProgrammingError) as exc_info:
+                with runtime_engine.begin() as conn:
+                    conn.execute(text(bad_sql))
+            assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
+    finally:
+        runtime_engine.dispose()
+        command.downgrade(config, "base")
 
 
 @pytest.mark.postgres

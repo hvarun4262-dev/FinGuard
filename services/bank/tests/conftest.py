@@ -15,8 +15,13 @@ from tests.postgres_guard import (
 
 @pytest.fixture
 def test_settings() -> Settings:
-    """Return isolated settings for automated tests."""
-    return Settings(environment="test")
+    """Return isolated settings for automated tests without database env inheritance."""
+    return Settings(
+        environment="test",
+        database_url=None,
+        migration_database_url=None,
+        _env_file=None,
+    )
 
 
 @pytest.fixture
