@@ -41,17 +41,30 @@ GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO finguard_migrator;
 GRANT SELECT, INSERT ON ALL TABLES IN SCHEMA public TO finguard_bank_runtime;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO finguard_bank_runtime;
 
--- Explicitly grant UPDATE only to mutable domain tables that require it:
---   - public.accounts: maintained balance_minor projection, status, updated_at
---   - public.transactions: execution lifecycle status, current_attempt_id, executed_at
+-- Explicitly revoke table-level UPDATE and grant column-level UPDATE only
+-- on approved mutable columns (ADR 0005 / docs/LEDGER_DESIGN.md §7.5).
 -- Append-only tables (ledger_entries, audit_events) and alembic_version never get UPDATE.
 DO $$
 BEGIN
     IF to_regclass('public.accounts') IS NOT NULL THEN
-        EXECUTE 'GRANT UPDATE ON TABLE public.accounts TO finguard_bank_runtime';
+        EXECUTE 'REVOKE UPDATE ON TABLE public.accounts FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (balance_minor, status, updated_at) ON TABLE public.accounts TO finguard_bank_runtime';
     END IF;
     IF to_regclass('public.transactions') IS NOT NULL THEN
-        EXECUTE 'GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime';
+        EXECUTE 'REVOKE UPDATE ON TABLE public.transactions FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, current_attempt_id, executed_at) ON TABLE public.transactions TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.beneficiaries') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE ON TABLE public.beneficiaries FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, is_allowlisted, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.invoices') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE ON TABLE public.invoices FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, updated_at) ON TABLE public.invoices TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.payments') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE ON TABLE public.payments FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, rejection_reason, failure_reason, cancellation_reason, gateway_decision_audit_id, approval_id, transaction_id, updated_at, executed_at, reversed_at) ON TABLE public.payments TO finguard_bank_runtime';
     END IF;
     IF to_regclass('public.ledger_entries') IS NOT NULL THEN
         EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries FROM finguard_bank_runtime';
