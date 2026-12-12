@@ -46,7 +46,7 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
 
 
 def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
-    """Revision chain links 0001 -> 0002 -> 0003 -> 0004 and registers 7 domain tables."""
+    """Revision chain links 0001 -> ... -> 0007 and registers 7 domain tables."""
     import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
@@ -57,8 +57,12 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     stage2 = scripts.get_revision("0002_stage2_domain_schema")
     reversal_idx_rev = scripts.get_revision("0003_tx_reversal_lookup_index")
     append_only_rev = scripts.get_revision("0004_append_only_triggers")
+    payment_state_rev = scripts.get_revision("0005_payment_state_transitions")
+    ledger_rec_rev = scripts.get_revision("0006_ledger_reconciliation")
+    audit_chain_rev = scripts.get_revision("0007_audit_hash_chain")
+    col_grants_rev = scripts.get_revision("0008_column_level_update_grants")
 
-    assert heads == ["0004_append_only_triggers"]
+    assert heads == ["0008_column_level_update_grants"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
@@ -67,6 +71,26 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     assert reversal_idx_rev.down_revision == "0002_stage2_domain_schema"
     assert append_only_rev is not None
     assert append_only_rev.down_revision == "0003_tx_reversal_lookup_index"
+    assert payment_state_rev is not None
+    assert payment_state_rev.down_revision == "0004_append_only_triggers"
+    assert ledger_rec_rev is not None
+    assert ledger_rec_rev.down_revision == "0005_payment_state_transitions"
+    assert audit_chain_rev is not None
+    assert audit_chain_rev.down_revision == "0006_ledger_reconciliation"
+    assert col_grants_rev is not None
+    assert col_grants_rev.down_revision == "0007_audit_hash_chain"
+
+    walked = [rev.revision for rev in scripts.walk_revisions("base", "heads")]
+    assert walked == [
+        "0008_column_level_update_grants",
+        "0007_audit_hash_chain",
+        "0006_ledger_reconciliation",
+        "0005_payment_state_transitions",
+        "0004_append_only_triggers",
+        "0003_tx_reversal_lookup_index",
+        "0002_stage2_domain_schema",
+        "0001_baseline",
+    ]
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
         "beneficiaries",
@@ -120,6 +144,10 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0002_stage2_domain_schema" in sql_output
     assert "0003_tx_reversal_lookup_index" in sql_output
     assert "0004_append_only_triggers" in sql_output
+    assert "0005_payment_state_transitions" in sql_output
+    assert "0006_ledger_reconciliation" in sql_output
+    assert "0007_audit_hash_chain" in sql_output
+    assert "0008_column_level_update_grants" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -149,6 +177,17 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "trg_audit_events_block_update_delete" in sql_output
     assert "trg_audit_events_block_truncate" in sql_output
     assert "BEFORE TRUNCATE" in sql_output
+    assert "fn_payments_enforce_state_transition" in sql_output
+    assert "trg_payments_enforce_state_transition" in sql_output
+    assert "fn_validate_transaction_ledger" in sql_output
+    assert "trg_transactions_reconcile_ledger" in sql_output
+    assert "trg_ledger_entries_reconcile_ledger" in sql_output
+    assert "trg_accounts_reconcile_balance" in sql_output
+    assert "DEFERRABLE INITIALLY DEFERRED" in sql_output
+    assert "fn_canonical_jsonb_text" in sql_output
+    assert "fn_audit_events_enforce_hash_chain" in sql_output
+    assert "trg_audit_events_enforce_hash_chain" in sql_output
+    assert "GRANT UPDATE (balance_minor, status, updated_at) ON TABLE public.accounts TO finguard_bank_runtime" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -254,10 +293,27 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4: Upgrade to head (0004_append_only_triggers) advances revision cleanly.
+    # Step 4: Upgrade cleanly through 0004, 0005, 0006, 0007, and head (0008_column_level_update_grants).
+    for expected_rev in (
+        "0004_append_only_triggers",
+        "0005_payment_state_transitions",
+        "0006_ledger_reconciliation",
+        "0007_audit_hash_chain",
+    ):
+        command.upgrade(config, expected_rev)
+        verify_engine = create_engine(sqlite_url)
+        try:
+            with verify_engine.connect() as conn:
+                revision = conn.execute(
+                    text("SELECT version_num FROM alembic_version")
+                ).scalar_one()
+            assert revision == expected_rev
+        finally:
+            verify_engine.dispose()
+
     command.upgrade(config, "head")
     command.current(config)
-    assert "0004_append_only_triggers" in output.getvalue()
+    assert "0008_column_level_update_grants" in output.getvalue()
 
     verify_engine = create_engine(sqlite_url)
     try:
@@ -265,11 +321,15 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
             revision = conn.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0004_append_only_triggers"
+        assert revision == "0008_column_level_update_grants"
     finally:
         verify_engine.dispose()
 
-    # Step 5: Downgrade 0004 -> 0003 -> 0002 preserves tables and drops only 0003 index.
+    # Step 5: Downgrade 0008 -> 0007 -> 0006 -> 0005 -> 0004 -> 0003 -> 0002 preserves tables and drops only 0003 index.
+    command.downgrade(config, "0007_audit_hash_chain")
+    command.downgrade(config, "0006_ledger_reconciliation")
+    command.downgrade(config, "0005_payment_state_transitions")
+    command.downgrade(config, "0004_append_only_triggers")
     command.downgrade(config, "0003_tx_reversal_lookup_index")
     command.downgrade(config, "0002_stage2_domain_schema")
     verify_engine = create_engine(sqlite_url)

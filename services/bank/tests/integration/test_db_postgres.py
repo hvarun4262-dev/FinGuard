@@ -111,7 +111,7 @@ def test_postgres_alembic_baseline_upgrade_and_downgrade(
 def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
     postgres_test_migrator_url: str,
 ) -> None:
-    """Verify Stage 2 PostgreSQL migrations (0002 + 0003), metadata parity, and downgrade."""
+    """Verify Stage 2 PostgreSQL migrations (0002..0008), metadata parity, and downgrade."""
     assert postgres_test_migrator_url
 
     config = Config(str(ALEMBIC_INI_PATH))
@@ -133,7 +133,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 revision = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                assert revision == "0004_append_only_triggers"
+                assert revision == "0008_column_level_update_grants"
 
                 inspector = inspect(conn)
                 public_tables = set(inspector.get_table_names(schema="public"))
@@ -285,7 +285,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                     "trg_audit_events_block_truncate",
                 }.issubset(trigger_names)
 
-            # Verify downgrade 0004 -> 0003 removes only the append-only triggers/functions.
+            # Verify downgrade head -> 0003 removes 0004..0008 triggers and functions.
             command.downgrade(config, "0003_tx_reversal_lookup_index")
             with engine.connect() as conn:
                 revision_0003 = conn.execute(
