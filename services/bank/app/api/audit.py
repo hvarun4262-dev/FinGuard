@@ -6,13 +6,17 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import build_filter_model
-from app.auth import Permission, Principal, require_permission
+from app.auth import Permission, get_current_principal, require_permission
 from app.db import get_db
 from app.models.enums import AuditOutcome
 from app.schemas.audit import AuditEventFilter, AuditEventRead
 from app.services.audit_service import AuditService
 
-router = APIRouter(prefix="/api/v1/audit-events", tags=["audit"])
+router = APIRouter(
+    prefix="/api/v1/audit-events",
+    tags=["audit"],
+    dependencies=[Depends(get_current_principal)],
+)
 
 
 def _audit_event_filters(
@@ -45,11 +49,14 @@ def _audit_event_filters(
     )
 
 
-@router.get("", response_model=list[AuditEventRead])
+@router.get(
+    "",
+    response_model=list[AuditEventRead],
+    dependencies=[Depends(require_permission(Permission.AUDIT_READ))],
+)
 def list_audit_events(
     filters: AuditEventFilter = Depends(_audit_event_filters),
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.AUDIT_READ)),
 ) -> list[AuditEventRead]:
     """List append-only hash-chained audit events ordered monotonically by seq."""
     return AuditService.list_events(session, filters)  # type: ignore[return-value]

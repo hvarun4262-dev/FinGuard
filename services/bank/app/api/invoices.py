@@ -10,7 +10,12 @@ from app.api.dependencies import (
     build_filter_model,
     get_correlation_id,
 )
-from app.auth import Permission, Principal, require_permission
+from app.auth import (
+    Permission,
+    Principal,
+    get_current_principal,
+    require_permission,
+)
 from app.db import get_db
 from app.models.enums import InvoiceStatus
 from app.schemas.invoice import (
@@ -21,7 +26,11 @@ from app.schemas.invoice import (
 )
 from app.services.invoice_service import InvoiceService
 
-router = APIRouter(prefix="/api/v1/invoices", tags=["invoices"])
+router = APIRouter(
+    prefix="/api/v1/invoices",
+    tags=["invoices"],
+    dependencies=[Depends(get_current_principal)],
+)
 
 
 def _invoice_filters(
@@ -46,31 +55,42 @@ def _invoice_filters(
     )
 
 
-@router.get("", response_model=list[InvoiceRead])
+@router.get(
+    "",
+    response_model=list[InvoiceRead],
+    dependencies=[Depends(require_permission(Permission.INVOICES_READ))],
+)
 def list_invoices(
     filters: InvoiceFilter = Depends(_invoice_filters),
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.INVOICES_READ)),
 ) -> list[InvoiceRead]:
     """List synthetic vendor invoices with optional filtering and pagination."""
     return InvoiceService.list_invoices(session, filters)  # type: ignore[return-value]
 
 
-@router.get("/{invoice_id}", response_model=InvoiceRead)
+@router.get(
+    "/{invoice_id}",
+    response_model=InvoiceRead,
+    dependencies=[Depends(require_permission(Permission.INVOICES_READ))],
+)
 def get_invoice(
     invoice_id: uuid.UUID,
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.INVOICES_READ)),
 ) -> InvoiceRead:
     """Retrieve a single synthetic invoice by UUID."""
     return InvoiceService.get_invoice(session, invoice_id)  # type: ignore[return-value]
 
 
-@router.post("", response_model=InvoiceRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=InvoiceRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.INVOICES_WRITE))],
+)
 def create_invoice(
     data: InvoiceCreate,
     session: Session = Depends(get_db),
-    principal: Principal = Depends(require_permission(Permission.INVOICES_WRITE)),
+    principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> InvoiceRead:
     """Create an authoritative synthetic vendor invoice in open status."""
@@ -78,12 +98,16 @@ def create_invoice(
     return InvoiceService.create_invoice(session, data, actor)  # type: ignore[return-value]
 
 
-@router.patch("/{invoice_id}/status", response_model=InvoiceRead)
+@router.patch(
+    "/{invoice_id}/status",
+    response_model=InvoiceRead,
+    dependencies=[Depends(require_permission(Permission.INVOICES_WRITE))],
+)
 def update_invoice_status(
     invoice_id: uuid.UUID,
     data: InvoiceStatusUpdate,
     session: Session = Depends(get_db),
-    principal: Principal = Depends(require_permission(Permission.INVOICES_WRITE)),
+    principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> InvoiceRead:
     """Transition a non-settled invoice status (open <-> disputed, open -> cancelled)."""

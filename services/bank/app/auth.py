@@ -444,6 +444,74 @@ def get_bearer_token_verifier(request: Request) -> BearerTokenVerifier:
     return verifier
 
 
+def _extract_correlation_id(request: Request) -> str | None:
+    """Extract and normalize an optional X-Correlation-ID header for audit logs."""
+    raw = request.headers.get("x-correlation-id")
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    return stripped[:64]
+
+
+def _try_record_denied_audit_event(
+    request: Request,
+    *,
+    event_type: str,
+    actor_type: str,
+    actor_id: str,
+    details: dict[str, object],
+) -> None:
+    """Best-effort audit logging for 401/403 denials without masking auth errors."""
+    try:
+        from app.db import create_db_engine, create_session_factory, get_db
+        from app.models.enums import AuditOutcome
+        from app.schemas.audit import AuditEventCreate
+        from app.services.audit_service import AuditService
+
+        event_in = AuditEventCreate(
+            event_type=event_type,
+            outcome=AuditOutcome.DENIED,
+            actor_type=actor_type,
+            actor_id=actor_id,
+            correlation_id=_extract_correlation_id(request),
+            details=dict(details),
+        )
+
+        db_override = request.app.dependency_overrides.get(get_db)
+        if db_override is not None:
+            result = db_override()
+            if hasattr(result, "__next__"):
+                try:
+                    session = next(result)
+                    AuditService.record_event(session, event_in)
+                finally:
+                    close_fn = getattr(result, "close", None)
+                    if callable(close_fn):
+                        close_fn()
+            else:
+                AuditService.record_event(result, event_in)
+            return
+
+        session_factory = getattr(request.app.state, "session_factory", None)
+        if session_factory is None:
+            settings = getattr(request.app.state, "settings", None)
+            if settings is None or settings.database_url is None:
+                return
+            engine = getattr(request.app.state, "db_engine", None)
+            if engine is None:
+                engine = create_db_engine(settings)
+                request.app.state.db_engine = engine
+            session_factory = create_session_factory(engine)
+            request.app.state.session_factory = session_factory
+
+        with session_factory() as session:
+            AuditService.record_event(session, event_in)
+    except Exception:
+        logger.warning("Failed to record denied authorization audit event.")
+
+
 def get_current_principal(
     request: Request,
     verifier: BearerTokenVerifier = Depends(get_bearer_token_verifier),
@@ -457,13 +525,43 @@ def get_current_principal(
     auth_headers = request.headers.getlist("authorization")
     if len(auth_headers) != 1:
         logger.warning("Bearer token authentication failed.")
+        _try_record_denied_audit_event(
+            request,
+            event_type="auth.authentication.denied",
+            actor_type="anonymous",
+            actor_id="unauthenticated",
+            details={
+                "method": request.method,
+                "path": request.url.path,
+                "reason": "missing_or_duplicate_authorization_header",
+            },
+        )
         raise AuthenticationError()
-    return verifier.verify_authorization_header(auth_headers[0])
+    try:
+        return verifier.verify_authorization_header(auth_headers[0])
+    except AuthenticationError:
+        _try_record_denied_audit_event(
+            request,
+            event_type="auth.authentication.denied",
+            actor_type="anonymous",
+            actor_id="unauthenticated",
+            details={
+                "method": request.method,
+                "path": request.url.path,
+                "reason": "invalid_or_malformed_bearer_token",
+            },
+        )
+        raise
+
+
+def _get_optional_request(request: Request) -> Request:
+    """Provide the active Starlette Request to FastAPI-invoked dependencies."""
+    return request
 
 
 def require_permission(
     permission: Permission | str,
-) -> Callable[[Principal], Principal]:
+) -> Callable[..., Principal]:
     """Return a FastAPI dependency enforcing that the Principal holds ``permission``.
 
     Reuses ``get_current_principal`` for authentication (yielding HTTP 401 on
@@ -475,9 +573,24 @@ def require_permission(
 
     def _authorize_principal(
         principal: Principal = Depends(get_current_principal),
+        request: Request | None = Depends(_get_optional_request),
     ) -> Principal:
+        active_request = request if isinstance(request, Request) else None
+
         if not isinstance(principal, Principal):
             logger.warning("Authorization denied.")
+            if active_request is not None:
+                _try_record_denied_audit_event(
+                    active_request,
+                    event_type="auth.authentication.denied",
+                    actor_type="anonymous",
+                    actor_id="unauthenticated",
+                    details={
+                        "method": active_request.method,
+                        "path": active_request.url.path,
+                        "reason": "invalid_principal_context",
+                    },
+                )
             raise AuthenticationError()
 
         expected_permissions = permissions_for_principal_type(principal.principal_type)
@@ -486,6 +599,18 @@ def require_permission(
             or required_permission not in principal.permissions
         ):
             logger.warning("Authorization denied.")
+            if active_request is not None:
+                _try_record_denied_audit_event(
+                    active_request,
+                    event_type="auth.authorization.denied",
+                    actor_type=principal.principal_type.value,
+                    actor_id=principal.principal_id,
+                    details={
+                        "method": active_request.method,
+                        "path": active_request.url.path,
+                        "required_permission": required_permission.value,
+                    },
+                )
             raise AuthorizationError()
 
         return principal
