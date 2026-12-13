@@ -20,21 +20,25 @@ ALEMBIC_INI_PATH = Path(__file__).resolve().parents[1] / "alembic.ini"
 
 
 def test_alembic_section_6b_full_revision_chain_and_lengths() -> None:
-    """Verify linear Alembic chain from 0001_baseline through 0007_audit_hash_chain."""
+    """Verify linear Alembic chain from 0001_baseline through 0008_column_level_update_grants."""
     config = Config(str(ALEMBIC_INI_PATH))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0007_audit_hash_chain"]
+    assert script.get_heads() == ["0008_column_level_update_grants"]
 
     rev_0006 = script.get_revision("0006_ledger_reconciliation")
     rev_0007 = script.get_revision("0007_audit_hash_chain")
+    rev_0008 = script.get_revision("0008_column_level_update_grants")
     assert rev_0006 is not None
     assert rev_0007 is not None
+    assert rev_0008 is not None
     assert rev_0006.down_revision == "0005_payment_state_transitions"
     assert rev_0007.down_revision == "0006_ledger_reconciliation"
+    assert rev_0008.down_revision == "0007_audit_hash_chain"
 
     ordered = [rev.revision for rev in script.walk_revisions("base", "heads")]
     assert ordered == [
+        "0008_column_level_update_grants",
         "0007_audit_hash_chain",
         "0006_ledger_reconciliation",
         "0005_payment_state_transitions",
