@@ -5,7 +5,17 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from app.api.health import router as health_router
+from app.api import (
+    accounts_router,
+    audit_router,
+    beneficiaries_router,
+    health_router,
+    invoices_router,
+    ledger_router,
+    payments_router,
+    register_exception_handlers,
+    transactions_router,
+)
 from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory
 from app.db_security import verify_runtime_database_privileges
@@ -61,7 +71,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     # Attach settings to app.state so handlers and tests avoid global state.
     application.state.settings = active_settings
+    register_exception_handlers(application)
     application.include_router(health_router)
+    application.include_router(accounts_router)
+    application.include_router(beneficiaries_router)
+    application.include_router(invoices_router)
+    application.include_router(payments_router)
+    application.include_router(transactions_router)
+    application.include_router(ledger_router)
+    application.include_router(audit_router)
     return application
 
 
