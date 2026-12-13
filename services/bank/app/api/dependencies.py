@@ -1,0 +1,57 @@
+"""Shared FastAPI dependencies and query-filter helpers for Bank Service API routes."""
+
+from typing import Any, TypeVar
+
+from fastapi import Header, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
+
+from app.auth import Principal
+from app.schemas.common import ActorContext
+
+TFilter = TypeVar("TFilter", bound=BaseModel)
+
+
+def get_correlation_id(
+    x_correlation_id: str | None = Header(default=None, max_length=64),
+) -> str | None:
+    """Extract and normalize an optional correlation identifier header."""
+    if x_correlation_id is None:
+        return None
+    stripped = x_correlation_id.strip()
+    return stripped if stripped else None
+
+
+def build_actor_context(
+    principal: Principal,
+    correlation_id: str | None = None,
+) -> ActorContext:
+    """Construct a verified ActorContext strictly from the authenticated Principal."""
+    return ActorContext.from_principal(principal, correlation_id=correlation_id)
+
+
+def build_filter_model(
+    filter_cls: type[TFilter],
+    request: Request,
+    **values: Any,
+) -> TFilter:
+    """Build and validate a strict filter schema while forbidding unknown query keys."""
+    allowed_keys = frozenset(filter_cls.model_fields.keys())
+    extra_keys = sorted(set(request.query_params.keys()) - allowed_keys)
+    if extra_keys:
+        raise RequestValidationError(
+            [
+                {
+                    "type": "extra_forbidden",
+                    "loc": ("query", key),
+                    "msg": "Extra inputs are not permitted",
+                    "input": request.query_params.get(key),
+                }
+                for key in extra_keys
+            ]
+        )
+
+    try:
+        return filter_cls(**values)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from None
