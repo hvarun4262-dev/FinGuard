@@ -10,7 +10,12 @@ from app.api.dependencies import (
     build_filter_model,
     get_correlation_id,
 )
-from app.auth import Permission, Principal, require_permission
+from app.auth import (
+    Permission,
+    Principal,
+    get_current_principal,
+    require_permission,
+)
 from app.db import get_db
 from app.models.enums import BeneficiaryStatus
 from app.schemas.beneficiary import (
@@ -21,7 +26,11 @@ from app.schemas.beneficiary import (
 )
 from app.services.beneficiary_service import BeneficiaryService
 
-router = APIRouter(prefix="/api/v1/beneficiaries", tags=["beneficiaries"])
+router = APIRouter(
+    prefix="/api/v1/beneficiaries",
+    tags=["beneficiaries"],
+    dependencies=[Depends(get_current_principal)],
+)
 
 
 def _beneficiary_filters(
@@ -46,31 +55,42 @@ def _beneficiary_filters(
     )
 
 
-@router.get("", response_model=list[BeneficiaryRead])
+@router.get(
+    "",
+    response_model=list[BeneficiaryRead],
+    dependencies=[Depends(require_permission(Permission.BENEFICIARIES_READ))],
+)
 def list_beneficiaries(
     filters: BeneficiaryFilter = Depends(_beneficiary_filters),
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.BENEFICIARIES_READ)),
 ) -> list[BeneficiaryRead]:
     """List synthetic external beneficiaries with optional filtering and pagination."""
     return BeneficiaryService.list_beneficiaries(session, filters)  # type: ignore[return-value]
 
 
-@router.get("/{beneficiary_id}", response_model=BeneficiaryRead)
+@router.get(
+    "/{beneficiary_id}",
+    response_model=BeneficiaryRead,
+    dependencies=[Depends(require_permission(Permission.BENEFICIARIES_READ))],
+)
 def get_beneficiary(
     beneficiary_id: uuid.UUID,
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.BENEFICIARIES_READ)),
 ) -> BeneficiaryRead:
     """Retrieve a single synthetic beneficiary by UUID."""
     return BeneficiaryService.get_beneficiary(session, beneficiary_id)  # type: ignore[return-value]
 
 
-@router.post("", response_model=BeneficiaryRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=BeneficiaryRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.BENEFICIARIES_WRITE))],
+)
 def create_beneficiary(
     data: BeneficiaryCreate,
     session: Session = Depends(get_db),
-    principal: Principal = Depends(require_permission(Permission.BENEFICIARIES_WRITE)),
+    principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> BeneficiaryRead:
     """Create a new authoritative synthetic beneficiary."""
@@ -78,12 +98,16 @@ def create_beneficiary(
     return BeneficiaryService.create_beneficiary(session, data, actor)  # type: ignore[return-value]
 
 
-@router.patch("/{beneficiary_id}/status", response_model=BeneficiaryRead)
+@router.patch(
+    "/{beneficiary_id}/status",
+    response_model=BeneficiaryRead,
+    dependencies=[Depends(require_permission(Permission.BENEFICIARIES_WRITE))],
+)
 def update_beneficiary_status(
     beneficiary_id: uuid.UUID,
     data: BeneficiaryUpdate,
     session: Session = Depends(get_db),
-    principal: Principal = Depends(require_permission(Permission.BENEFICIARIES_WRITE)),
+    principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> BeneficiaryRead:
     """Update beneficiary operational status and/or allowlist state."""

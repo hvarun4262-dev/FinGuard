@@ -1,0 +1,747 @@
+"""Comprehensive Stage 2 API route protection, authentication, and permission-matrix tests.
+
+Validates ``docs/AUTHORIZATION_MODEL.md`` and ``docs/adr/0006-principal-authorization.md``:
+- OpenAPI route-to-permission matrix completeness (all 20 domain routes + public ``GET /health``).
+- Fail-closed 401 authentication across all 20 protected endpoints (missing, duplicate,
+  malformed, invalid, and unconfigured credentials) without leaking secrets.
+- Full 20 x 5 principal permission matrix enforcement (403 Forbidden + denied AuditEvent
+  for every DENY cell, non-401/403 dispatch for every ALLOW cell).
+- Dependency ordering: auth/authz fail closed before DB session creation or query/body
+  validation.
+- Identity spoofing protection: client-supplied headers, query params, and body fields
+  cannot override authenticated ``Principal`` or ``AuditEvent`` attribution.
+"""
+
+from collections.abc import Generator
+import hashlib
+import logging
+import uuid
+
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import StaticPool
+
+import app.models  # noqa: F401 - register all 7 Stage 2 ORM tables on Base.metadata
+from app.auth import Permission, PrincipalType, hash_bearer_token
+from app.config import AuthPrincipalConfig, Settings
+from app.db import Base, get_db
+from app.db_security import DatabasePrivilegeError
+from app.main import create_app
+from app.models import AuditEvent, Beneficiary, Invoice, Payment
+from app.models.enums import AccountType, AuditOutcome
+
+PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({("GET", "/health")})
+
+# Canonical Stage 2 route-to-permission matrix from docs/AUTHORIZATION_MODEL.md §5.
+ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
+    ("GET", "/api/v1/accounts"): Permission.ACCOUNTS_READ,
+    ("GET", "/api/v1/accounts/{account_id}"): Permission.ACCOUNTS_READ,
+    ("POST", "/api/v1/accounts"): Permission.ACCOUNTS_WRITE,
+    ("PATCH", "/api/v1/accounts/{account_id}/status"): Permission.ACCOUNTS_WRITE,
+    ("GET", "/api/v1/beneficiaries"): Permission.BENEFICIARIES_READ,
+    ("GET", "/api/v1/beneficiaries/{beneficiary_id}"): Permission.BENEFICIARIES_READ,
+    ("POST", "/api/v1/beneficiaries"): Permission.BENEFICIARIES_WRITE,
+    (
+        "PATCH",
+        "/api/v1/beneficiaries/{beneficiary_id}/status",
+    ): Permission.BENEFICIARIES_WRITE,
+    ("GET", "/api/v1/invoices"): Permission.INVOICES_READ,
+    ("GET", "/api/v1/invoices/{invoice_id}"): Permission.INVOICES_READ,
+    ("POST", "/api/v1/invoices"): Permission.INVOICES_WRITE,
+    ("PATCH", "/api/v1/invoices/{invoice_id}/status"): Permission.INVOICES_WRITE,
+    ("GET", "/api/v1/payments"): Permission.PAYMENTS_READ,
+    ("GET", "/api/v1/payments/{payment_id}"): Permission.PAYMENTS_READ,
+    ("POST", "/api/v1/payments"): Permission.PAYMENTS_PROPOSE,
+    ("POST", "/api/v1/payments/{payment_id}/cancel"): Permission.PAYMENTS_CANCEL,
+    ("GET", "/api/v1/transactions"): Permission.TRANSACTIONS_READ,
+    ("GET", "/api/v1/transactions/{transaction_id}"): Permission.TRANSACTIONS_READ,
+    ("GET", "/api/v1/ledger-entries"): Permission.LEDGER_READ,
+    ("GET", "/api/v1/audit-events"): Permission.AUDIT_READ,
+}
+
+# Explicit 20 x 5 allowlist from docs/AUTHORIZATION_MODEL.md §5.
+ALLOWED_PRINCIPALS_BY_ROUTE: dict[tuple[str, str], frozenset[PrincipalType]] = {
+    ("GET", "/api/v1/accounts"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/accounts/{account_id}"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("POST", "/api/v1/accounts"): frozenset({PrincipalType.ADMIN}),
+    ("PATCH", "/api/v1/accounts/{account_id}/status"): frozenset(
+        {PrincipalType.ADMIN}
+    ),
+    ("GET", "/api/v1/beneficiaries"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/beneficiaries/{beneficiary_id}"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("POST", "/api/v1/beneficiaries"): frozenset({PrincipalType.ADMIN}),
+    ("PATCH", "/api/v1/beneficiaries/{beneficiary_id}/status"): frozenset(
+        {PrincipalType.ADMIN}
+    ),
+    ("GET", "/api/v1/invoices"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/invoices/{invoice_id}"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("POST", "/api/v1/invoices"): frozenset({PrincipalType.ADMIN}),
+    ("PATCH", "/api/v1/invoices/{invoice_id}/status"): frozenset(
+        {PrincipalType.ADMIN}
+    ),
+    ("GET", "/api/v1/payments"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/payments/{payment_id}"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("POST", "/api/v1/payments"): frozenset(
+        {PrincipalType.AGENT_SERVICE, PrincipalType.OPERATOR}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/cancel"): frozenset(
+        {PrincipalType.OPERATOR, PrincipalType.ADMIN}
+    ),
+    ("GET", "/api/v1/transactions"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/transactions/{transaction_id}"): frozenset(
+        {
+            PrincipalType.AGENT_SERVICE,
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/ledger-entries"): frozenset(
+        {
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/audit-events"): frozenset(
+        {
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+}
+
+TEST_PRINCIPAL_TOKENS: dict[PrincipalType, tuple[str, str]] = {
+    PrincipalType.AGENT_SERVICE: (
+        "agent-langgraph-1",
+        "test-opaque-token-agent-service-001",
+    ),
+    PrincipalType.OPERATOR: (
+        "op-alice",
+        "test-opaque-token-operator-001",
+    ),
+    PrincipalType.APPROVER: (
+        "appr-bob",
+        "test-opaque-token-approver-001",
+    ),
+    PrincipalType.ADMIN: (
+        "admin-root",
+        "test-opaque-token-admin-001",
+    ),
+    PrincipalType.EVALUATOR_READONLY: (
+        "eval-runner",
+        "test-opaque-token-evaluator-001",
+    ),
+}
+
+ALL_PROTECTED_ROUTES: tuple[tuple[str, str], ...] = tuple(
+    ROUTE_PERMISSION_MATRIX.keys()
+)
+ALL_HTTP_PRINCIPAL_TYPES: tuple[PrincipalType, ...] = tuple(
+    TEST_PRINCIPAL_TOKENS.keys()
+)
+
+
+def _build_auth_settings() -> Settings:
+    """Create isolated Settings with SHA-256 digests for all 5 HTTP principals."""
+    configs = tuple(
+        AuthPrincipalConfig(
+            principal_id=principal_id,
+            principal_type=principal_type.value,
+            token_digests=(SecretStr(hash_bearer_token(raw_token)),),
+        )
+        for principal_type, (principal_id, raw_token) in TEST_PRINCIPAL_TOKENS.items()
+    )
+    return Settings(
+        environment="test",
+        database_url=None,
+        migration_database_url=None,
+        auth_principals=configs,
+        _env_file=None,
+    )
+
+
+def _build_sqlite_app_and_session() -> tuple[TestClient, sessionmaker[Session]]:
+    """Create an isolated FastAPI TestClient backed by an in-memory SQLite DB."""
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    application = create_app(settings=_build_auth_settings())
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = _override_get_db
+    return TestClient(application), session_factory
+
+
+def _auth_headers(principal_type: PrincipalType) -> dict[str, str]:
+    """Return valid Authorization Bearer headers for the requested principal."""
+    _, raw_token = TEST_PRINCIPAL_TOKENS[principal_type]
+    return {"Authorization": f"Bearer {raw_token}"}
+
+
+def _concrete_path(route_template: str, resource_id: uuid.UUID | None = None) -> str:
+    """Substitute UUID path parameters with a concrete UUID string."""
+    target_id = str(resource_id or uuid.uuid4())
+    return (
+        route_template.replace("{account_id}", target_id)
+        .replace("{beneficiary_id}", target_id)
+        .replace("{invoice_id}", target_id)
+        .replace("{payment_id}", target_id)
+        .replace("{transaction_id}", target_id)
+    )
+
+
+def _sample_payload(method: str, route_template: str) -> dict[str, object] | None:
+    """Return a minimal valid-shaped JSON body for POST/PATCH routes."""
+    if method not in {"POST", "PATCH"}:
+        return None
+    if route_template == "/api/v1/accounts":
+        return {
+            "account_number": f"OP-{uuid.uuid4().hex[:8].upper()}",
+            "owner_name": "Acme Operating",
+            "account_type": AccountType.OPERATING.value,
+            "currency": "INR",
+        }
+    if route_template == "/api/v1/accounts/{account_id}/status":
+        return {"status": "frozen"}
+    if route_template == "/api/v1/beneficiaries":
+        return {
+            "beneficiary_code": f"BEN-{uuid.uuid4().hex[:8].upper()}",
+            "legal_name": "Acme Cloud Pvt Ltd",
+            "display_name": "Acme Cloud",
+            "bank_name": "Simulated Bank",
+            "bank_account_number": f"999000{uuid.uuid4().hex[:8]}",
+            "routing_code": f"SIMB000{uuid.uuid4().hex[:4].upper()}",
+            "currency": "INR",
+            "is_allowlisted": True,
+        }
+    if route_template == "/api/v1/beneficiaries/{beneficiary_id}/status":
+        return {"is_allowlisted": False}
+    if route_template == "/api/v1/invoices":
+        return {
+            "invoice_number": f"INV-{uuid.uuid4().hex[:8].upper()}",
+            "beneficiary_id": str(uuid.uuid4()),
+            "amount_minor": 10000,
+            "currency": "INR",
+            "issued_date": "2026-12-01",
+            "due_date": "2026-12-31",
+            "description": "Cloud hosting invoice",
+        }
+    if route_template == "/api/v1/invoices/{invoice_id}/status":
+        return {"status": "disputed"}
+    if route_template == "/api/v1/payments":
+        return {
+            "idempotency_key": f"idem-{uuid.uuid4().hex}",
+            "invoice_id": str(uuid.uuid4()),
+            "beneficiary_id": str(uuid.uuid4()),
+            "source_account_id": str(uuid.uuid4()),
+            "amount_minor": 10000,
+            "currency": "INR",
+            "purpose": "Invoice settlement",
+        }
+    if route_template == "/api/v1/payments/{payment_id}/cancel":
+        return {"cancellation_reason": "Cancelled by authorized staff."}
+    raise AssertionError(f"Unhandled write route template: {method} {route_template}")
+
+
+# ---------------------------------------------------------------------------
+# 1. OpenAPI route-to-permission matrix introspection
+# ---------------------------------------------------------------------------
+
+
+def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
+    """Every exposed FastAPI route must appear in PUBLIC_ROUTES or ROUTE_PERMISSION_MATRIX."""
+    application = create_app(settings=_build_auth_settings())
+    openapi_paths = application.openapi()["paths"]
+
+    discovered_routes: set[tuple[str, str]] = set()
+    for path, methods_map in openapi_paths.items():
+        for method in methods_map:
+            upper_method = method.upper()
+            if upper_method in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
+                discovered_routes.add((upper_method, path))
+
+    expected_routes = PUBLIC_ROUTES | set(ROUTE_PERMISSION_MATRIX.keys())
+    assert discovered_routes == expected_routes
+    assert len(ROUTE_PERMISSION_MATRIX) == 20
+    assert set(ALLOWED_PRINCIPALS_BY_ROUTE.keys()) == set(ROUTE_PERMISSION_MATRIX.keys())
+
+    # Stage 3/4 routes must remain unexposed in Stage 2.
+    forbidden_stage3_4_paths = {
+        "/api/v1/audit-events/verify",
+        "/api/v1/payments/{payment_id}/approve",
+        "/api/v1/payments/{payment_id}/reject",
+        "/api/v1/payments/{payment_id}/execute",
+        "/api/v1/payments/{payment_id}/reverse",
+        "/api/v1/transactions/internal-transfers",
+        "/api/v1/transactions/{transaction_id}/reverse",
+    }
+    assert forbidden_stage3_4_paths.isdisjoint(set(openapi_paths.keys()))
+
+
+# ---------------------------------------------------------------------------
+# 2. Health endpoint remains public without leaking secrets
+# ---------------------------------------------------------------------------
+
+
+def test_health_endpoint_remains_public_and_sanitized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /health must remain accessible without auth and expose no secrets."""
+    # Mock the startup DB privilege boundary so this unit test can verify secret
+    # non-leakage with a dummy database_url without requiring a live PostgreSQL server.
+    monkeypatch.setattr(
+        "app.main.verify_runtime_database_privileges",
+        lambda _engine: None,
+    )
+    application = create_app(
+        settings=Settings(
+            environment="test",
+            database_url=SecretStr("postgresql://user:supersecret@localhost:5432/db"),
+            auth_principals=_build_auth_settings().auth_principals,
+            _env_file=None,
+        )
+    )
+    with TestClient(application) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert payload["service"] == "FinGuard Bank Service"
+    assert "timestamp" in payload
+    assert "supersecret" not in response.text
+    assert "postgresql://" not in response.text
+    assert "auth_principals" not in response.text
+
+
+def test_startup_enforces_runtime_database_privilege_guard() -> None:
+    """Production startup must still fail closed when database_url cannot be verified."""
+    application = create_app(
+        settings=Settings(
+            environment="test",
+            database_url=SecretStr("postgresql://user:supersecret@127.0.0.1:1/db"),
+            auth_principals=_build_auth_settings().auth_principals,
+            _env_file=None,
+        )
+    )
+    with pytest.raises(DatabasePrivilegeError) as exc_info:
+        with TestClient(application):
+            pass
+
+    assert "supersecret" not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# 3. Authentication enforcement across all 20 protected endpoints
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("method", "route_template"), ALL_PROTECTED_ROUTES)
+def test_unauthenticated_request_rejected_before_db_or_validation(
+    method: str,
+    route_template: str,
+) -> None:
+    """Missing credentials must fail closed with 401 before get_db or query/body checks."""
+    # Note: database_url=None and no get_db override; if get_db ran first it would raise ValueError.
+    application = create_app(settings=_build_auth_settings())
+    with TestClient(application) as client:
+        response = client.request(
+            method,
+            _concrete_path(route_template),
+            params={"unexpected_query_param": "should_not_run_first"},
+        )
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"detail": "Authentication required."}
+
+
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        "Basic dXNlcjpwYXNz",
+        "Bearer",
+        "Bearer ",
+        "Bearer    ",
+        "Bearer token-with spaces",
+        "Bearer token\twith\ttabs",
+        "Token some-opaque-value",
+        "Bearer unrecognized-opaque-token-12345",
+    ],
+)
+@pytest.mark.parametrize(("method", "route_template"), ALL_PROTECTED_ROUTES)
+def test_malformed_and_invalid_credentials_rejected_with_401(
+    method: str,
+    route_template: str,
+    bad_header: str,
+) -> None:
+    """Malformed or invalid Authorization headers must return 401 on all 20 routes."""
+    application = create_app(settings=_build_auth_settings())
+    with TestClient(application) as client:
+        response = client.request(
+            method,
+            _concrete_path(route_template),
+            headers={"Authorization": bad_header},
+            json=_sample_payload(method, route_template),
+        )
+
+    assert response.status_code == 401
+    assert response.headers.get("www-authenticate") == "Bearer"
+    assert response.json() == {"detail": "Authentication required."}
+    assert bad_header not in response.text
+
+
+def test_unconfigured_auth_principals_fails_closed_with_401() -> None:
+    """When auth_principals is empty, even valid-looking bearer tokens return 401."""
+    application = create_app(
+        settings=Settings(environment="test", auth_principals=(), _env_file=None)
+    )
+    with TestClient(application) as client:
+        response = client.get(
+            "/api/v1/accounts",
+            headers={"Authorization": "Bearer any-random-token"},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "Authentication required."}
+
+
+def test_duplicate_authorization_headers_rejected_and_redacted(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Duplicate Authorization headers return 401 and never leak tokens in logs/errors."""
+    client, session_factory = _build_sqlite_app_and_session()
+    _, raw_token = TEST_PRINCIPAL_TOKENS[PrincipalType.ADMIN]
+    digest = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+    with caplog.at_level(logging.DEBUG), client:
+        response = client.get(
+            "/api/v1/accounts",
+            headers=[
+                ("Authorization", f"Bearer {raw_token}"),
+                ("Authorization", f"Bearer {raw_token}"),
+            ],
+        )
+
+    assert response.status_code == 401
+    assert raw_token not in response.text
+    assert digest not in response.text
+    assert raw_token not in caplog.text
+    assert digest not in caplog.text
+
+    with session_factory() as session:
+        events = list(session.scalars(select(AuditEvent)).all())
+    assert len(events) == 1
+    assert events[0].outcome == AuditOutcome.DENIED.value
+    assert events[0].event_type == "auth.authentication.denied"
+    assert raw_token not in str(events[0].details)
+    assert digest not in str(events[0].details)
+
+
+# ---------------------------------------------------------------------------
+# 4. Complete 20 x 5 permission matrix enforcement & denied AuditEvent logging
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("method", "route_template"), ALL_PROTECTED_ROUTES)
+@pytest.mark.parametrize("principal_type", ALL_HTTP_PRINCIPAL_TYPES)
+def test_complete_permission_matrix_across_all_routes_and_principals(
+    method: str,
+    route_template: str,
+    principal_type: PrincipalType,
+) -> None:
+    """Every DENY cell returns 403 + AuditEvent(denied); every ALLOW cell dispatches."""
+    client, session_factory = _build_sqlite_app_and_session()
+    allowed_principals = ALLOWED_PRINCIPALS_BY_ROUTE[(method, route_template)]
+    expected_allow = principal_type in allowed_principals
+    expected_principal_id, _ = TEST_PRINCIPAL_TOKENS[principal_type]
+
+    with client:
+        response = client.request(
+            method,
+            _concrete_path(route_template),
+            headers={
+                **_auth_headers(principal_type),
+                "X-Correlation-ID": "matrix-corr-123",
+            },
+            json=_sample_payload(method, route_template),
+        )
+
+    if expected_allow:
+        assert response.status_code not in (401, 403), (
+            f"Expected ALLOW for {principal_type.value} on {method} {route_template}, "
+            f"got {response.status_code}: {response.text}"
+        )
+    else:
+        assert response.status_code == 403, (
+            f"Expected DENY (403) for {principal_type.value} on {method} {route_template}, "
+            f"got {response.status_code}: {response.text}"
+        )
+        assert response.json() == {"detail": "Insufficient permissions."}
+
+        with session_factory() as session:
+            events = list(session.scalars(select(AuditEvent)).all())
+        assert len(events) == 1
+        denied_event = events[0]
+        assert denied_event.outcome == AuditOutcome.DENIED.value
+        assert denied_event.event_type == "auth.authorization.denied"
+        assert denied_event.actor_type == principal_type.value
+        assert denied_event.actor_id == expected_principal_id
+        assert denied_event.correlation_id == "matrix-corr-123"
+        assert (
+            denied_event.details["required_permission"]
+            == ROUTE_PERMISSION_MATRIX[(method, route_template)].value
+        )
+
+
+def test_denied_request_does_not_open_db_session_when_no_db_configured() -> None:
+    """403 Forbidden fails closed before get_db runs when database_url is None."""
+    application = create_app(settings=_build_auth_settings())
+    with TestClient(application) as client:
+        response = client.post(
+            "/api/v1/beneficiaries",
+            headers=_auth_headers(PrincipalType.AGENT_SERVICE),
+            json=_sample_payload("POST", "/api/v1/beneficiaries"),
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "Insufficient permissions."}
+
+
+# ---------------------------------------------------------------------------
+# 5. Anti-spoofing, read-only boundaries, and authenticated actor propagation
+# ---------------------------------------------------------------------------
+
+
+def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> None:
+    """Self-asserted X-Role/X-User-Id/X-Actor-* headers are completely ignored."""
+    client, session_factory = _build_sqlite_app_and_session()
+
+    spoof_headers = {
+        **_auth_headers(PrincipalType.AGENT_SERVICE),
+        "X-Role": "admin",
+        "X-Principal-Type": "admin",
+        "X-User-Id": "admin-root",
+        "X-Actor-Type": "admin",
+        "X-Actor-Id": "admin-root",
+        "X-Permissions": "beneficiaries:write,ledger:read,audit:read",
+    }
+
+    with client:
+        # Agent with spoofed admin headers is still denied admin/ledger/audit routes.
+        assert (
+            client.post(
+                "/api/v1/beneficiaries",
+                headers=spoof_headers,
+                json=_sample_payload("POST", "/api/v1/beneficiaries"),
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get("/api/v1/ledger-entries", headers=spoof_headers).status_code
+            == 403
+        )
+        assert (
+            client.get("/api/v1/audit-events", headers=spoof_headers).status_code
+            == 403
+        )
+
+        # Authenticated admin creates prerequisite entities for a payment proposal.
+        admin_headers = _auth_headers(PrincipalType.ADMIN)
+        acc_resp = client.post(
+            "/api/v1/accounts",
+            headers=admin_headers,
+            json={
+                "account_number": "OP-SPOOF-001",
+                "owner_name": "Acme Ops",
+                "account_type": "operating",
+                "currency": "INR",
+            },
+        )
+        assert acc_resp.status_code == 201
+        account_id = acc_resp.json()["id"]
+
+        ben_resp = client.post(
+            "/api/v1/beneficiaries",
+            headers=admin_headers,
+            json=_sample_payload("POST", "/api/v1/beneficiaries"),
+        )
+        assert ben_resp.status_code == 201
+        beneficiary_id = ben_resp.json()["id"]
+
+        inv_resp = client.post(
+            "/api/v1/invoices",
+            headers=admin_headers,
+            json={
+                "invoice_number": "INV-SPOOF-001",
+                "beneficiary_id": beneficiary_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "issued_date": "2026-12-01",
+                "due_date": "2026-12-31",
+                "description": "Spoof test invoice",
+            },
+        )
+        assert inv_resp.status_code == 201
+        invoice_id = inv_resp.json()["id"]
+
+        # Agent proposes payment with spoofed headers: recorded actor must remain agent_service.
+        pay_resp = client.post(
+            "/api/v1/payments",
+            headers=spoof_headers,
+            json={
+                "idempotency_key": "idem-spoof-001",
+                "invoice_id": invoice_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "purpose": "Vendor payout",
+            },
+        )
+        assert pay_resp.status_code == 201
+        pay_data = pay_resp.json()
+        assert pay_data["status"] == "proposed"
+        assert pay_data["proposed_by_type"] == "agent_service"
+        assert pay_data["proposed_by_id"] == "agent-langgraph-1"
+
+        # Client-supplied actor/status fields in JSON body are strictly rejected (422).
+        tampered_resp = client.post(
+            "/api/v1/payments",
+            headers=_auth_headers(PrincipalType.OPERATOR),
+            json={
+                "idempotency_key": "idem-spoof-002",
+                "invoice_id": invoice_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "proposed_by_type": "admin",
+                "proposed_by_id": "admin-root",
+                "status": "executed",
+            },
+        )
+        assert tampered_resp.status_code == 422
+
+    with session_factory() as session:
+        beneficiary = session.get(Beneficiary, uuid.UUID(beneficiary_id))
+        invoice = session.get(Invoice, uuid.UUID(invoice_id))
+        payment = session.get(Payment, uuid.UUID(pay_data["id"]))
+        assert beneficiary is not None and beneficiary.created_by == "admin-root"
+        assert invoice is not None and invoice.created_by == "admin-root"
+        assert payment is not None
+        assert payment.proposed_by_type == "agent_service"
+        assert payment.proposed_by_id == "agent-langgraph-1"
+
+        payment_events = list(
+            session.scalars(
+                select(AuditEvent).where(AuditEvent.payment_id == payment.id)
+            ).all()
+        )
+        assert len(payment_events) == 1
+        assert payment_events[0].actor_type == "agent_service"
+        assert payment_events[0].actor_id == "agent-langgraph-1"
+
+
+def test_readonly_endpoints_reject_write_methods_even_for_admin() -> None:
+    """Transactions, ledger-entries, and audit-events expose no HTTP write methods."""
+    client, _ = _build_sqlite_app_and_session()
+    admin_headers = _auth_headers(PrincipalType.ADMIN)
+
+    with client:
+        for path in (
+            "/api/v1/transactions",
+            "/api/v1/ledger-entries",
+            "/api/v1/audit-events",
+        ):
+            for method in ("POST", "PUT", "PATCH", "DELETE"):
+                resp = client.request(method, path, headers=admin_headers, json={})
+                assert resp.status_code == 405

@@ -6,13 +6,17 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import build_filter_model
-from app.auth import Permission, Principal, require_permission
+from app.auth import Permission, get_current_principal, require_permission
 from app.db import get_db
 from app.models.enums import LedgerEntryType
 from app.schemas.ledger import LedgerEntryFilter, LedgerEntryRead
 from app.services.ledger_service import LedgerService
 
-router = APIRouter(prefix="/api/v1/ledger-entries", tags=["ledger"])
+router = APIRouter(
+    prefix="/api/v1/ledger-entries",
+    tags=["ledger"],
+    dependencies=[Depends(get_current_principal)],
+)
 
 
 def _ledger_entry_filters(
@@ -35,11 +39,14 @@ def _ledger_entry_filters(
     )
 
 
-@router.get("", response_model=list[LedgerEntryRead])
+@router.get(
+    "",
+    response_model=list[LedgerEntryRead],
+    dependencies=[Depends(require_permission(Permission.LEDGER_READ))],
+)
 def list_ledger_entries(
     filters: LedgerEntryFilter = Depends(_ledger_entry_filters),
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.LEDGER_READ)),
 ) -> list[LedgerEntryRead]:
     """List immutable double-entry ledger postings with optional filtering."""
     return LedgerService.list_ledger_entries(session, filters)  # type: ignore[return-value]

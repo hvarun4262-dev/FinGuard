@@ -6,13 +6,17 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import build_filter_model
-from app.auth import Permission, Principal, require_permission
+from app.auth import Permission, get_current_principal, require_permission
 from app.db import get_db
 from app.models.enums import TransactionStatus, TransactionType
 from app.schemas.transaction import TransactionFilter, TransactionRead
 from app.services.transaction_service import TransactionService
 
-router = APIRouter(prefix="/api/v1/transactions", tags=["transactions"])
+router = APIRouter(
+    prefix="/api/v1/transactions",
+    tags=["transactions"],
+    dependencies=[Depends(get_current_principal)],
+)
 
 
 def _transaction_filters(
@@ -43,21 +47,27 @@ def _transaction_filters(
     )
 
 
-@router.get("", response_model=list[TransactionRead])
+@router.get(
+    "",
+    response_model=list[TransactionRead],
+    dependencies=[Depends(require_permission(Permission.TRANSACTIONS_READ))],
+)
 def list_transactions(
     filters: TransactionFilter = Depends(_transaction_filters),
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.TRANSACTIONS_READ)),
 ) -> list[TransactionRead]:
     """List simulated financial transactions with optional filtering and pagination."""
     return TransactionService.list_transactions(session, filters)  # type: ignore[return-value]
 
 
-@router.get("/{transaction_id}", response_model=TransactionRead)
+@router.get(
+    "/{transaction_id}",
+    response_model=TransactionRead,
+    dependencies=[Depends(require_permission(Permission.TRANSACTIONS_READ))],
+)
 def get_transaction(
     transaction_id: uuid.UUID,
     session: Session = Depends(get_db),
-    _principal: Principal = Depends(require_permission(Permission.TRANSACTIONS_READ)),
 ) -> TransactionRead:
     """Retrieve a single simulated financial transaction by UUID."""
     return TransactionService.get_transaction(session, transaction_id)  # type: ignore[return-value]
