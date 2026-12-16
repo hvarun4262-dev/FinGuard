@@ -386,7 +386,17 @@ cd services/bank
 pytest -v
 ```
 
-The reported Stage 1 test run completed with 86 passing tests.
+### Seed synthetic Stage 2 development data
+
+Stage 2 includes an explicit, idempotent seed loader (`services/bank/app/seed.py`) that populates fictional accounts, opening/allocation ledger entries, beneficiaries, invoices, and Stage 2 payment proposals (`proposed` and `cancelled` only). It never runs automatically during application startup and refuses to target `finguard_bank_test`, non-development environments, or privileged database roles.
+
+Ensure PostgreSQL is running, Alembic migrations are applied (`alembic upgrade head`), and `FINGUARD_BANK_DATABASE_URL` points to `finguard_bank` as `finguard_bank_runtime` with `FINGUARD_BANK_ENVIRONMENT=development`, then run from `services/bank`:
+
+```powershell
+python -m app.seed
+```
+
+To verify the seeded data without executing future-stage payment settlement (Stage 3 gateway and Stage 4 execution are not yet implemented), query the Bank Service API with a configured read-capable principal (for example `GET /api/v1/accounts`, `GET /api/v1/beneficiaries`, `GET /api/v1/invoices`, `GET /api/v1/payments`, `GET /api/v1/ledger-entries`, and `GET /api/v1/audit-events`). Repeated runs skip existing seed records by deterministic unique keys (`account_number`, `idempotency_key`, `beneficiary_code`, `invoice_number`) without modifying non-seed data.
 
 ### Stop PostgreSQL
 
