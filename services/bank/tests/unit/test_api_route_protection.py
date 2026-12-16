@@ -482,7 +482,13 @@ def test_malformed_and_invalid_credentials_rejected_with_401(
 def test_unconfigured_auth_principals_fails_closed_with_401() -> None:
     """When auth_principals is empty, even valid-looking bearer tokens return 401."""
     application = create_app(
-        settings=Settings(environment="test", auth_principals=(), _env_file=None)
+        settings=Settings(
+            environment="test",
+            database_url=None,
+            migration_database_url=None,
+            auth_principals=(),
+            _env_file=None,
+        )
     )
     with TestClient(application) as client:
         response = client.get(
