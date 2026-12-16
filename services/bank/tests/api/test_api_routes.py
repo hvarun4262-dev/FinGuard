@@ -413,7 +413,9 @@ def test_beneficiaries_endpoints_end_to_end(
         headers=_auth_header("operator"),
     )
     assert get_res.status_code == 200
-    assert get_res.json()["bank_account_number"] == "501000112233"
+    assert get_res.json()["masked_bank_account_number"] == "********2233"
+    assert "bank_account_number" not in get_res.json()
+    assert "routing_code" not in get_res.json()
 
     patch_res = client.patch(
         f"/api/v1/beneficiaries/{ben['id']}/status",

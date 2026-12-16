@@ -133,7 +133,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
                 revision = conn.execute(
                     text("SELECT version_num FROM alembic_version")
                 ).scalar_one()
-                assert revision == "0008_column_level_update_grants"
+                assert revision == "0009_stage2_security_hardening"
 
                 inspector = inspect(conn)
                 public_tables = set(inspector.get_table_names(schema="public"))

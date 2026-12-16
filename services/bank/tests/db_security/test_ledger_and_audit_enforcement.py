@@ -316,7 +316,7 @@ def test_postgres_0006_and_0007_upgrade_downgrade_and_catalog_inspection(
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0008_column_level_update_grants"
+                == "0009_stage2_security_hardening"
             )
 
         # Downgrade 0008 -> 0007 so 0006/0007 catalog inspection runs at 0007.
@@ -491,12 +491,12 @@ def test_postgres_0006_and_0007_upgrade_downgrade_and_catalog_inspection(
                 "audit_events",
             }.issubset(tables)
 
-        # Re-upgrade cleanly back to head (0008).
+        # Re-upgrade cleanly back to head (0009).
         command.upgrade(config, "head")
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0008_column_level_update_grants"
+                == "0009_stage2_security_hardening"
             )
     finally:
         engine.dispose()
@@ -535,7 +535,7 @@ def test_postgres_0008_upgrade_downgrade_and_grant_catalog_inspection(
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0008_column_level_update_grants"
+                == "0009_stage2_security_hardening"
             )
             table_updates = conn.execute(
                 text(
@@ -600,7 +600,7 @@ def test_postgres_0008_upgrade_downgrade_and_grant_catalog_inspection(
             assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
 
         # Re-upgrade 0007 -> 0008 restores column-level UPDATE grants cleanly.
-        command.upgrade(config, "head")
+        command.upgrade(config, "0008_column_level_update_grants")
         with engine.connect() as conn:
             assert (
                 conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
