@@ -61,8 +61,9 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     ledger_rec_rev = scripts.get_revision("0006_ledger_reconciliation")
     audit_chain_rev = scripts.get_revision("0007_audit_hash_chain")
     col_grants_rev = scripts.get_revision("0008_column_level_update_grants")
+    hardening_rev = scripts.get_revision("0009_stage2_security_hardening")
 
-    assert heads == ["0008_column_level_update_grants"]
+    assert heads == ["0009_stage2_security_hardening"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
@@ -79,9 +80,12 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     assert audit_chain_rev.down_revision == "0006_ledger_reconciliation"
     assert col_grants_rev is not None
     assert col_grants_rev.down_revision == "0007_audit_hash_chain"
+    assert hardening_rev is not None
+    assert hardening_rev.down_revision == "0008_column_level_update_grants"
 
     walked = [rev.revision for rev in scripts.walk_revisions("base", "heads")]
     assert walked == [
+        "0009_stage2_security_hardening",
         "0008_column_level_update_grants",
         "0007_audit_hash_chain",
         "0006_ledger_reconciliation",
@@ -148,6 +152,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0006_ledger_reconciliation" in sql_output
     assert "0007_audit_hash_chain" in sql_output
     assert "0008_column_level_update_grants" in sql_output
+    assert "0009_stage2_security_hardening" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -188,6 +193,10 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "fn_audit_events_enforce_hash_chain" in sql_output
     assert "trg_audit_events_enforce_hash_chain" in sql_output
     assert "GRANT UPDATE (balance_minor, status, updated_at) ON TABLE public.accounts TO finguard_bank_runtime" in sql_output
+    assert "fn_payments_enforce_initial_state" in sql_output
+    assert "trg_payments_enforce_initial_state" in sql_output
+    assert "fn_transactions_require_active_accounts" in sql_output
+    assert "trg_transactions_require_active_accounts" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -293,12 +302,13 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4: Upgrade cleanly through 0004, 0005, 0006, 0007, and head (0008_column_level_update_grants).
+    # Step 4: Upgrade cleanly through 0004..0008, and head (0009_stage2_security_hardening).
     for expected_rev in (
         "0004_append_only_triggers",
         "0005_payment_state_transitions",
         "0006_ledger_reconciliation",
         "0007_audit_hash_chain",
+        "0008_column_level_update_grants",
     ):
         command.upgrade(config, expected_rev)
         verify_engine = create_engine(sqlite_url)
@@ -313,7 +323,7 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
 
     command.upgrade(config, "head")
     command.current(config)
-    assert "0008_column_level_update_grants" in output.getvalue()
+    assert "0009_stage2_security_hardening" in output.getvalue()
 
     verify_engine = create_engine(sqlite_url)
     try:
@@ -321,11 +331,12 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
             revision = conn.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0008_column_level_update_grants"
+        assert revision == "0009_stage2_security_hardening"
     finally:
         verify_engine.dispose()
 
-    # Step 5: Downgrade 0008 -> 0007 -> 0006 -> 0005 -> 0004 -> 0003 -> 0002 preserves tables and drops only 0003 index.
+    # Step 5: Downgrade 0009 -> 0008 -> ... -> 0002 preserves tables and drops only 0003 index.
+    command.downgrade(config, "0008_column_level_update_grants")
     command.downgrade(config, "0007_audit_hash_chain")
     command.downgrade(config, "0006_ledger_reconciliation")
     command.downgrade(config, "0005_payment_state_transitions")

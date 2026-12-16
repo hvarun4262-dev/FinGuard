@@ -38,20 +38,26 @@ class _FakeConnection:
         self,
         *,
         role_row: dict[str, Any] | None,
-        table_grants: list[dict[str, Any]] | None = None,
+        table_priv_rows: list[dict[str, Any]] | None = None,
+        updatable_column_rows: list[dict[str, Any]] | None = None,
         raise_error: Exception | None = None,
     ) -> None:
         self._role_row = role_row
-        self._table_grants = table_grants or []
+        self._table_priv_rows = table_priv_rows or []
+        self._updatable_column_rows = updatable_column_rows or []
         self._raise_error = raise_error
 
     def execute(self, statement: Any, _params: dict[str, Any] | None = None) -> _FakeResult:
         if self._raise_error is not None:
             raise self._raise_error
         sql_text = str(statement)
-        if "FROM pg_roles" in sql_text:
+        if "FROM pg_catalog.pg_roles" in sql_text:
             return _FakeResult(first_row=self._role_row)
-        return _FakeResult(all_rows=self._table_grants)
+        if "FROM pg_catalog.pg_tables" in sql_text:
+            return _FakeResult(all_rows=self._table_priv_rows)
+        if "FROM information_schema.columns" in sql_text:
+            return _FakeResult(all_rows=self._updatable_column_rows)
+        return _FakeResult(all_rows=[])
 
 
 class _FakeDialect:
@@ -65,12 +71,14 @@ class _FakeEngine:
         *,
         dialect_name: str = "postgresql",
         role_row: dict[str, Any] | None = None,
-        table_grants: list[dict[str, Any]] | None = None,
+        table_priv_rows: list[dict[str, Any]] | None = None,
+        updatable_column_rows: list[dict[str, Any]] | None = None,
         raise_error: Exception | None = None,
     ) -> None:
         self.dialect = _FakeDialect(dialect_name)
         self._role_row = role_row
-        self._table_grants = table_grants or []
+        self._table_priv_rows = table_priv_rows or []
+        self._updatable_column_rows = updatable_column_rows or []
         self._raise_error = raise_error
         self.disposed = False
 
@@ -80,7 +88,8 @@ class _FakeEngine:
             raise self._raise_error
         yield _FakeConnection(
             role_row=self._role_row,
-            table_grants=self._table_grants,
+            table_priv_rows=self._table_priv_rows,
+            updatable_column_rows=self._updatable_column_rows,
         )
 
     def dispose(self) -> None:
@@ -94,6 +103,9 @@ def _least_privilege_role_row(**overrides: Any) -> dict[str, Any]:
         "rolcreaterole": False,
         "rolreplication": False,
         "rolbypassrls": False,
+        "member_db_owner": False,
+        "member_migrator": False,
+        "inherited_privileged_role": False,
         "db_connect": True,
         "db_create": False,
         "db_temp": False,
@@ -104,16 +116,36 @@ def _least_privilege_role_row(**overrides: Any) -> dict[str, Any]:
     return row
 
 
+def _table_priv_row(table_name: str, **overrides: Any) -> dict[str, Any]:
+    row: dict[str, Any] = {
+        "table_name": table_name,
+        "has_select": True,
+        "has_insert": True,
+        "has_table_update": False,
+        "has_delete": False,
+        "has_truncate": False,
+        "has_references": False,
+        "has_trigger": False,
+        "has_any_col_insert": True,
+        "has_any_col_update": False,
+        "has_any_col_references": False,
+    }
+    row.update(overrides)
+    return row
+
+
 def test_verify_runtime_privileges_accepts_least_privilege_role() -> None:
     """Expected least-privilege PostgreSQL role and grants pass verification."""
     engine = _FakeEngine(
         role_row=_least_privilege_role_row(),
-        table_grants=[
-            {"table_name": "accounts", "privilege_type": "SELECT"},
-            {"table_name": "accounts", "privilege_type": "INSERT"},
-            {"table_name": "accounts", "privilege_type": "UPDATE"},
-            {"table_name": "ledger_entries", "privilege_type": "SELECT"},
-            {"table_name": "ledger_entries", "privilege_type": "INSERT"},
+        table_priv_rows=[
+            _table_priv_row("accounts", has_any_col_update=True),
+            _table_priv_row("ledger_entries"),
+        ],
+        updatable_column_rows=[
+            {"table_name": "accounts", "column_name": "balance_minor", "can_update": True},
+            {"table_name": "accounts", "column_name": "status", "can_update": True},
+            {"table_name": "accounts", "column_name": "updated_at", "can_update": True},
         ],
     )
 
@@ -140,14 +172,14 @@ def test_verify_runtime_privileges_rejects_forbidden_table_grants() -> None:
     """Forbidden DELETE or append-only UPDATE table grants must fail closed."""
     delete_engine = _FakeEngine(
         role_row=_least_privilege_role_row(),
-        table_grants=[{"table_name": "accounts", "privilege_type": "DELETE"}],
+        table_priv_rows=[_table_priv_row("accounts", has_delete=True)],
     )
     with pytest.raises(DatabasePrivilegeError, match="DELETE"):
         verify_runtime_database_privileges(delete_engine)  # type: ignore[arg-type]
 
     append_only_engine = _FakeEngine(
         role_row=_least_privilege_role_row(),
-        table_grants=[{"table_name": "ledger_entries", "privilege_type": "UPDATE"}],
+        table_priv_rows=[_table_priv_row("ledger_entries", has_any_col_update=True)],
     )
     with pytest.raises(DatabasePrivilegeError, match="ledger_entries"):
         verify_runtime_database_privileges(append_only_engine)  # type: ignore[arg-type]

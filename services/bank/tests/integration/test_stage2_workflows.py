@@ -378,6 +378,9 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
         )
         assert ben_get.status_code == 200
         assert ben_get.json()["beneficiary_code"] == "BEN-WF-001"
+        assert ben_get.json()["masked_bank_account_number"] == "********4455"
+        assert "bank_account_number" not in ben_get.json()
+        assert "routing_code" not in ben_get.json()
 
         # 4. Admin creates and retrieves an open invoice.
         inv_resp = client.post(
