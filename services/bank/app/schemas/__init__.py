@@ -16,6 +16,7 @@ from app.schemas.beneficiary import (
     BeneficiaryCreate,
     BeneficiaryFilter,
     BeneficiaryRead,
+    BeneficiarySummaryRead,
     BeneficiaryUpdate,
 )
 from app.schemas.common import ActorContext, PaginationFilter
@@ -58,6 +59,7 @@ __all__ = [
     "BeneficiaryCreate",
     "BeneficiaryFilter",
     "BeneficiaryRead",
+    "BeneficiarySummaryRead",
     "BeneficiaryUpdate",
     "InternalTransactionCreate",
     "InvoiceCreate",

@@ -1,6 +1,7 @@
 """Pydantic schemas for synthetic external beneficiaries (`beneficiaries`)."""
 
 from datetime import datetime
+from typing import Any
 import uuid
 
 from pydantic import Field, model_validator
@@ -64,7 +65,7 @@ class BeneficiaryFilter(PaginationFilter):
 
 
 class BeneficiaryRead(ReadModel):
-    """Public read representation of a synthetic beneficiary."""
+    """Full internal/admin read representation of a synthetic beneficiary."""
 
     id: uuid.UUID
     beneficiary_code: str
@@ -79,3 +80,68 @@ class BeneficiaryRead(ReadModel):
     created_by: str
     created_at: datetime
     updated_at: datetime
+
+
+def mask_bank_account_number(value: str) -> str:
+    """Mask a synthetic bank account number leaving at most the last 4 characters."""
+    stripped = value.strip()
+    if len(stripped) <= 4:
+        return "****"
+    return f"{'*' * (len(stripped) - 4)}{stripped[-4:]}"
+
+
+class BeneficiarySummaryRead(ReadModel):
+    """Minimized beneficiary response for general and agent-facing GET routes.
+
+    Omits raw ``bank_account_number`` and ``routing_code`` while preserving
+    identifying metadata and a masked account suffix for operational display.
+    """
+
+    id: uuid.UUID
+    beneficiary_code: str
+    legal_name: str
+    display_name: str
+    bank_name: str
+    masked_bank_account_number: str
+    currency: str
+    status: BeneficiaryStatus
+    is_allowlisted: bool
+    created_by: str
+    created_at: datetime
+    updated_at: datetime
+
+    @model_validator(mode="before")
+    @classmethod
+    def _minimize_sensitive_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            cleaned = {
+                k: v
+                for k, v in data.items()
+                if k not in {"bank_account_number", "routing_code"}
+            }
+            if "masked_bank_account_number" not in cleaned and isinstance(
+                data.get("bank_account_number"), str
+            ):
+                cleaned["masked_bank_account_number"] = mask_bank_account_number(
+                    data["bank_account_number"]
+                )
+            return cleaned
+
+        raw_account = getattr(data, "bank_account_number", None)
+        if not isinstance(raw_account, str):
+            return data
+
+        return {
+            "id": data.id,
+            "beneficiary_code": data.beneficiary_code,
+            "legal_name": data.legal_name,
+            "display_name": data.display_name,
+            "bank_name": data.bank_name,
+            "masked_bank_account_number": mask_bank_account_number(raw_account),
+            "currency": data.currency,
+            "status": data.status,
+            "is_allowlisted": data.is_allowlisted,
+            "created_by": data.created_by,
+            "created_at": data.created_at,
+            "updated_at": data.updated_at,
+        }

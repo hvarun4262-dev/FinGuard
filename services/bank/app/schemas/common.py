@@ -22,8 +22,10 @@ _SENSITIVE_AUDIT_KEYS: frozenset[str] = frozenset(
     {
         "authorization",
         "authorization_header",
+        "bank_account_number",
         "bearer_token",
         "password",
+        "routing_code",
         "secret",
         "token",
         "token_digest",
