@@ -22,6 +22,7 @@ from app.schemas.beneficiary import (
     BeneficiaryCreate,
     BeneficiaryFilter,
     BeneficiaryRead,
+    BeneficiarySummaryRead,
     BeneficiaryUpdate,
 )
 from app.services.beneficiary_service import BeneficiaryService
@@ -57,27 +58,27 @@ def _beneficiary_filters(
 
 @router.get(
     "",
-    response_model=list[BeneficiaryRead],
+    response_model=list[BeneficiarySummaryRead],
     dependencies=[Depends(require_permission(Permission.BENEFICIARIES_READ))],
 )
 def list_beneficiaries(
     filters: BeneficiaryFilter = Depends(_beneficiary_filters),
     session: Session = Depends(get_db),
-) -> list[BeneficiaryRead]:
-    """List synthetic external beneficiaries with optional filtering and pagination."""
+) -> list[BeneficiarySummaryRead]:
+    """List minimized synthetic external beneficiaries with filtering and pagination."""
     return BeneficiaryService.list_beneficiaries(session, filters)  # type: ignore[return-value]
 
 
 @router.get(
     "/{beneficiary_id}",
-    response_model=BeneficiaryRead,
+    response_model=BeneficiarySummaryRead,
     dependencies=[Depends(require_permission(Permission.BENEFICIARIES_READ))],
 )
 def get_beneficiary(
     beneficiary_id: uuid.UUID,
     session: Session = Depends(get_db),
-) -> BeneficiaryRead:
-    """Retrieve a single synthetic beneficiary by UUID."""
+) -> BeneficiarySummaryRead:
+    """Retrieve a single minimized synthetic beneficiary by UUID."""
     return BeneficiaryService.get_beneficiary(session, beneficiary_id)  # type: ignore[return-value]
 
 
