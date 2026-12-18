@@ -73,6 +73,11 @@ class Beneficiary(Base):
             "length(trim(created_by)) > 0",
             name="created_by_non_empty",
         ),
+        CheckConstraint(
+            "(is_allowlisted = true AND allowlisted_at IS NOT NULL) "
+            "OR (is_allowlisted = false AND allowlisted_at IS NULL)",
+            name="allowlisted_at_consistency",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -93,6 +98,10 @@ class Beneficiary(Base):
     currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
     status: Mapped[str] = mapped_column(String(24), nullable=False)
     is_allowlisted: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    allowlisted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_by: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -111,4 +120,6 @@ class Beneficiary(Base):
     def __init__(self, **kwargs: Any) -> None:
         if "id" not in kwargs:
             kwargs["id"] = uuid.uuid4()
+        if "allowlisted_at" not in kwargs and kwargs.get("is_allowlisted") is True:
+            kwargs["allowlisted_at"] = clock.utc_now()
         super().__init__(**kwargs)

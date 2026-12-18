@@ -56,7 +56,7 @@ BEGIN
     END IF;
     IF to_regclass('public.beneficiaries') IS NOT NULL THEN
         EXECUTE 'REVOKE UPDATE ON TABLE public.beneficiaries FROM finguard_bank_runtime';
-        EXECUTE 'GRANT UPDATE (status, is_allowlisted, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, is_allowlisted, allowlisted_at, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime';
     END IF;
     IF to_regclass('public.invoices') IS NOT NULL THEN
         EXECUTE 'REVOKE UPDATE ON TABLE public.invoices FROM finguard_bank_runtime';

@@ -77,6 +77,7 @@ class BeneficiaryRead(ReadModel):
     currency: str
     status: BeneficiaryStatus
     is_allowlisted: bool
+    allowlisted_at: datetime | None = None
     created_by: str
     created_at: datetime
     updated_at: datetime
@@ -106,6 +107,7 @@ class BeneficiarySummaryRead(ReadModel):
     currency: str
     status: BeneficiaryStatus
     is_allowlisted: bool
+    allowlisted_at: datetime | None = None
     created_by: str
     created_at: datetime
     updated_at: datetime
@@ -141,6 +143,7 @@ class BeneficiarySummaryRead(ReadModel):
             "currency": data.currency,
             "status": data.status,
             "is_allowlisted": data.is_allowlisted,
+            "allowlisted_at": getattr(data, "allowlisted_at", None),
             "created_by": data.created_by,
             "created_at": data.created_at,
             "updated_at": data.updated_at,

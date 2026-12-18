@@ -35,7 +35,7 @@ APPROVED_MUTABLE_UPDATE_COLUMNS: Mapping[str, frozenset[str]] = MappingProxyType
     {
         "accounts": frozenset({"balance_minor", "status", "updated_at"}),
         "transactions": frozenset({"status", "current_attempt_id", "executed_at"}),
-        "beneficiaries": frozenset({"status", "is_allowlisted", "updated_at"}),
+        "beneficiaries": frozenset({"status", "is_allowlisted", "allowlisted_at", "updated_at"}),
         "invoices": frozenset({"status", "updated_at"}),
         "payments": frozenset(
             {
