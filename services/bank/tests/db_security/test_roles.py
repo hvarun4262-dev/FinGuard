@@ -9,8 +9,6 @@ import os
 from pathlib import Path
 import re
 
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 import psycopg.errors
 from pydantic import SecretStr
@@ -19,9 +17,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import ProgrammingError
 
 from app.config import Settings
-from app.db import create_db_engine
 from app.db_security import DatabasePrivilegeError
 from app.main import create_app
+from tests.db_security.conftest import PostgresDbTestHarness
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
     TEST_POSTGRES_URL_ENV,
@@ -64,7 +62,7 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
     assert "GRANT UPDATE ON TABLE public.transactions TO finguard_bank_runtime" not in grants_sql
     assert "GRANT UPDATE (balance_minor, status, updated_at) ON TABLE public.accounts TO finguard_bank_runtime" in grants_sql
     assert "GRANT UPDATE (status, current_attempt_id, executed_at) ON TABLE public.transactions TO finguard_bank_runtime" in grants_sql
-    assert "GRANT UPDATE (status, is_allowlisted, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, is_allowlisted, allowlisted_at, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in grants_sql
     assert "GRANT UPDATE (status, updated_at) ON TABLE public.invoices TO finguard_bank_runtime" in grants_sql
     assert "ON TABLE public.payments TO finguard_bank_runtime" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries" in grants_sql
@@ -106,26 +104,23 @@ def test_bank_settings_exposes_no_agent_db_credentials(
     ),
 )
 def test_live_postgres_required_roles_exist_and_no_agent_role(
-    postgres_test_admin_url: str,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
     """Verify required Bank roles exist, login flags match, and no agent role exists."""
-    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
-    try:
-        with engine.connect() as conn:
-            rows = conn.execute(
-                text(
-                    "SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, "
-                    "rolcreaterole, rolreplication, rolbypassrls "
-                    "FROM pg_roles WHERE rolname = ANY(:roles)"
-                ),
-                {"roles": list(EXPECTED_ROLES)},
-            ).mappings().all()
+    engine = pg_harness.admin_engine
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, "
+                "rolcreaterole, rolreplication, rolbypassrls "
+                "FROM pg_roles WHERE rolname = ANY(:roles)"
+            ),
+            {"roles": list(EXPECTED_ROLES)},
+        ).mappings().all()
 
-            agent_roles = conn.execute(
-                text("SELECT rolname FROM pg_roles WHERE rolname ILIKE '%agent%'")
-            ).scalars().all()
-    finally:
-        engine.dispose()
+        agent_roles = conn.execute(
+            text("SELECT rolname FROM pg_roles WHERE rolname ILIKE '%agent%'")
+        ).scalars().all()
 
     roles_by_name = {row["rolname"]: row for row in rows}
     assert set(roles_by_name.keys()) == EXPECTED_ROLES
@@ -153,40 +148,37 @@ def test_live_postgres_required_roles_exist_and_no_agent_role(
     ),
 )
 def test_live_postgres_database_ownership_and_schema_privileges(
-    postgres_test_admin_url: str,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
     """Verify DB ownership and catalog schema/database privileges match least privilege."""
-    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
-    try:
-        with engine.connect() as conn:
-            db_owner = conn.execute(
-                text(
-                    "SELECT pg_get_userbyid(datdba) "
-                    "FROM pg_database WHERE datname = current_database()"
-                )
-            ).scalar_one()
-            schema_owner = conn.execute(
-                text(
-                    "SELECT pg_get_userbyid(nspowner) "
-                    "FROM pg_namespace WHERE nspname = 'public'"
-                )
-            ).scalar_one()
+    engine = pg_harness.admin_engine
+    with engine.connect() as conn:
+        db_owner = conn.execute(
+            text(
+                "SELECT pg_get_userbyid(datdba) "
+                "FROM pg_database WHERE datname = current_database()"
+            )
+        ).scalar_one()
+        schema_owner = conn.execute(
+            text(
+                "SELECT pg_get_userbyid(nspowner) "
+                "FROM pg_namespace WHERE nspname = 'public'"
+            )
+        ).scalar_one()
 
-            checks = conn.execute(
-                text(
-                    "SELECT "
-                    "has_database_privilege('finguard_bank_runtime', current_database(), 'CONNECT') AS rt_db_connect, "
-                    "has_database_privilege('finguard_bank_runtime', current_database(), 'CREATE') AS rt_db_create, "
-                    "has_database_privilege('finguard_bank_runtime', current_database(), 'TEMP') AS rt_db_temp, "
-                    "has_schema_privilege('finguard_bank_runtime', 'public', 'USAGE') AS rt_schema_usage, "
-                    "has_schema_privilege('finguard_bank_runtime', 'public', 'CREATE') AS rt_schema_create, "
-                    "has_schema_privilege('finguard_migrator', 'public', 'USAGE') AS mig_schema_usage, "
-                    "has_schema_privilege('finguard_migrator', 'public', 'CREATE') AS mig_schema_create, "
-                    "has_schema_privilege('public', 'public', 'CREATE') AS public_schema_create"
-                )
-            ).mappings().one()
-    finally:
-        engine.dispose()
+        checks = conn.execute(
+            text(
+                "SELECT "
+                "has_database_privilege('finguard_bank_runtime', current_database(), 'CONNECT') AS rt_db_connect, "
+                "has_database_privilege('finguard_bank_runtime', current_database(), 'CREATE') AS rt_db_create, "
+                "has_database_privilege('finguard_bank_runtime', current_database(), 'TEMP') AS rt_db_temp, "
+                "has_schema_privilege('finguard_bank_runtime', 'public', 'USAGE') AS rt_schema_usage, "
+                "has_schema_privilege('finguard_bank_runtime', 'public', 'CREATE') AS rt_schema_create, "
+                "has_schema_privilege('finguard_migrator', 'public', 'USAGE') AS mig_schema_usage, "
+                "has_schema_privilege('finguard_migrator', 'public', 'CREATE') AS mig_schema_create, "
+                "has_schema_privilege('public', 'public', 'CREATE') AS public_schema_create"
+            )
+        ).mappings().one()
 
     assert db_owner == "finguard_db_owner"
     assert schema_owner == "finguard_db_owner"
@@ -211,18 +203,11 @@ def test_live_postgres_database_ownership_and_schema_privileges(
     ),
 )
 def test_live_postgres_migrator_and_runtime_enforcement(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
     """Verify migrator DDL, default privileges, and runtime restrictions empirically."""
-    assert postgres_test_all_urls.migrator_url is not None
-    assert postgres_test_all_urls.runtime_url is not None
-
-    migrator_engine = create_db_engine(
-        Settings(database_url=SecretStr(postgres_test_all_urls.migrator_url))
-    )
-    runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
-    )
+    migrator_engine = pg_harness.migrator_engine
+    runtime_engine = pg_harness.runtime_engine
 
     probe_table = "finguard_role_security_probe"
     try:
@@ -284,16 +269,15 @@ def test_live_postgres_migrator_and_runtime_enforcement(
             "CREATE SCHEMA finguard_unauthorized_schema",
             "CREATE ROLE finguard_rogue_role",
         )
-        for sql in forbidden_statements:
-            with pytest.raises(ProgrammingError) as exc_info:
-                with runtime_engine.begin() as conn:
-                    conn.execute(text(sql))
-            assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
+        with runtime_engine.begin() as conn:
+            for sql in forbidden_statements:
+                with pytest.raises(ProgrammingError) as exc_info:
+                    with conn.begin_nested():
+                        conn.execute(text(sql))
+                assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
     finally:
         with migrator_engine.begin() as conn:
             conn.execute(text(f"DROP TABLE IF EXISTS {probe_table}"))
-        runtime_engine.dispose()
-        migrator_engine.dispose()
 
 
 @pytest.mark.postgres
@@ -305,23 +289,20 @@ def test_live_postgres_migrator_and_runtime_enforcement(
     ),
 )
 def test_live_postgres_catalog_table_grants_are_deny_by_default(
-    postgres_test_admin_url: str,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
     """Inspect PostgreSQL catalog table grants to verify deny-by-default enforcement."""
-    engine = create_db_engine(Settings(database_url=SecretStr(postgres_test_admin_url)))
+    engine = pg_harness.admin_engine
     justified_update_tables = {"accounts", "transactions"}
-    try:
-        with engine.connect() as conn:
-            grants = conn.execute(
-                text(
-                    "SELECT table_name, privilege_type "
-                    "FROM information_schema.role_table_grants "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public'"
-                )
-            ).mappings().all()
-    finally:
-        engine.dispose()
+    with engine.connect() as conn:
+        grants = conn.execute(
+            text(
+                "SELECT table_name, privilege_type "
+                "FROM information_schema.role_table_grants "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public'"
+            )
+        ).mappings().all()
 
     for row in grants:
         table_name = row["table_name"]
@@ -344,65 +325,59 @@ def test_live_postgres_catalog_table_grants_are_deny_by_default(
     ),
 )
 def test_live_postgres_column_level_update_grants_at_head(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
-    postgres_test_migrator_url: str,
+    migrated_head_postgres: IsolatedPostgresTestUrls,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
-    """At head (0008), runtime has zero table-wide UPDATE and exact column-level UPDATE."""
-    assert postgres_test_migrator_url
-    assert postgres_test_all_urls.runtime_url is not None
-    alembic_ini = Path(__file__).resolve().parents[2] / "alembic.ini"
-    config = Config(str(alembic_ini))
-    command.upgrade(config, "head")
+    """At head, runtime has zero table-wide UPDATE and exact column-level UPDATE."""
+    assert migrated_head_postgres.runtime_url is not None
+    runtime_engine = pg_harness.runtime_engine
 
-    runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
-    )
-    try:
-        with runtime_engine.connect() as conn:
-            table_updates = conn.execute(
-                text(
-                    "SELECT table_name FROM information_schema.role_table_grants "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
-                )
-            ).scalars().all()
-            assert table_updates == []
+    with runtime_engine.connect() as conn:
+        table_updates = conn.execute(
+            text(
+                "SELECT table_name FROM information_schema.role_table_grants "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
+            )
+        ).scalars().all()
+        assert table_updates == []
 
-            col_rows = conn.execute(
-                text(
-                    "SELECT table_name, column_name "
-                    "FROM information_schema.column_privileges "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
-                )
-            ).mappings().all()
+        col_rows = conn.execute(
+            text(
+                "SELECT table_name, column_name "
+                "FROM information_schema.column_privileges "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
+            )
+        ).mappings().all()
 
-        actual_cols: dict[str, set[str]] = {}
-        for row in col_rows:
-            actual_cols.setdefault(row["table_name"], set()).add(row["column_name"])
+    actual_cols: dict[str, set[str]] = {}
+    for row in col_rows:
+        actual_cols.setdefault(row["table_name"], set()).add(row["column_name"])
 
-        assert actual_cols == {
-            "accounts": {"balance_minor", "status", "updated_at"},
-            "transactions": {"status", "current_attempt_id", "executed_at"},
-            "beneficiaries": {"status", "is_allowlisted", "updated_at"},
-            "invoices": {"status", "updated_at"},
-            "payments": {
-                "status",
-                "rejection_reason",
-                "failure_reason",
-                "cancellation_reason",
-                "gateway_decision_audit_id",
-                "approval_id",
-                "transaction_id",
-                "updated_at",
-                "executed_at",
-                "reversed_at",
-            },
-        }
+    assert actual_cols == {
+        "accounts": {"balance_minor", "status", "updated_at"},
+        "transactions": {"status", "current_attempt_id", "executed_at"},
+        "beneficiaries": {"status", "is_allowlisted", "allowlisted_at", "updated_at"},
+        "invoices": {"status", "updated_at"},
+        "payments": {
+            "status",
+            "rejection_reason",
+            "failure_reason",
+            "cancellation_reason",
+            "gateway_decision_audit_id",
+            "approval_id",
+            "transaction_id",
+            "updated_at",
+            "executed_at",
+            "reversed_at",
+        },
+    }
 
-        # Updating an immutable column as runtime must fail with InsufficientPrivilege.
+    # Updating an immutable column as runtime must fail with InsufficientPrivilege.
+    with runtime_engine.begin() as conn:
         for bad_sql in (
             "UPDATE public.accounts SET account_type = 'treasury'",
             "UPDATE public.transactions SET amount_minor = 1",
@@ -411,12 +386,9 @@ def test_live_postgres_column_level_update_grants_at_head(
             "UPDATE public.payments SET amount_minor = 1",
         ):
             with pytest.raises(ProgrammingError) as exc_info:
-                with runtime_engine.begin() as conn:
+                with conn.begin_nested():
                     conn.execute(text(bad_sql))
             assert isinstance(exc_info.value.orig, psycopg.errors.InsufficientPrivilege)
-    finally:
-        runtime_engine.dispose()
-        command.downgrade(config, "base")
 
 
 @pytest.mark.postgres
@@ -430,23 +402,23 @@ def test_live_postgres_column_level_update_grants_at_head(
     ),
 )
 def test_live_postgres_startup_privilege_guard_enforcement(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
+    migrated_head_postgres: IsolatedPostgresTestUrls,
 ) -> None:
     """Bank Service startup must accept runtime role and reject admin/migrator roles."""
-    assert postgres_test_all_urls.admin_url is not None
-    assert postgres_test_all_urls.migrator_url is not None
-    assert postgres_test_all_urls.runtime_url is not None
+    assert migrated_head_postgres.admin_url is not None
+    assert migrated_head_postgres.migrator_url is not None
+    assert migrated_head_postgres.runtime_url is not None
 
     runtime_app = create_app(
-        Settings(database_url=SecretStr(postgres_test_all_urls.runtime_url))
+        Settings(database_url=SecretStr(migrated_head_postgres.runtime_url))
     )
     with TestClient(runtime_app) as client:
         response = client.get("/health")
     assert response.status_code == 200
 
     for privileged_url in (
-        postgres_test_all_urls.admin_url,
-        postgres_test_all_urls.migrator_url,
+        migrated_head_postgres.admin_url,
+        migrated_head_postgres.migrator_url,
     ):
         rejected_app = create_app(
             Settings(database_url=SecretStr(privileged_url))

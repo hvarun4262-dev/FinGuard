@@ -7,13 +7,9 @@ from ``0006``, and hash-chain trigger from ``0007``) against the isolated
 disposable ``finguard_bank_test`` database only.
 """
 
-from collections.abc import Generator
 import os
-from pathlib import Path
 import uuid
 
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 import pytest
@@ -21,21 +17,20 @@ from sqlalchemy import text
 
 from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
-from app.db import create_db_engine, create_session_factory
+from app.db import create_session_factory
 from app.main import create_app
 from app.models.enums import TransactionType
 from app.schemas.common import ActorContext
 from app.schemas.transaction import InternalTransactionCreate
 from app.services.audit_service import AuditService
 from app.services.ledger_service import LedgerService
+from tests.conftest import PostgresDbTestHarness
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
     TEST_POSTGRES_URL_ENV,
     TEST_RUNTIME_URL_ENV,
     IsolatedPostgresTestUrls,
 )
-
-ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 _POSTGRES_SKIP_REASON = (
     "Requires live PostgreSQL admin, migrator, and runtime URLs for "
@@ -54,21 +49,6 @@ PG_TEST_TOKENS: dict[str, str] = {
 }
 
 
-@pytest.fixture
-def migrated_api_postgres(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
-    postgres_test_migrator_url: str,
-) -> Generator[IsolatedPostgresTestUrls, None, None]:
-    """Migrate isolated ``finguard_bank_test`` to head (0008) and reset to base."""
-    assert postgres_test_migrator_url
-    config = Config(str(ALEMBIC_INI_PATH))
-    command.upgrade(config, "head")
-    try:
-        yield postgres_test_all_urls
-    finally:
-        command.downgrade(config, "base")
-
-
 def _pg_headers(role: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {PG_TEST_TOKENS[role]}"}
 
@@ -76,10 +56,11 @@ def _pg_headers(role: str) -> dict[str, str]:
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
-    migrated_api_postgres: IsolatedPostgresTestUrls,
+    clean_head_postgres: IsolatedPostgresTestUrls,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
-    """Verify full API workflows commit and roll back cleanly under PostgreSQL 0008."""
-    assert migrated_api_postgres.runtime_url is not None
+    """Verify full API workflows commit and roll back cleanly under PostgreSQL head."""
+    assert clean_head_postgres.runtime_url is not None
 
     principals = (
         AuthPrincipalConfig(
@@ -100,11 +81,16 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
     )
     settings = Settings(
         environment="test",
-        database_url=SecretStr(migrated_api_postgres.runtime_url),
+        database_url=SecretStr(clean_head_postgres.runtime_url),
         auth_principals=principals,
         _env_file=None,
     )
+    runtime_engine = pg_harness.runtime_engine
+    session_factory = create_session_factory(runtime_engine)
     application = create_app(settings=settings)
+    # Reuse the shared runtime Engine while keeping lifespan privilege verification active.
+    application.state.db_engine = runtime_engine
+    application.state.session_factory = session_factory
 
     with TestClient(application) as client:
         # 1. Create accounts (clearing + operating) and update operating status via API.
@@ -216,63 +202,56 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert second_cancel.status_code == 409
 
         # 3. Post a balanced opening transaction via LedgerService, then read via API.
-        runtime_engine = create_db_engine(
-            Settings(database_url=SecretStr(migrated_api_postgres.runtime_url))
+        with session_factory() as session:
+            tx = LedgerService.post_internal_transaction(
+                session,
+                InternalTransactionCreate(
+                    idempotency_key="pg-api-open-1",
+                    source_account_id=uuid.UUID(clearing_id),
+                    destination_account_id=uuid.UUID(operating_id),
+                    transaction_type=TransactionType.OPENING_BALANCE,
+                    amount_minor=500_000,
+                    description="PG opening balance",
+                ),
+                ActorContext.system("bank-seeder", correlation_id="pg-corr-seed"),
+            )
+            tx_id = str(tx.id)
+
+        tx_get = client.get(
+            f"/api/v1/transactions/{tx_id}",
+            headers=_pg_headers("agent_service"),
         )
-        session_factory = create_session_factory(runtime_engine)
-        try:
-            with session_factory() as session:
-                tx = LedgerService.post_internal_transaction(
-                    session,
-                    InternalTransactionCreate(
-                        idempotency_key="pg-api-open-1",
-                        source_account_id=uuid.UUID(clearing_id),
-                        destination_account_id=uuid.UUID(operating_id),
-                        transaction_type=TransactionType.OPENING_BALANCE,
-                        amount_minor=500_000,
-                        description="PG opening balance",
-                    ),
-                    ActorContext.system("bank-seeder", correlation_id="pg-corr-seed"),
-                )
-                tx_id = str(tx.id)
+        assert tx_get.status_code == 200
+        assert tx_get.json()["status"] == "executed"
 
-            tx_get = client.get(
-                f"/api/v1/transactions/{tx_id}",
-                headers=_pg_headers("agent_service"),
-            )
-            assert tx_get.status_code == 200
-            assert tx_get.json()["status"] == "executed"
+        ledger_res = client.get(
+            "/api/v1/ledger-entries",
+            params={"transaction_id": tx_id},
+            headers=_pg_headers("operator"),
+        )
+        assert ledger_res.status_code == 200
+        assert len(ledger_res.json()) == 2
 
-            ledger_res = client.get(
-                "/api/v1/ledger-entries",
-                params={"transaction_id": tx_id},
-                headers=_pg_headers("operator"),
-            )
-            assert ledger_res.status_code == 200
-            assert len(ledger_res.json()) == 2
+        audit_res = client.get(
+            "/api/v1/audit-events",
+            params={"payment_id": pay_id},
+            headers=_pg_headers("admin"),
+        )
+        assert audit_res.status_code == 200
+        assert [ev["event_type"] for ev in audit_res.json()] == [
+            "payment.proposed",
+            "payment.cancelled",
+            "payment.cancel.denied",
+        ]
 
-            audit_res = client.get(
-                "/api/v1/audit-events",
-                params={"payment_id": pay_id},
-                headers=_pg_headers("admin"),
-            )
-            assert audit_res.status_code == 200
-            assert [ev["event_type"] for ev in audit_res.json()] == [
-                "payment.proposed",
-                "payment.cancelled",
-                "payment.cancel.denied",
-            ]
-
-            # 4. Verify PostgreSQL audit hash-chain & ledger reconciliation remain valid.
-            with session_factory() as session:
-                chain_check = AuditService.verify_chain(session)
-                recon_check = LedgerService.verify_reconciliation(session)
-                tx_count = session.execute(
-                    text("SELECT COUNT(*) FROM public.transactions")
-                ).scalar_one()
-            assert chain_check.is_valid is True
-            assert chain_check.checked_events >= 9
-            assert recon_check.is_balanced is True
-            assert tx_count == 1
-        finally:
-            runtime_engine.dispose()
+        # 4. Verify PostgreSQL audit hash-chain & ledger reconciliation remain valid.
+        with session_factory() as session:
+            chain_check = AuditService.verify_chain(session)
+            recon_check = LedgerService.verify_reconciliation(session)
+            tx_count = session.execute(
+                text("SELECT COUNT(*) FROM public.transactions")
+            ).scalar_one()
+        assert chain_check.is_valid is True
+        assert chain_check.checked_events >= 9
+        assert recon_check.is_balanced is True
+        assert tx_count == 1

@@ -61,6 +61,7 @@ from app.models import (
     TransactionType,
     compute_audit_event_hash,
 )
+from tests.db_security.conftest import PostgresDbTestHarness
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
     TEST_POSTGRES_URL_ENV,
@@ -304,215 +305,209 @@ def _append_valid_audit_event(
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_0006_and_0007_upgrade_downgrade_and_catalog_inspection(
-    migrated_section_6b_postgres: IsolatedPostgresTestUrls,
+    isolated_base_postgres: PostgresDbTestHarness,
 ) -> None:
     """Verify 0006/0007 catalog objects, deferrability, and clean targeted downgrades."""
-    assert migrated_section_6b_postgres.migrator_url is not None
-    config = Config(str(ALEMBIC_INI_PATH))
-    engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_section_6b_postgres.migrator_url))
-    )
-    try:
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0009_stage2_security_hardening"
+    harness = isolated_base_postgres
+    engine = harness.migrator_engine
+    harness.upgrade("0009_stage2_security_hardening")
+
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0009_stage2_security_hardening"
+        )
+
+    # Downgrade 0009 -> 0007 so 0006/0007 catalog inspection runs at 0007.
+    harness.downgrade("0007_audit_hash_chain")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0007_audit_hash_chain"
+        )
+
+        # Inspect triggers via pg_trigger + pg_proc + pg_namespace.
+        rows = conn.execute(
+            text(
+                "SELECT "
+                "c.relname AS table_name, "
+                "t.tgname AS trigger_name, "
+                "t.tgdeferrable, "
+                "t.tginitdeferred, "
+                "(t.tgconstraint <> 0) AS is_constraint_trigger, "
+                "p.proname AS fn_name, "
+                "n.nspname AS fn_schema, "
+                "pg_catalog.pg_get_triggerdef(t.oid) AS tgdef "
+                "FROM pg_trigger AS t "
+                "JOIN pg_class AS c ON c.oid = t.tgrelid "
+                "JOIN pg_proc AS p ON p.oid = t.tgfoid "
+                "JOIN pg_namespace AS n ON n.oid = p.pronamespace "
+                "WHERE NOT t.tgisinternal "
+                "AND c.relnamespace = 'public'::regnamespace"
             )
+        ).mappings().all()
+        by_name = {row["trigger_name"]: row for row in rows}
 
-        # Downgrade 0008 -> 0007 so 0006/0007 catalog inspection runs at 0007.
-        command.downgrade(config, "0007_audit_hash_chain")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0007_audit_hash_chain"
-            )
-
-            # Inspect triggers via pg_trigger + pg_proc + pg_namespace.
-            rows = conn.execute(
-                text(
-                    "SELECT "
-                    "c.relname AS table_name, "
-                    "t.tgname AS trigger_name, "
-                    "t.tgdeferrable, "
-                    "t.tginitdeferred, "
-                    "(t.tgconstraint <> 0) AS is_constraint_trigger, "
-                    "p.proname AS fn_name, "
-                    "n.nspname AS fn_schema, "
-                    "pg_catalog.pg_get_triggerdef(t.oid) AS tgdef "
-                    "FROM pg_trigger AS t "
-                    "JOIN pg_class AS c ON c.oid = t.tgrelid "
-                    "JOIN pg_proc AS p ON p.oid = t.tgfoid "
-                    "JOIN pg_namespace AS n ON n.oid = p.pronamespace "
-                    "WHERE NOT t.tgisinternal "
-                    "AND c.relnamespace = 'public'::regnamespace"
-                )
-            ).mappings().all()
-            by_name = {row["trigger_name"]: row for row in rows}
-
-            # Verify 0006 deferred constraint triggers.
-            expected_0006_map = {
-                "trg_transactions_reconcile_ledger": (
-                    "transactions",
-                    "fn_transactions_deferred_reconcile",
-                ),
-                "trg_ledger_entries_reconcile_ledger": (
-                    "ledger_entries",
-                    "fn_ledger_entries_deferred_reconcile",
-                ),
-                "trg_accounts_reconcile_balance": (
-                    "accounts",
-                    "fn_accounts_deferred_reconcile",
-                ),
-            }
-            for trg_name, (tbl_name, fn_name) in expected_0006_map.items():
-                row = by_name[trg_name]
-                assert row["table_name"] == tbl_name
-                assert row["fn_schema"] == "public"
-                assert row["fn_name"] == fn_name
-                assert row["is_constraint_trigger"] is True
-                assert row["tgdeferrable"] is True
-                assert row["tginitdeferred"] is True
-                assert "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW" in row["tgdef"]
-
-            # Verify 0007 immediate BEFORE INSERT audit hash-chain trigger.
-            audit_chain_trg = by_name["trg_audit_events_enforce_hash_chain"]
-            assert audit_chain_trg["table_name"] == "audit_events"
-            assert audit_chain_trg["fn_schema"] == "public"
-            assert audit_chain_trg["fn_name"] == "fn_audit_events_enforce_hash_chain"
-            assert audit_chain_trg["is_constraint_trigger"] is False
-            assert audit_chain_trg["tgdeferrable"] is False
-            assert audit_chain_trg["tginitdeferred"] is False
-            assert "BEFORE INSERT ON public.audit_events FOR EACH ROW" in audit_chain_trg["tgdef"]
-
-            # Verify 0004 and 0005 triggers remain present.
-            assert EXPECTED_0004_TRIGGERS.issubset(by_name.keys())
-            assert EXPECTED_0005_TRIGGERS.issubset(by_name.keys())
-
-            # Verify 0006 & 0007 functions exist in public schema.
-            procs = set(
-                conn.execute(
-                    text(
-                        "SELECT proname FROM pg_proc "
-                        "WHERE pronamespace = 'public'::regnamespace "
-                        "AND proname = ANY(:names)"
-                    ),
-                    {"names": list(EXPECTED_0006_FUNCTIONS | EXPECTED_0007_FUNCTIONS)},
-                ).scalars().all()
-            )
-            assert procs == (EXPECTED_0006_FUNCTIONS | EXPECTED_0007_FUNCTIONS)
-
-        # Downgrade 0007 -> 0006 removes ONLY 0007 objects.
-        command.downgrade(config, "0006_ledger_reconciliation")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0006_ledger_reconciliation"
-            )
-            remaining_triggers = set(
-                conn.execute(
-                    text(
-                        "SELECT tgname FROM pg_trigger "
-                        "WHERE NOT tgisinternal "
-                        "AND tgrelid IN ("
-                        "'public.accounts'::regclass, "
-                        "'public.payments'::regclass, "
-                        "'public.transactions'::regclass, "
-                        "'public.ledger_entries'::regclass, "
-                        "'public.audit_events'::regclass)"
-                    )
-                ).scalars().all()
-            )
-            assert EXPECTED_0007_TRIGGERS.isdisjoint(remaining_triggers)
-            assert EXPECTED_0006_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
-
-            remaining_0007_procs = set(
-                conn.execute(
-                    text(
-                        "SELECT proname FROM pg_proc "
-                        "WHERE pronamespace = 'public'::regnamespace "
-                        "AND proname = ANY(:names)"
-                    ),
-                    {"names": list(EXPECTED_0007_FUNCTIONS)},
-                ).scalars().all()
-            )
-            assert remaining_0007_procs == set()
-
-        # Downgrade 0006 -> 0005 removes ONLY 0006 objects.
-        command.downgrade(config, "0005_payment_state_transitions")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0005_payment_state_transitions"
-            )
-            remaining_triggers = set(
-                conn.execute(
-                    text(
-                        "SELECT tgname FROM pg_trigger "
-                        "WHERE NOT tgisinternal "
-                        "AND tgrelid IN ("
-                        "'public.accounts'::regclass, "
-                        "'public.payments'::regclass, "
-                        "'public.transactions'::regclass, "
-                        "'public.ledger_entries'::regclass, "
-                        "'public.audit_events'::regclass)"
-                    )
-                ).scalars().all()
-            )
-            assert EXPECTED_0006_TRIGGERS.isdisjoint(remaining_triggers)
-            assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
-
-            remaining_0006_procs = set(
-                conn.execute(
-                    text(
-                        "SELECT proname FROM pg_proc "
-                        "WHERE pronamespace = 'public'::regnamespace "
-                        "AND proname = ANY(:names)"
-                    ),
-                    {"names": list(EXPECTED_0006_FUNCTIONS)},
-                ).scalars().all()
-            )
-            assert remaining_0006_procs == set()
-
-            tables = set(
-                conn.execute(
-                    text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
-                ).scalars().all()
-            )
-            assert {
-                "accounts",
-                "beneficiaries",
-                "invoices",
-                "payments",
+        # Verify 0006 deferred constraint triggers.
+        expected_0006_map = {
+            "trg_transactions_reconcile_ledger": (
                 "transactions",
+                "fn_transactions_deferred_reconcile",
+            ),
+            "trg_ledger_entries_reconcile_ledger": (
                 "ledger_entries",
-                "audit_events",
-            }.issubset(tables)
+                "fn_ledger_entries_deferred_reconcile",
+            ),
+            "trg_accounts_reconcile_balance": (
+                "accounts",
+                "fn_accounts_deferred_reconcile",
+            ),
+        }
+        for trg_name, (tbl_name, fn_name) in expected_0006_map.items():
+            row = by_name[trg_name]
+            assert row["table_name"] == tbl_name
+            assert row["fn_schema"] == "public"
+            assert row["fn_name"] == fn_name
+            assert row["is_constraint_trigger"] is True
+            assert row["tgdeferrable"] is True
+            assert row["tginitdeferred"] is True
+            assert "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW" in row["tgdef"]
 
-        # Re-upgrade cleanly back to head (0009).
-        command.upgrade(config, "head")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0009_stage2_security_hardening"
-            )
-    finally:
-        engine.dispose()
+        # Verify 0007 immediate BEFORE INSERT audit hash-chain trigger.
+        audit_chain_trg = by_name["trg_audit_events_enforce_hash_chain"]
+        assert audit_chain_trg["table_name"] == "audit_events"
+        assert audit_chain_trg["fn_schema"] == "public"
+        assert audit_chain_trg["fn_name"] == "fn_audit_events_enforce_hash_chain"
+        assert audit_chain_trg["is_constraint_trigger"] is False
+        assert audit_chain_trg["tgdeferrable"] is False
+        assert audit_chain_trg["tginitdeferred"] is False
+        assert "BEFORE INSERT ON public.audit_events FOR EACH ROW" in audit_chain_trg["tgdef"]
+
+        # Verify 0004 and 0005 triggers remain present.
+        assert EXPECTED_0004_TRIGGERS.issubset(by_name.keys())
+        assert EXPECTED_0005_TRIGGERS.issubset(by_name.keys())
+
+        # Verify 0006 & 0007 functions exist in public schema.
+        procs = set(
+            conn.execute(
+                text(
+                    "SELECT proname FROM pg_proc "
+                    "WHERE pronamespace = 'public'::regnamespace "
+                    "AND proname = ANY(:names)"
+                ),
+                {"names": list(EXPECTED_0006_FUNCTIONS | EXPECTED_0007_FUNCTIONS)},
+            ).scalars().all()
+        )
+        assert procs == (EXPECTED_0006_FUNCTIONS | EXPECTED_0007_FUNCTIONS)
+
+    # Downgrade 0007 -> 0006 removes ONLY 0007 objects.
+    harness.downgrade("0006_ledger_reconciliation")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0006_ledger_reconciliation"
+        )
+        remaining_triggers = set(
+            conn.execute(
+                text(
+                    "SELECT tgname FROM pg_trigger "
+                    "WHERE NOT tgisinternal "
+                    "AND tgrelid IN ("
+                    "'public.accounts'::regclass, "
+                    "'public.payments'::regclass, "
+                    "'public.transactions'::regclass, "
+                    "'public.ledger_entries'::regclass, "
+                    "'public.audit_events'::regclass)"
+                )
+            ).scalars().all()
+        )
+        assert EXPECTED_0007_TRIGGERS.isdisjoint(remaining_triggers)
+        assert EXPECTED_0006_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
+
+        remaining_0007_procs = set(
+            conn.execute(
+                text(
+                    "SELECT proname FROM pg_proc "
+                    "WHERE pronamespace = 'public'::regnamespace "
+                    "AND proname = ANY(:names)"
+                ),
+                {"names": list(EXPECTED_0007_FUNCTIONS)},
+            ).scalars().all()
+        )
+        assert remaining_0007_procs == set()
+
+    # Downgrade 0006 -> 0005 removes ONLY 0006 objects.
+    harness.downgrade("0005_payment_state_transitions")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0005_payment_state_transitions"
+        )
+        remaining_triggers = set(
+            conn.execute(
+                text(
+                    "SELECT tgname FROM pg_trigger "
+                    "WHERE NOT tgisinternal "
+                    "AND tgrelid IN ("
+                    "'public.accounts'::regclass, "
+                    "'public.payments'::regclass, "
+                    "'public.transactions'::regclass, "
+                    "'public.ledger_entries'::regclass, "
+                    "'public.audit_events'::regclass)"
+                )
+            ).scalars().all()
+        )
+        assert EXPECTED_0006_TRIGGERS.isdisjoint(remaining_triggers)
+        assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
+
+        remaining_0006_procs = set(
+            conn.execute(
+                text(
+                    "SELECT proname FROM pg_proc "
+                    "WHERE pronamespace = 'public'::regnamespace "
+                    "AND proname = ANY(:names)"
+                ),
+                {"names": list(EXPECTED_0006_FUNCTIONS)},
+            ).scalars().all()
+        )
+        assert remaining_0006_procs == set()
+
+        tables = set(
+            conn.execute(
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            ).scalars().all()
+        )
+        assert {
+            "accounts",
+            "beneficiaries",
+            "invoices",
+            "payments",
+            "transactions",
+            "ledger_entries",
+            "audit_events",
+        }.issubset(tables)
+
+    # Re-upgrade cleanly back to the Stage 2 target revision (0009).
+    harness.upgrade("0009_stage2_security_hardening")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0009_stage2_security_hardening"
+        )
 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_0008_upgrade_downgrade_and_grant_catalog_inspection(
-    migrated_section_6b_postgres: IsolatedPostgresTestUrls,
+    isolated_base_postgres: PostgresDbTestHarness,
 ) -> None:
     """Verify 0008 column-level UPDATE grants, downgrade to 0007, and re-upgrade."""
-    assert migrated_section_6b_postgres.migrator_url is not None
-    config = Config(str(ALEMBIC_INI_PATH))
-    engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_section_6b_postgres.migrator_url))
-    )
+    harness = isolated_base_postgres
+    engine = harness.migrator_engine
+    harness.upgrade("0009_stage2_security_hardening")
     expected_0008_cols = {
         "accounts": {"balance_minor", "status", "updated_at"},
         "transactions": {"status", "current_attempt_id", "executed_at"},
@@ -531,96 +526,93 @@ def test_postgres_0008_upgrade_downgrade_and_grant_catalog_inspection(
             "reversed_at",
         },
     }
-    try:
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0009_stage2_security_hardening"
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0009_stage2_security_hardening"
+        )
+        table_updates = conn.execute(
+            text(
+                "SELECT table_name FROM information_schema.role_table_grants "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
             )
-            table_updates = conn.execute(
+        ).scalars().all()
+        assert table_updates == []
+
+        col_rows = conn.execute(
+            text(
+                "SELECT table_name, column_name "
+                "FROM information_schema.column_privileges "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
+            )
+        ).mappings().all()
+        actual_cols: dict[str, set[str]] = {}
+        for row in col_rows:
+            actual_cols.setdefault(row["table_name"], set()).add(row["column_name"])
+        assert actual_cols == expected_0008_cols
+
+    # Downgrade 0009 -> 0007 removes ONLY 0008/0009 column-level UPDATE grants
+    # while preserving 0006/0007 triggers and functions.
+    harness.downgrade("0007_audit_hash_chain")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0007_audit_hash_chain"
+        )
+        col_rows_after = conn.execute(
+            text(
+                "SELECT table_name, column_name "
+                "FROM information_schema.column_privileges "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
+            )
+        ).mappings().all()
+        assert col_rows_after == []
+
+        remaining_triggers = set(
+            conn.execute(
                 text(
-                    "SELECT table_name FROM information_schema.role_table_grants "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
+                    "SELECT tgname FROM pg_trigger "
+                    "WHERE NOT tgisinternal "
+                    "AND tgrelid IN ("
+                    "'public.accounts'::regclass, "
+                    "'public.payments'::regclass, "
+                    "'public.transactions'::regclass, "
+                    "'public.ledger_entries'::regclass, "
+                    "'public.audit_events'::regclass)"
                 )
             ).scalars().all()
-            assert table_updates == []
+        )
+        assert EXPECTED_0007_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0006_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
+        assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
 
-            col_rows = conn.execute(
-                text(
-                    "SELECT table_name, column_name "
-                    "FROM information_schema.column_privileges "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
-                )
-            ).mappings().all()
-            actual_cols: dict[str, set[str]] = {}
-            for row in col_rows:
-                actual_cols.setdefault(row["table_name"], set()).add(row["column_name"])
-            assert actual_cols == expected_0008_cols
-
-        # Downgrade 0008 -> 0007 removes ONLY 0008 column-level UPDATE grants
-        # while preserving 0006/0007 triggers and functions.
-        command.downgrade(config, "0007_audit_hash_chain")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0007_audit_hash_chain"
+    # Re-upgrade 0007 -> 0008 restores column-level UPDATE grants cleanly.
+    harness.upgrade("0008_column_level_update_grants")
+    with engine.connect() as conn:
+        assert (
+            conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
+            == "0008_column_level_update_grants"
+        )
+        col_rows_reupgraded = conn.execute(
+            text(
+                "SELECT table_name, column_name "
+                "FROM information_schema.column_privileges "
+                "WHERE grantee = 'finguard_bank_runtime' "
+                "AND table_schema = 'public' "
+                "AND privilege_type = 'UPDATE'"
             )
-            col_rows_after = conn.execute(
-                text(
-                    "SELECT table_name, column_name "
-                    "FROM information_schema.column_privileges "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
-                )
-            ).mappings().all()
-            assert col_rows_after == []
-
-            remaining_triggers = set(
-                conn.execute(
-                    text(
-                        "SELECT tgname FROM pg_trigger "
-                        "WHERE NOT tgisinternal "
-                        "AND tgrelid IN ("
-                        "'public.accounts'::regclass, "
-                        "'public.payments'::regclass, "
-                        "'public.transactions'::regclass, "
-                        "'public.ledger_entries'::regclass, "
-                        "'public.audit_events'::regclass)"
-                    )
-                ).scalars().all()
-            )
-            assert EXPECTED_0007_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0006_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0005_TRIGGERS.issubset(remaining_triggers)
-            assert EXPECTED_0004_TRIGGERS.issubset(remaining_triggers)
-
-        # Re-upgrade 0007 -> 0008 restores column-level UPDATE grants cleanly.
-        command.upgrade(config, "0008_column_level_update_grants")
-        with engine.connect() as conn:
-            assert (
-                conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-                == "0008_column_level_update_grants"
-            )
-            col_rows_reupgraded = conn.execute(
-                text(
-                    "SELECT table_name, column_name "
-                    "FROM information_schema.column_privileges "
-                    "WHERE grantee = 'finguard_bank_runtime' "
-                    "AND table_schema = 'public' "
-                    "AND privilege_type = 'UPDATE'"
-                )
-            ).mappings().all()
-            reupgraded_cols: dict[str, set[str]] = {}
-            for row in col_rows_reupgraded:
-                reupgraded_cols.setdefault(row["table_name"], set()).add(row["column_name"])
-            assert reupgraded_cols == expected_0008_cols
-    finally:
-        engine.dispose()
+        ).mappings().all()
+        reupgraded_cols: dict[str, set[str]] = {}
+        for row in col_rows_reupgraded:
+            reupgraded_cols.setdefault(row["table_name"], set()).add(row["column_name"])
+        assert reupgraded_cols == expected_0008_cols
 
 
 # ---------------------------------------------------------------------------
