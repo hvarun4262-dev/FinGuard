@@ -55,7 +55,7 @@ Duplicate protection preserves existing Stage 2 protections and adds policy veri
    `available_balance_minor = source_account.balance_minor - SUM(active payment_reservations.amount_minor for source_account_id)`
    Evaluated using exact integer `Money` (`INR` paise), requiring `available_balance_minor - payment.amount_minor >= policy_min_account_balance_minor`.
 6. **Interaction with Spend & Velocity Rules:**
-   - **`POL-004` (Spend Limits):** Under the `Account` `FOR UPDATE` lock, rolling-window spend equals `SUM(executed payments in window) + SUM(active payment_reservations in window)` (preventing double-counting executed payments whose reservations are `consumed`, and keeping `reversed` payments counted to block churn).
+   - **`POL-004` (Spend Limits):** Under the `Account` `FOR UPDATE` lock, rolling-window spend over `[window_start, window_end]` equals `SUM(executed and reversed payments with executed_at in [window_start, window_end]) + SUM(active payment_reservations with created_at <= window_end)`. Settled payments (`executed` and `reversed`, using original `executed_at`) are bounded by `[window_start, window_end]` so reversals do not shrink historical gross spend, whereas every `active` reservation created on or before `window_end`—even if created before `window_start`—counts in full because it represents ongoing committed spend exposure until `released` or `consumed` (excluding `released` and `consumed` reservations prevents double-counting).
    - **`POL-006` (Velocity):** Under the `Account` `FOR UPDATE` lock, counts `Payment` rows for `source_account_id` in `('pending_review', 'gateway_approved', 'approved', 'executed')` within the rolling UTC window.
 
 ### 6. Transaction Consistency & Failure Behavior

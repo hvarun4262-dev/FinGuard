@@ -25,6 +25,7 @@ APPROVED_DOMAIN_INSERT_TABLES: frozenset[str] = frozenset(
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_reservations",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -51,6 +52,7 @@ APPROVED_MUTABLE_UPDATE_COLUMNS: Mapping[str, frozenset[str]] = MappingProxyType
                 "reversed_at",
             }
         ),
+        "payment_reservations": frozenset({"status", "released_at"}),
     }
 )
 
