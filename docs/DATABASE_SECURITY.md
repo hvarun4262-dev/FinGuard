@@ -1,7 +1,7 @@
 # FinGuard Database Security
 
-> **Project Status:** Stage 1 Database Security Foundation Completed; Stage 2 Schema, Column-Level Grants & Trigger Design Approved ([ADR 0005](adr/0005-append-only-enforcement.md)).  
-> Stage 1 established SQLAlchemy engine/session management, empty Alembic baseline `0001_baseline`, PostgreSQL roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), `infra/db/grants.sql` & `infra/db/default_privileges.sql`, fail-closed runtime startup verification, Docker Compose PostgreSQL setup, and Stage 1 database-security tests. Stage 2 domain tables (`beneficiaries`, `invoices`, `payments`), nullable indexed `audit_events.payment_id`, column-level `UPDATE` hardening, and append-only/deferred double-entry & balance-reconciliation triggers are **approved and pending Stage 2 migration `0002` implementation**.
+> **Project Status:** Stage 1 & Stage 2 Database Security Implemented; Stage 3 Gateway & Reservation Database Security Requirements Specified ([ADR 0005](adr/0005-append-only-enforcement.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md)).  
+> Stage 1 established SQLAlchemy engine/session management, Alembic baseline `0001_baseline`, PostgreSQL roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), `infra/db/grants.sql` & `infra/db/default_privileges.sql`, fail-closed runtime startup verification, Docker Compose PostgreSQL setup, and database-security tests. Stage 2 implemented domain tables (`beneficiaries`, `invoices`, `payments`), nullable indexed `audit_events.payment_id`, column-level `UPDATE` hardening (`grants.sql` + `db_security.py` + migrations through `0008`), append-only/transition/deferred double-entry & balance-reconciliation triggers, and the `0007_audit_hash_chain` PostgreSQL trigger.
 
 ## 1. Purpose
 
@@ -51,7 +51,7 @@ Separating **runtime** privileges from **migration** privileges is a standard ba
 
 All schema migrations live under `services/bank/alembic/` and belong exclusively to the **Bank Service**. The future **Agent Service** must never receive migration credentials or run Alembic commands.
 
-> **Current Migration Status:** Only the empty Stage 1 baseline revision (`0001_baseline`) exists in Alembic. Stage 1 ORM models (`Account`, `Transaction`, `LedgerEntry`, `AuditEvent`) exist in `services/bank/app/models/`, and approved Stage 2 tables, column-level `UPDATE` grants, and database triggers await Stage 2 migration `0002`.
+> **Current Migration Status:** Stage 1 (`0001_baseline`) and Stage 2 migrations (including `0006_ledger_reconciliation`, `0007_audit_hash_chain`, and head `0008`) are implemented under `services/bank/alembic/versions/` alongside `infra/db/grants.sql` and `services/bank/app/db_security.py`. Stage 3 gateway/reservation schema additions require a future reviewed migration after Stage 3 architectural approval.
 
 Once `FINGUARD_BANK_MIGRATION_DATABASE_URL` (pointing to `finguard_migrator`) is configured in your shell and a target PostgreSQL instance is available, run Alembic commands from `services/bank`. Alembic reads `FINGUARD_BANK_MIGRATION_DATABASE_URL` exclusively and never falls back to `FINGUARD_BANK_DATABASE_URL`:
 
@@ -149,3 +149,30 @@ Stage 1/Stage 2 database security decisions resolved in [ADR 0002](adr/0002-agen
 - **Resolved:** PostgreSQL roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`) and local Docker/WSL `.env` separation.
 - **Resolved:** Defense-in-depth append-only and integrity enforcement combining privilege `REVOKE`/column-level `UPDATE` grants (kept aligned across migrations, `grants.sql`, and catalog tests) with PostgreSQL row/statement immutability triggers, mandatory `payments` transition triggers, and commit-time deferred double-entry & `accounts.balance_minor` reconciliation triggers.
 - **Deferred (Stage 5 Agent Service):** Whether the future Agent Service will later require its own separate, isolated persistence (e.g., for LangGraph checkpoints) completely distinct from the Bank Service database.
+
+---
+
+## 11. Stage 3 Gateway & Policy Database Security Requirements
+
+Stage 3 introduces the Deterministic Security Gateway, policy evaluation, decision persistence, and concurrency reservations ([THREAT_MODEL.md](THREAT_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md)). PostgreSQL must enforce the following database security properties without introducing new PostgreSQL login roles or weakening Stage 1/2 least privilege:
+
+1. **Policy Decision Persistence & Immutability:**
+   - Every gateway decision (`ALLOW`, `DENY`, or `REVIEW`) must be recorded atomically with the `Payment` state update (`Payment.gateway_decision_audit_id` referencing `audit_events.id` with `ON DELETE RESTRICT`).
+   - Any dedicated Stage 3 decision table introduced in a future migration (e.g., persisting per-rule verdicts, reason codes, and evidence snapshots) must be **strictly append-only** (`SELECT, INSERT` only for `finguard_bank_runtime`; zero `UPDATE`, `DELETE`, or `TRUNCATE` privileges, reinforced with `BEFORE UPDATE OR DELETE` and `BEFORE TRUNCATE` triggers), matching `ledger_entries` and `audit_events`.
+- **Dedicated `payment_reservations` Table & Concurrency Protection:**
+   - `uq_payments_active_invoice` already guarantees at most one active/executed `Payment` per `invoice_id` at the PostgreSQL index layer (proposed to include `pending_review` once confirmed).
+   - To protect available-balance (`POL-005`), cumulative spend (`POL-004`), and velocity (`POL-006`) checks against concurrent proposals across *different* invoices without Redis or background workers, Stage 3 introduces a dedicated **`payment_reservations`** table (`id`, `payment_id` UNIQUE FK `ON DELETE RESTRICT`, `source_account_id` FK `ON DELETE RESTRICT`, `amount_minor` `BIGINT > 0`, `currency = 'INR'`, `status IN ('active', 'released', 'consumed')`, `created_at`, `released_at`).
+   - Gateway evaluation, reservation insertion, `Payment` status transition, and `AuditEvent` append execute inside **one atomic PostgreSQL transaction** under deterministic `SELECT ... FOR UPDATE` row locking (`Account` in ascending UUID order -> `Invoice` -> `Beneficiary` -> `Payment`).
+   - `payment_reservations` financial terms (`payment_id`, `source_account_id`, `amount_minor`, `currency`, `created_at`) must be immutable after insert (column-level `GRANT UPDATE (status, released_at)` only after revoking table-level `UPDATE`, reinforced by `BEFORE UPDATE` trigger blocking `DELETE`/`TRUNCATE` and illegal status transitions).
+   - Reservations do not autonomously expire in Stage 3; autonomous/TTL expiry depends on Stage 4 approval-expiry workflows (until Stage 4, `operator`/`admin` clear stale reservations via `/cancel`).
+3. **Proposed Stage 3 Schema Extensions (Pending Owner Confirmation) & Startup Privilege Guard Lockstep:**
+   - `infra/db/default_privileges.sql` grants `SELECT, INSERT` automatically to `finguard_bank_runtime` on new tables created by `finguard_migrator`, while `services/bank/app/db_security.py` (`verify_runtime_database_privileges()`) **fails closed at startup** if any table outside `APPROVED_DOMAIN_INSERT_TABLES` grants `INSERT` or any unexpected column grants `UPDATE`.
+   - Consequently, adding `payment_reservations` (and any `beneficiaries.allowlisted_at` column or `pending_review` status extension in `ck_payments_status_valid`, `uq_payments_active_invoice`, and `payments` transition trigger) in a future Stage 3 migration **must** update `APPROVED_DOMAIN_INSERT_TABLES`, `APPROVED_MUTABLE_UPDATE_COLUMNS`, `infra/db/grants.sql`, and `services/bank/tests/db_security/test_roles.py` in lockstep, preserving zero `DELETE`/`TRUNCATE`/`TRIGGER`/`DDL` privileges for `finguard_bank_runtime`.
+   - Note: `beneficiaries.allowlisted_at` (for `POL-003` cooling-off) must be controlled strictly via allowlist updates (`admin`-only) and never overwritten by unrelated beneficiary updates.
+4. **Audit Event Integrity & Single Hash-Chain Reuse:**
+   - Stage 3 **reuses** the Stage 2 `audit_events` table, `AuditService.append_event()`, `compute_audit_event_hash()`, and PostgreSQL trigger `0007_audit_hash_chain` (`pg_advisory_xact_lock`) as the **sole** audit hash chain—no second hash chain may be created.
+   - Policy/context/configuration failures while PostgreSQL is available commit `Payment.status = 'rejected'` and `AuditEvent(outcome='error')` atomically. Conversely, **if the PostgreSQL transaction fails and rolls back**, no durable `AuditEvent` is claimed to exist in DB (sanitized operational logging only).
+   - Stage 3 exposes `GET /api/v1/audit-events/verify` (`audit:read`, `403`-denied to `agent_service`) backed by `AuditService.verify_chain()` to verify continuous sequence and digest integrity.
+5. **Protection Against Direct SQL Bypass:**
+   - Because `finguard_agent` does not exist and `finguard_bank_runtime` holds only column-level `UPDATE` grants, runtime sessions cannot mutate `Payment` financial terms (`invoice_id`, `beneficiary_id`, `source_account_id`, `amount_minor`, `currency`), `Invoice` terms, `Beneficiary` bank coordinates, or `payment_reservations` amounts.
+   - The PostgreSQL `payments` `BEFORE UPDATE` transition trigger independently rejects illegal state jumps (such as `proposed -> executed`, `pending_review -> approved` skipping `gateway_approved`, or transitioning to `pending_review`/`gateway_approved` without `gateway_decision_audit_id IS NOT NULL`), ensuring even a buggy Bank Service code path cannot bypass the Security Gateway at the database layer.

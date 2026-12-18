@@ -1,8 +1,8 @@
 # FinGuard Authorization Model
 
-> **Document Status:** Stage 2 Approved Design Specification (Decisions 1–8 Approved)  
-> **Scope:** Principal categories, identity and authentication separation, least-privilege permissions, complete Bank Service API permission matrix, restricted/denied operations, and automated route-to-permission verification.  
-> **Related Documents:** [ADR 0001](adr/0001-two-service-trust-boundary.md), [ADR 0002](adr/0002-agent-has-no-bank-db-credentials.md), [ADR 0006](adr/0006-principal-authorization.md), [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md).
+> **Document Status:** Stage 2 Approved Design Specification (Decisions 1–8 Approved); Updated for Stage 3 Security Gateway Specification  
+> **Scope:** Principal categories, identity and authentication separation, least-privilege permissions, complete Bank Service API permission matrix, Stage 3 deterministic payment policy evaluation boundaries, restricted/denied operations, and automated route-to-permission verification.  
+> **Related Documents:** [ADR 0001](adr/0001-two-service-trust-boundary.md), [ADR 0002](adr/0002-agent-has-no-bank-db-credentials.md), [ADR 0006](adr/0006-principal-authorization.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md), [THREAT_MODEL.md](THREAT_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md).
 
 ---
 
@@ -15,11 +15,13 @@ FinGuard strictly separates four security layers so no single misconfiguration o
 | **1. Authentication** | *Is the caller holding a valid, verified credential?* | Bank Service HTTP auth dependency (opaque `Bearer` token SHA-256 verifier) | `401 Unauthorized` + `AuditEvent(outcome='denied')` |
 | **2. Principal Identification** | *Which verified `(principal_type, principal_id)` does this credential represent?* | Server-side SHA-256 digest lookup mapped to principal record (never self-asserted `X-Role` headers or request fields) | Populates request `Principal` context and `AuditEvent.actor_*` |
 | **3. Route Authorization (RBAC / Permission Matrix)** | *Is this principal category permitted to invoke this Bank Service endpoint?* | FastAPI route dependency checking explicit `Permission` grants (Stage 2) | `403 Forbidden` + `AuditEvent(outcome='denied')` |
-| **4. Financial Policy & Approval Decisions** | *Does this specific payment payload obey invoice binding, beneficiary allowlists, limits, and hold a valid cryptographic human approval?* | Stage 3 Deterministic Security Gateway & Stage 4 Cryptographic Approval Verifier | `Payment` -> `rejected` (or `403`/`422`) + `AuditEvent(outcome='denied')` |
+| **4a. Deterministic Payment Policy Evaluation** | *Does this specific payment proposal satisfy invoice binding, beneficiary allowlist/cooling-off, spend limits, minimum balance, velocity, and duplicate checks?* | **Stage 3 Deterministic Security Gateway** (non-AI, fail-closed internal Bank Service component) | `Payment` -> `rejected` (with `AuditEvent(outcome='denied')` for policy denials or `AuditEvent(outcome='error')` for internal failures; or sanitized HTTP error + rollback with no claimed DB audit if DB transaction fails) |
+| **4b. Human Approval & Execution Verification** | *Does this gateway-approved payment hold a valid, unexpired, payload-bound human `approver` signature (`approver_id != proposed_by_id`), and do Stage 3 invariants still hold at commit?* | **Stage 4 Cryptographic Approval Verifier & Execution Engine** | `Payment` stays unexecuted (`rejected` / `failed` / `403`/`409`) + `AuditEvent(outcome='denied'/'error')` |
 
 **Why this separation is mandatory:**
-- An authenticated `agent_service` is authorized at Layer 3 to **propose** a payment (`POST /api/v1/payments`), yet Layer 4 (Stage 3 Gateway) still blocks it if the proposed payee or amount disagrees with the authoritative invoice.
-- Conversely, Layer 3 **blocks `agent_service` completely (`403 Forbidden`)** from ever calling beneficiary-mutation, approval, execution, or reversal endpoints—even before Layer 4 runs.
+- An authenticated `agent_service` is authorized at Layer 3 to **propose** a payment (`POST /api/v1/payments`), yet Layer 4a (Stage 3 Gateway) still blocks it if the proposed payee, amount, beneficiary allowlist, or limits fail deterministic checks.
+- Passing Layer 4a (`gateway_approved`) is **necessary but not sufficient** for moving funds: Layer 4b (Stage 4) independently requires a human `approver` cryptographic signature (`approver_id != proposed_by_id`) and re-verifies Stage 3 invariants atomically before any `Transaction` or `LedgerEntry` is created.
+- Conversely, Layer 3 **blocks `agent_service` completely (`403 Forbidden`)** from ever calling beneficiary-mutation, approval, execution, reversal, ledger, or audit-verification endpoints—even before Layer 4a or 4b runs.
 
 ---
 
@@ -110,7 +112,7 @@ Each capability maps to a single, explicit `Permission` string:
 | **Payments** | `GET /api/v1/payments` | `payments:read` | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **Stage 2** |
 | **Payments** | `GET /api/v1/payments/{payment_id}` | `payments:read` | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **ALLOW** | **Stage 2** |
 | **Payments** | `POST /api/v1/payments` *(creates `proposed` only in Stage 2; evaluates gateway in Stage 3)* | `payments:propose` | **ALLOW** | **ALLOW** | **DENY (403)** | **DENY (403)** | **DENY (403)** | **Stage 2** |
-| **Payments** | `POST /api/v1/payments/{payment_id}/cancel` *(Stage 2: `proposed` only; Stage 3/4 pre-exec states later)* | `payments:cancel` | **DENY (403)** | **ALLOW** | **DENY (403)** | **ALLOW** | **DENY (403)** | **Stage 2** (`proposed`); **Stage 3/4** (later states) |
+| **Payments** | `POST /api/v1/payments/{payment_id}/cancel` *(Stage 2: `proposed` only; Stage 3/4 pre-exec states later)* | `payments:cancel` | **DENY (403)** | **ALLOW** | **DENY (403)** | **ALLOW** | **DENY (403)** | **Stage 2** (`proposed`); **Stage 3/4** (`pending_review` / `gateway_approved` / `approved`) |
 | **Payments** | `POST /api/v1/payments/{payment_id}/approve` | `payments:approve` | **DENY (403)** | **DENY (403)** | **ALLOW** *(+SoD)* | **DENY (403)** | **DENY (403)** | **Stage 4** |
 | **Payments** | `POST /api/v1/payments/{payment_id}/reject` | `payments:approve` | **DENY (403)** | **DENY (403)** | **ALLOW** | **DENY (403)** | **DENY (403)** | **Stage 4** |
 | **Payments** | `POST /api/v1/payments/{payment_id}/execute` | `payments:execute` | **DENY (403)** | **ALLOW** | **DENY (403)** | **ALLOW** | **DENY (403)** | **Stage 4** |
@@ -168,4 +170,27 @@ To make missing authorization checks structurally detectable in CI:
 These items correspond to explicitly **Approved** Decisions **6** and **7** in [LEDGER_DESIGN.md](LEDGER_DESIGN.md) Section 10:
 
 1. **Stage 2 Opaque Bearer Credentials (Approved Decision 6):** Environment-configured high-entropy opaque bearer tokens generated with `secrets.token_urlsafe` (>= 32 random bytes), verified solely via stored SHA-256 digests and `hmac.compare_digest`, supporting multiple valid digests per principal for rotation, requiring unique tokens per principal, deriving permissions strictly server-side from the matched principal, never logging `Authorization` headers (enforced with automated redaction tests), and adding zero JWT dependencies.
-2. **Permission Boundaries (`admin` Setup & `agent_service` Read Restrictions — Approved Decision 7):** `POST`/`PATCH` on `beneficiaries` and `invoices` remain restricted strictly to `admin`, `GET /api/v1/ledger-entries` and `GET /api/v1/audit-events` (`GET /api/v1/audit-events/verify`) remain denied (`403 Forbidden`) to `agent_service`, and the Stage 3 Deterministic Security Gateway remains sole authority for financial authorization.
+2. **Permission Boundaries (`admin` Setup & `agent_service` Read Restrictions — Approved Decision 7):** `POST`/`PATCH` on `beneficiaries` and `invoices` remain restricted strictly to `admin`, `GET /api/v1/ledger-entries` and `GET /api/v1/audit-events` (`GET /api/v1/audit-events/verify`) remain denied (`403 Forbidden`) to `agent_service`, and the Stage 3 Deterministic Security Gateway remains sole authority for financial policy evaluation.
+
+---
+
+## 9. Stage 3 Security Gateway & Fail-Closed Authority Boundaries
+
+To align Stage 2 RBAC with Stage 3 policy evaluation ([THREAT_MODEL.md](THREAT_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md)):
+
+1. **API Authorization vs. Payment Authorization:**
+   - **API authorization (Layer 3)** answers *who* may call an endpoint (`401` on invalid credentials, `403` on missing `Permission`).
+   - **Payment authorization (Layer 4a + 4b)** answers *whether a specific payment proposal may advance* toward execution. Holding `payments:propose` never grants payment authorization; every proposal must pass deterministic Stage 3 Gateway policy evaluation (`proposed -> gateway_approved | pending_review | rejected`), any required human review clearance (`pending_review -> gateway_approved`), and Stage 4 human cryptographic approval (`gateway_approved -> approved`) before execution.
+2. **AI Agent Authority Boundaries:**
+   - `agent_service` may only read permitted operational entities (`accounts`, minimized `beneficiaries`, `invoices`, `payments`, `transactions`) and submit `proposed` payments (`POST /api/v1/payments`).
+   - `agent_service` cannot invoke, skip, configure, or override the Security Gateway, cannot clear or reject a `pending_review` payment, cannot cancel any payment, cannot supply policy thresholds in request payloads (policy config is static server-side `Settings`), cannot view audit logs or `GET /api/v1/audit-events/verify`, and cannot transition a payment beyond `proposed` via any API route.
+   - Any Stage 3 routes exposed by the Bank Service (including `GET /api/v1/audit-events/verify` and any future review-resolution or decision routes) must declare explicit `require_permission(...)` dependencies and appear in the automated `ROUTE_PERMISSION_MATRIX` introspection suite.
+3. **Security Gateway Responsibility & Fail-Closed Behavior:**
+   - The Security Gateway is an internal, deterministic, non-AI Bank Service component (`ActorContext.system(actor_id="bank-gateway")` for gateway decision audit events). Neither an LLM nor Policy RAG may authorize or overrule gateway outcomes.
+   - The Gateway loads live authoritative `Payment`, `Invoice`, `Beneficiary`, and `Account` records inside a locked PostgreSQL transaction (`SELECT ... FOR UPDATE`), coordinates capacity reservations (`payment_reservations`), evaluates all required policies (`POL-001`–`POL-007`), and applies strict precedence (`DENY` > `REVIEW` > `ALLOW`).
+   - Missing policy results, policy exceptions, unknown rule IDs, incomplete/stale context, or invalid/missing configuration **fail closed** (`proposed -> rejected` with `AuditEvent(outcome='error')` and zero reservation when DB is available); database transaction failures roll back atomically without claiming durable DB audit persistence and log sanitized operational errors only.
+4. **Relationship Between Policy Evaluation and Payment Execution:**
+   - Stage 3 Gateway clearance (`gateway_approved` or `pending_review`) creates no `Transaction` or `LedgerEntry`. `pending_review` cannot enter Stage 4 approval or execution until cleared to `gateway_approved` by an authorized human controller (`reviewer_id != proposed_by_id`, exact role `approver` vs. `admin` awaiting owner confirmation).
+   - In Stage 4, the Bank Service execution engine will independently re-verify Stage 3 deterministic invariants alongside Stage 4 cryptographic approval binding and separation of duties (`approver_id != proposed_by_id`) inside Transaction 1 before posting ledger entries and marking the reservation `consumed`.
+5. **Independent PostgreSQL Enforcement:**
+   - PostgreSQL enforces authorization boundaries independently of Python service code: `finguard_bank_runtime` lacks table-wide `UPDATE`, `DELETE`, `TRUNCATE`, `TRIGGER`, and DDL privileges; column-level `GRANT UPDATE` restricts mutable columns; `uq_payments_active_invoice` blocks concurrent active payments per invoice (covering `pending_review` once confirmed); `payments` `BEFORE UPDATE` triggers enforce valid state transitions and require `gateway_decision_audit_id` for `pending_review` and `gateway_approved`; and `audit_events` row/statement/hash-chain triggers (`0007_audit_hash_chain`) prevent tampering with recorded gateway decisions.
