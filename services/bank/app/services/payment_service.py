@@ -31,6 +31,7 @@ _CANCEL_ACTORS: frozenset[PrincipalType] = frozenset(
 )
 _ACTIVE_PAYMENT_STATUSES: tuple[str, ...] = (
     PaymentStatus.PROPOSED.value,
+    PaymentStatus.PENDING_REVIEW.value,
     PaymentStatus.GATEWAY_APPROVED.value,
     PaymentStatus.APPROVED.value,
     PaymentStatus.EXECUTED.value,

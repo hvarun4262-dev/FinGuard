@@ -46,7 +46,11 @@ def map_sqlalchemy_error(
     raise_msg = _extract_pg_raise_message(exc)
     if raise_msg is not None:
         lower_msg = raise_msg.lower()
-        if "payment status transition" in lower_msg or "terminal state" in lower_msg:
+        if (
+            "payment status transition" in lower_msg
+            or "reservation status transition" in lower_msg
+            or "terminal state" in lower_msg
+        ):
             return InvalidStateTransitionError(raise_msg)
         if "audit hash-chain" in lower_msg or 'table "audit_events"' in lower_msg:
             return AuditIntegrityError(raise_msg)
