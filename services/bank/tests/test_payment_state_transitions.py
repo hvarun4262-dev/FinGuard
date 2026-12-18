@@ -35,7 +35,19 @@ MIGRATION_0005_PATH = (
     / "0005_payment_state_transitions.py"
 )
 
-ALL_PAYMENT_STATUSES: frozenset[str] = frozenset(status.value for status in PaymentStatus)
+# Stage 2 (revision 0005) enforces the 8 pre-pending_review payment statuses.
+ALL_PAYMENT_STATUSES: frozenset[str] = frozenset(
+    {
+        PaymentStatus.PROPOSED.value,
+        PaymentStatus.GATEWAY_APPROVED.value,
+        PaymentStatus.APPROVED.value,
+        PaymentStatus.EXECUTED.value,
+        PaymentStatus.REJECTED.value,
+        PaymentStatus.FAILED.value,
+        PaymentStatus.CANCELLED.value,
+        PaymentStatus.REVERSED.value,
+    }
+)
 TERMINAL_PAYMENT_STATUSES: frozenset[str] = frozenset(
     {
         PaymentStatus.REJECTED.value,
@@ -99,7 +111,10 @@ def test_alembic_0005_revision_chain_and_length() -> None:
 
 
 def test_payment_state_machine_matrix_completeness() -> None:
-    """Confirm the documented 8-state transition matrix partitions all 56 pairs."""
+    """Confirm the documented Stage 2 8-state matrix and Stage 3 pending_review extension."""
+    assert frozenset(status.value for status in PaymentStatus) == (
+        ALL_PAYMENT_STATUSES | {PaymentStatus.PENDING_REVIEW.value}
+    )
     assert ALL_PAYMENT_STATUSES == {
         "proposed",
         "gateway_approved",

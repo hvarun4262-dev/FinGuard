@@ -1595,17 +1595,19 @@ def test_postgres_6b4_concurrent_audit_inserts_serialized_safely(
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
-    migrated_section_6b_postgres: IsolatedPostgresTestUrls,
+    pg_harness: PostgresDbTestHarness,
 ) -> None:
     """Verify 6B.1 append-only and 6B.2 payment state-machine hold alongside 6B.3 & 6B.4."""
-    assert migrated_section_6b_postgres.runtime_url is not None
-    assert migrated_section_6b_postgres.migrator_url is not None
+    pg_harness.ensure_revision("0008_column_level_update_grants")
+    urls = pg_harness.all_urls
+    assert urls.runtime_url is not None
+    assert urls.migrator_url is not None
 
     runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_section_6b_postgres.runtime_url))
+        Settings(database_url=SecretStr(urls.runtime_url))
     )
     migrator_engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_section_6b_postgres.migrator_url))
+        Settings(database_url=SecretStr(urls.migrator_url))
     )
     runtime_session_factory = create_session_factory(runtime_engine)
     migrator_session_factory = create_session_factory(migrator_engine)
@@ -1632,25 +1634,33 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
                 amount_minor=200_000,
                 initiated_by="system_seed",
             )
-            beneficiary = Beneficiary(
-                beneficiary_code="BEN-REG6B",
-                legal_name="Regression Vendor Pvt Ltd",
-                display_name="Regression Vendor",
-                bank_name="Simulated National Bank",
-                bank_account_number="5010REG6B00001",
-                routing_code="SBIN0REG6B1",
-                currency="INR",
-                status=BeneficiaryStatus.ACTIVE.value,
-                is_allowlisted=True,
-                created_by="admin-root",
+            # Insert using 0007-era columns (pre-0010 allowlisted_at).
+            now = utc_now()
+            beneficiary_id = uuid.uuid4()
+            session.execute(
+                text(
+                    "INSERT INTO public.beneficiaries ("
+                    "id, beneficiary_code, legal_name, display_name, bank_name, "
+                    "bank_account_number, routing_code, currency, status, is_allowlisted, "
+                    "created_by, created_at, updated_at"
+                    ") VALUES ("
+                    ":id, 'BEN-REG6B', 'Regression Vendor Pvt Ltd', 'Regression Vendor', "
+                    "'Simulated National Bank', '5010REG6B00001', 'SBIN0REG6B1', "
+                    "'INR', :status, true, 'admin-root', :now_ts, :now_ts"
+                    ")"
+                ),
+                {
+                    "id": beneficiary_id,
+                    "status": BeneficiaryStatus.ACTIVE.value,
+                    "now_ts": now,
+                },
             )
-            session.add(beneficiary)
             session.flush()
 
-            today = utc_now().date()
+            today = now.date()
             invoice = Invoice(
                 invoice_number="INV-REG6B",
-                beneficiary_id=beneficiary.id,
+                beneficiary_id=beneficiary_id,
                 amount_minor=75_000,
                 currency="INR",
                 issued_date=today,
@@ -1666,7 +1676,7 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
                 payment_reference="PAY-REG6B",
                 idempotency_key="IDEM-PAY-REG6B",
                 invoice_id=invoice.id,
-                beneficiary_id=beneficiary.id,
+                beneficiary_id=beneficiary_id,
                 source_account_id=operating.id,
                 amount_minor=75_000,
                 currency="INR",

@@ -7,19 +7,147 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
+import psycopg
 from pydantic import SecretStr
 import pytest
-from sqlalchemy import Engine, text
+from sqlalchemy import Connection, Engine, text
 
 from app.config import Settings
 from app.db import create_db_engine
 from app.main import create_app
 from tests.postgres_guard import (
+    DEDICATED_TEST_DATABASE_NAME,
     IsolatedPostgresTestUrls,
+    UnsafeTestDatabaseError,
     resolve_test_postgres_urls,
 )
 
+REPO_ROOT = Path(__file__).resolve().parents[3]
+INFRA_DB_DIR = REPO_ROOT / "infra" / "db"
+GRANTS_SQL_PATH = INFRA_DB_DIR / "grants.sql"
+DEFAULT_PRIVILEGES_SQL_PATH = INFRA_DB_DIR / "default_privileges.sql"
 ALEMBIC_INI_PATH = Path(__file__).resolve().parents[1] / "alembic.ini"
+
+_RESET_PUBLIC_SCHEMA_SQL = """
+DO $$
+DECLARE
+    rec record;
+BEGIN
+    -- 1. Drop non-extension views and materialized views in schema public.
+    FOR rec IN
+        SELECT c.relname, c.relkind
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('v', 'm')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                AND d.objid = c.oid
+                AND d.deptype = 'e'
+          )
+    LOOP
+        IF rec.relkind = 'm' THEN
+            EXECUTE format('DROP MATERIALIZED VIEW IF EXISTS public.%I CASCADE', rec.relname);
+        ELSE
+            EXECUTE format('DROP VIEW IF EXISTS public.%I CASCADE', rec.relname);
+        END IF;
+    END LOOP;
+
+    -- 2. Drop non-extension tables (including partitioned tables) in schema public.
+    FOR rec IN
+        SELECT c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind IN ('r', 'p')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                AND d.objid = c.oid
+                AND d.deptype = 'e'
+          )
+    LOOP
+        EXECUTE format('DROP TABLE IF EXISTS public.%I CASCADE', rec.relname);
+    END LOOP;
+
+    -- 3. Drop any remaining non-extension sequences in schema public.
+    FOR rec IN
+        SELECT c.relname
+        FROM pg_catalog.pg_class AS c
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relkind = 'S'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_catalog.pg_class'::regclass
+                AND d.objid = c.oid
+                AND d.deptype = 'e'
+          )
+    LOOP
+        EXECUTE format('DROP SEQUENCE IF EXISTS public.%I CASCADE', rec.relname);
+    END LOOP;
+
+    -- 4. Drop non-extension routines (functions, aggregates, procedures) in schema public.
+    FOR rec IN
+        SELECT p.proname, p.prokind, pg_catalog.pg_get_function_identity_arguments(p.oid) AS args
+        FROM pg_catalog.pg_proc AS p
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
+        WHERE n.nspname = 'public'
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_catalog.pg_proc'::regclass
+                AND d.objid = p.oid
+                AND d.deptype = 'e'
+          )
+    LOOP
+        IF rec.prokind = 'p' THEN
+            EXECUTE format('DROP PROCEDURE IF EXISTS public.%I(%s) CASCADE', rec.proname, rec.args);
+        ELSIF rec.prokind = 'a' THEN
+            EXECUTE format('DROP AGGREGATE IF EXISTS public.%I(%s) CASCADE', rec.proname, rec.args);
+        ELSE
+            EXECUTE format('DROP FUNCTION IF EXISTS public.%I(%s) CASCADE', rec.proname, rec.args);
+        END IF;
+    END LOOP;
+
+    -- 5. Drop any remaining standalone non-extension types/domains in schema public.
+    FOR rec IN
+        SELECT t.typname
+        FROM pg_catalog.pg_type AS t
+        JOIN pg_catalog.pg_namespace AS n ON n.oid = t.typnamespace
+        WHERE n.nspname = 'public'
+          AND t.typtype IN ('c', 'd', 'e', 'r')
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_catalog.pg_depend AS d
+              WHERE d.classid = 'pg_catalog.pg_type'::regclass
+                AND d.objid = t.oid
+                AND d.deptype = 'e'
+          )
+    LOOP
+        EXECUTE format('DROP TYPE IF EXISTS public.%I CASCADE', rec.typname);
+    END LOOP;
+END
+$$;
+"""
+
+
+def _exec_postgres_script(conn: Connection, script: str) -> None:
+    """Execute a raw PostgreSQL script without Psycopg % placeholder parsing.
+
+    ``conn`` is a ``sqlalchemy.engine.Connection``; its ``.connection``
+    property returns the ``PoolProxiedConnection``, whose documented
+    ``.driver_connection`` attribute is the underlying ``psycopg.Connection``.
+    ``psycopg.RawCursor`` is required because ``conn.exec_driver_sql()`` uses
+    Psycopg 3's default cursor, which rejects PostgreSQL ``format('%I', ...)``
+    identifiers as invalid ``%I`` placeholders even when no parameters are passed.
+    """
+    driver_conn = conn.connection.driver_connection
+    if driver_conn is None:
+        raise RuntimeError(
+            "PostgreSQL driver connection is unavailable for script execution."
+        )
+    with psycopg.RawCursor(driver_conn) as cursor:
+        cursor.execute(script)
 
 
 class PostgresDbTestHarness:
@@ -171,19 +299,67 @@ class PostgresDbTestHarness:
             command.downgrade(config, revision)
         self._schema_touched = True
 
+    def reset_test_database(self) -> None:
+        """Destructively reset ``finguard_bank_test`` public schema via admin role.
+
+        Separate from Alembic ``downgrade()`` so committed test data (such as
+        Stage 3C ``pending_review`` payments or append-only rows) can be cleared
+        cleanly without weakening migration constraints. Preserves extensions
+        (including ``plpgsql``), database/schema ownership, and least-privilege
+        grants by reapplying ``infra/db/grants.sql`` and
+        ``infra/db/default_privileges.sql`` inside one atomic transaction.
+        """
+        urls = resolve_test_postgres_urls(
+            require_admin=True,
+            require_migrator=True,
+            require_runtime=True,
+        )
+        assert urls.admin_url is not None
+        assert urls.migrator_url is not None
+        assert urls.runtime_url is not None
+        self._admin_url = urls.admin_url
+        self._migrator_url = urls.migrator_url
+        self._runtime_url = urls.runtime_url
+
+        if not GRANTS_SQL_PATH.is_file():
+            raise RuntimeError(f"Required SQL script not found: {GRANTS_SQL_PATH}")
+        if not DEFAULT_PRIVILEGES_SQL_PATH.is_file():
+            raise RuntimeError(
+                f"Required SQL script not found: {DEFAULT_PRIVILEGES_SQL_PATH}"
+            )
+
+        grants_sql = GRANTS_SQL_PATH.read_text(encoding="utf-8")
+        default_privileges_sql = DEFAULT_PRIVILEGES_SQL_PATH.read_text(encoding="utf-8")
+
+        self.dispose_engines(include_migrator=True)
+        try:
+            with self.admin_engine.begin() as conn:
+                current_db = conn.execute(text("SELECT current_database()")).scalar_one()
+                if current_db != DEDICATED_TEST_DATABASE_NAME:
+                    raise UnsafeTestDatabaseError(
+                        "Refusing to reset PostgreSQL database: connected database "
+                        f"'{current_db}' is not '{DEDICATED_TEST_DATABASE_NAME}'."
+                    )
+
+                _exec_postgres_script(conn, _RESET_PUBLIC_SCHEMA_SQL)
+                _exec_postgres_script(conn, grants_sql)
+                _exec_postgres_script(conn, default_privileges_sql)
+            self._schema_touched = False
+        finally:
+            self.dispose_engines(include_migrator=True)
+
     def prepare_clean_base(self) -> None:
-        """Ensure ``finguard_bank_test`` is cleanly at ``base`` before or after migration tests."""
-        if self.current_revision() is not None:
-            self.downgrade("base")
+        """Ensure ``finguard_bank_test`` is cleanly empty before or after tests."""
+        self.reset_test_database()
 
     def ensure_revision(self, target: str) -> None:
         """Ensure ``finguard_bank_test`` is migrated to ``target``, reusing if already there.
 
         When the database is already at the exact target revision, no Alembic
         operations are executed. When it is at a different non-base revision
-        (for example ``0005`` before a ``head`` test), it resets through
-        ``base`` first so test data from an earlier revision never leaks across
-        revision families.
+        (for example ``0005`` before a ``head`` test, or ``0011`` before a
+        ``0005`` test), it resets the disposable test schema first so test data
+        from an earlier revision never leaks or blocks downgrade constraints.
         """
         resolved_target = (
             self.resolve_head_revision() if target == "head" else target
@@ -192,7 +368,7 @@ class PostgresDbTestHarness:
         if current == resolved_target:
             return
         if current is not None:
-            self.downgrade("base")
+            self.reset_test_database()
         self.upgrade(resolved_target)
 
     def ensure_clean_head(self) -> None:
@@ -209,13 +385,14 @@ class PostgresDbTestHarness:
                         "OR EXISTS (SELECT 1 FROM public.transactions) "
                         "OR EXISTS (SELECT 1 FROM public.ledger_entries) "
                         "OR EXISTS (SELECT 1 FROM public.payments) "
+                        "OR EXISTS (SELECT 1 FROM public.payment_reservations) "
                         "OR EXISTS (SELECT 1 FROM public.audit_events)"
                     )
                 ).scalar_one()
             if not has_rows:
                 return
         if current is not None:
-            self.downgrade("base")
+            self.reset_test_database()
         self.upgrade(head_rev)
 
     def teardown(self) -> None:
