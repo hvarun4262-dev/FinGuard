@@ -76,6 +76,7 @@ class BeneficiaryService:
             )
 
         now = clock.utc_now()
+        allowlisted_at = now if data.is_allowlisted else None
         beneficiary = Beneficiary(
             beneficiary_code=data.beneficiary_code,
             legal_name=data.legal_name,
@@ -86,6 +87,7 @@ class BeneficiaryService:
             currency=data.currency,
             status=BeneficiaryStatus.ACTIVE.value,
             is_allowlisted=data.is_allowlisted,
+            allowlisted_at=allowlisted_at,
             created_by=actor.actor_id,
             created_at=now,
             updated_at=now,
@@ -111,6 +113,7 @@ class BeneficiaryService:
                     "currency": beneficiary.currency,
                     "status": beneficiary.status,
                     "is_allowlisted": beneficiary.is_allowlisted,
+                    "allowlisted_at": beneficiary.allowlisted_at,
                 },
             ),
         )
@@ -201,9 +204,16 @@ class BeneficiaryService:
                 f"Beneficiary is already in status {old_status!r} with identical allowlist state."
             )
 
+        now = clock.utc_now()
+        old_allowlisted_at = beneficiary.allowlisted_at
         beneficiary.status = target_status
         beneficiary.is_allowlisted = target_allowlisted
-        beneficiary.updated_at = clock.utc_now()
+        if not old_allowlisted and target_allowlisted:
+            beneficiary.allowlisted_at = now
+        elif old_allowlisted and not target_allowlisted:
+            beneficiary.allowlisted_at = None
+        # Keep allowlisted_at unchanged when is_allowlisted stays True or stays False.
+        beneficiary.updated_at = now
         flush_session(
             session,
             validation_message="Beneficiary update violates domain constraints.",
@@ -224,6 +234,8 @@ class BeneficiaryService:
                     "to_status": target_status,
                     "from_is_allowlisted": old_allowlisted,
                     "to_is_allowlisted": target_allowlisted,
+                    "from_allowlisted_at": old_allowlisted_at,
+                    "to_allowlisted_at": beneficiary.allowlisted_at,
                 },
             ),
         )
