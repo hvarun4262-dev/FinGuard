@@ -73,7 +73,18 @@ EXPECTED_6B1_FUNCTIONS = {
     "fn_audit_events_append_only",
 }
 
-ALL_STATUSES: tuple[str, ...] = tuple(status.value for status in PaymentStatus)
+# Stage 2 (revision 0005) enforces the 8 pre-pending_review payment statuses.
+# Stage 3's pending_review lifecycle is verified separately at head (0011).
+ALL_STATUSES: tuple[str, ...] = (
+    PaymentStatus.PROPOSED.value,
+    PaymentStatus.GATEWAY_APPROVED.value,
+    PaymentStatus.APPROVED.value,
+    PaymentStatus.EXECUTED.value,
+    PaymentStatus.REJECTED.value,
+    PaymentStatus.FAILED.value,
+    PaymentStatus.CANCELLED.value,
+    PaymentStatus.REVERSED.value,
+)
 TERMINAL_STATUSES: frozenset[str] = frozenset(
     {
         PaymentStatus.REJECTED.value,

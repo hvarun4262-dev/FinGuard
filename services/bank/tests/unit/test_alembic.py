@@ -63,8 +63,9 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     col_grants_rev = scripts.get_revision("0008_column_level_update_grants")
     hardening_rev = scripts.get_revision("0009_stage2_security_hardening")
     allowlisted_rev = scripts.get_revision("0010_beneficiary_allowlisted_at")
+    stage3c_rev = scripts.get_revision("0011_payment_reservations")
 
-    assert heads == ["0010_beneficiary_allowlisted_at"]
+    assert heads == ["0011_payment_reservations"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
@@ -85,9 +86,12 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     assert hardening_rev.down_revision == "0008_column_level_update_grants"
     assert allowlisted_rev is not None
     assert allowlisted_rev.down_revision == "0009_stage2_security_hardening"
+    assert stage3c_rev is not None
+    assert stage3c_rev.down_revision == "0010_beneficiary_allowlisted_at"
 
     walked = [rev.revision for rev in scripts.walk_revisions("base", "heads")]
     assert walked == [
+        "0011_payment_reservations",
         "0010_beneficiary_allowlisted_at",
         "0009_stage2_security_hardening",
         "0008_column_level_update_grants",
@@ -104,6 +108,7 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_reservations",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -158,6 +163,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0008_column_level_update_grants" in sql_output
     assert "0009_stage2_security_hardening" in sql_output
     assert "0010_beneficiary_allowlisted_at" in sql_output
+    assert "0011_payment_reservations" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -166,6 +172,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
         "CREATE TABLE ledger_entries",
         "CREATE TABLE audit_events",
         "CREATE TABLE payments",
+        "CREATE TABLE payment_reservations",
     ):
         assert table_name in sql_output
     assert "opening_balance" in sql_output
@@ -208,6 +215,21 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "enforce_beneficiary_update_lifecycle" in sql_output
     assert "trg_beneficiaries_update_lifecycle" in sql_output
     assert "GRANT UPDATE (status, is_allowlisted, allowlisted_at, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in sql_output
+    assert "pending_review" in sql_output
+    assert "ix_payments_spend_accounting" in sql_output
+    assert "ck_payment_reservations_released_at_consistency" in sql_output
+    assert "ix_payment_reservations_source_account_status_created" in sql_output
+    assert "ix_payment_reservations_status" in sql_output
+    assert "fn_payment_reservations_enforce_insert" in sql_output
+    assert "trg_payment_reservations_enforce_insert" in sql_output
+    assert "fn_payment_reservations_enforce_lifecycle" in sql_output
+    assert "trg_payment_reservations_enforce_lifecycle" in sql_output
+    assert "fn_payment_reservations_block_truncate" in sql_output
+    assert "trg_payment_reservations_block_truncate" in sql_output
+    assert "fn_validate_payment_reservation_consistency" in sql_output
+    assert "trg_payments_reconcile_reservation" in sql_output
+    assert "trg_payment_reservations_reconcile_payment" in sql_output
+    assert "GRANT UPDATE (status, released_at) ON TABLE public.payment_reservations TO finguard_bank_runtime" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -357,7 +379,7 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    command.upgrade(config, "head")
+    command.upgrade(config, "0010_beneficiary_allowlisted_at")
     command.current(config)
     assert "0010_beneficiary_allowlisted_at" in output.getvalue()
 
@@ -381,7 +403,62 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 5: Downgrade 0010 -> 0009 -> ... -> 0002 preserves tables and drops 0010/0003 additions.
+    # Step 4b: Upgrade to head (0011_payment_reservations) and inspect new schema.
+    command.upgrade(config, "head")
+    command.current(config)
+    assert "0011_payment_reservations" in output.getvalue()
+
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0011_payment_reservations"
+
+        inspector = inspect(verify_engine)
+        assert "payment_reservations" in set(inspector.get_table_names())
+        res_cols = {col["name"] for col in inspector.get_columns("payment_reservations")}
+        assert res_cols == {
+            "id",
+            "payment_id",
+            "source_account_id",
+            "amount_minor",
+            "currency",
+            "status",
+            "created_at",
+            "released_at",
+        }
+        res_indexes = {idx["name"] for idx in inspector.get_indexes("payment_reservations")}
+        assert "ix_payment_reservations_source_account_status_created" in res_indexes
+        assert "ix_payment_reservations_status" in res_indexes
+        payment_indexes_0011 = {idx["name"] for idx in inspector.get_indexes("payments")}
+        assert "ix_payments_spend_accounting" in payment_indexes_0011
+        assert "uq_payments_active_invoice" in payment_indexes_0011
+    finally:
+        verify_engine.dispose()
+
+    # Step 5: Downgrade 0011 -> 0010 -> 0009 -> ... -> 0002 preserves data and drops 0011/0010/0003 additions.
+    command.downgrade(config, "0010_beneficiary_allowlisted_at")
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            rows = conn.execute(
+                text("SELECT beneficiary_code FROM beneficiaries ORDER BY beneficiary_code")
+            ).all()
+        assert revision == "0010_beneficiary_allowlisted_at"
+        assert [r[0] for r in rows] == ["BEN-BACKFILL-1", "BEN-BACKFILL-2"]
+        inspector = inspect(verify_engine)
+        assert "payment_reservations" not in set(inspector.get_table_names())
+        payment_indexes_0010 = {idx["name"] for idx in inspector.get_indexes("payments")}
+        assert "ix_payments_spend_accounting" not in payment_indexes_0010
+        assert "uq_payments_active_invoice" in payment_indexes_0010
+    finally:
+        verify_engine.dispose()
+
     command.downgrade(config, "0009_stage2_security_hardening")
     command.downgrade(config, "0008_column_level_update_grants")
     command.downgrade(config, "0007_audit_hash_chain")

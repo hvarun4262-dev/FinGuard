@@ -102,6 +102,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_reservations",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -112,7 +113,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         revision = conn.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        assert revision == "0010_beneficiary_allowlisted_at"
+        assert revision == "0011_payment_reservations"
 
         inspector = inspect(conn)
         public_tables = set(inspector.get_table_names(schema="public"))
@@ -216,7 +217,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         assert "uq_payments_active_invoice" in partial_indexes
         assert partial_indexes["uq_payments_active_invoice"]["is_unique"] is True
         pay_pred = partial_indexes["uq_payments_active_invoice"]["predicate"].lower()
-        assert "proposed" in pay_pred and "gateway_approved" in pay_pred
+        assert "proposed" in pay_pred and "pending_review" in pay_pred and "gateway_approved" in pay_pred
         assert "approved" in pay_pred and "executed" in pay_pred
 
         # Verify full non-unique lookup index on transactions.reverses_transaction_id.

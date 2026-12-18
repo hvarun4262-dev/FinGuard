@@ -57,6 +57,8 @@ from app.models import (
     LedgerEntryType,
     NormalBalance,
     Payment,
+    PaymentReservation,
+    PaymentReservationStatus,
     PaymentStatus,
     Transaction,
     TransactionStatus,
@@ -282,6 +284,7 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_reservations",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -293,6 +296,7 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
         Beneficiary,
         Invoice,
         Payment,
+        PaymentReservation,
         Transaction,
         LedgerEntry,
         AuditEvent,
@@ -331,6 +335,16 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     payment_indexes_pg = "\n".join(
         str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
         for index in Payment.__table__.indexes
+    )
+    reservation_pg = str(
+        CreateTable(PaymentReservation.__table__).compile(dialect=pg_dialect)
+    ).upper()
+    reservation_sqlite = str(
+        CreateTable(PaymentReservation.__table__).compile(dialect=sqlite_dialect)
+    ).upper()
+    reservation_indexes_pg = "\n".join(
+        str(CreateIndex(index).compile(dialect=pg_dialect)).upper()
+        for index in PaymentReservation.__table__.indexes
     )
     tx_pg = str(CreateTable(Transaction.__table__).compile(dialect=pg_dialect)).upper()
     tx_indexes_pg = "\n".join(
@@ -412,9 +426,25 @@ def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
     assert "IX_PAYMENTS_SOURCE_ACCOUNT_ID" in payment_indexes_pg
     assert "IX_PAYMENTS_GATEWAY_DECISION_AUDIT_ID" in payment_indexes_pg
     assert "CREATE UNIQUE INDEX UQ_PAYMENTS_ACTIVE_INVOICE" in payment_indexes_pg
-    assert "WHERE STATUS IN ('PROPOSED', 'GATEWAY_APPROVED', 'APPROVED', 'EXECUTED')" in payment_indexes_pg
+    assert (
+        "WHERE STATUS IN ('PROPOSED', 'PENDING_REVIEW', 'GATEWAY_APPROVED', 'APPROVED', 'EXECUTED')"
+        in payment_indexes_pg
+    )
+    assert "CREATE INDEX IX_PAYMENTS_SPEND_ACCOUNTING" in payment_indexes_pg
+    assert "WHERE STATUS IN ('EXECUTED', 'REVERSED')" in payment_indexes_pg
     assert "CREATE TABLE PAYMENTS" in payment_sqlite
     assert "ON DELETE RESTRICT" in payment_sqlite
+    assert "CREATE TABLE PAYMENT_RESERVATIONS" in reservation_pg
+    assert "UQ_PAYMENT_RESERVATIONS_PAYMENT_ID" in reservation_pg
+    assert "CK_PAYMENT_RESERVATIONS_AMOUNT_POSITIVE" in reservation_pg
+    assert "CK_PAYMENT_RESERVATIONS_CURRENCY_INR_ONLY" in reservation_pg
+    assert "CK_PAYMENT_RESERVATIONS_STATUS_VALID" in reservation_pg
+    assert "CK_PAYMENT_RESERVATIONS_RELEASED_AT_CONSISTENCY" in reservation_pg
+    assert "ON DELETE RESTRICT" in reservation_pg
+    assert "IX_PAYMENT_RESERVATIONS_SOURCE_ACCOUNT_STATUS_CREATED" in reservation_indexes_pg
+    assert "IX_PAYMENT_RESERVATIONS_STATUS" in reservation_indexes_pg
+    assert "CREATE TABLE PAYMENT_RESERVATIONS" in reservation_sqlite
+    assert "ON DELETE RESTRICT" in reservation_sqlite
     assert "ON DELETE RESTRICT" in tx_pg
     assert "'OPENING_BALANCE'" in tx_pg
     assert "CREATE INDEX IX_TRANSACTIONS_REVERSES_TRANSACTION_ID" in tx_indexes_pg
@@ -1231,6 +1261,152 @@ def test_invoice_timestamp_defaults_timezone_awareness_and_onupdate(
     assert tracked.created_at == t1
     assert tracked.updated_at == t2
     assert tracked.updated_at.tzinfo is timezone.utc
+
+
+def _make_payment_reservation(
+    payment_id: uuid.UUID | None,
+    source_account_id: uuid.UUID | None,
+    **overrides: Any,
+) -> PaymentReservation:
+    """Build a valid synthetic PaymentReservation with customizable fields."""
+    fields: dict[str, Any] = {
+        "payment_id": payment_id,
+        "source_account_id": source_account_id,
+        "amount_minor": 125_000,
+        "currency": "INR",
+    }
+    fields.update(overrides)
+    return PaymentReservation(**fields)
+
+
+def test_payment_reservation_columns_defaults_statuses_and_constraints(
+    db_session: Session,
+) -> None:
+    """PaymentReservation enforces types, defaults, constraints, FKs, and uniqueness."""
+    cols = PaymentReservation.__table__.columns
+    assert isinstance(cols["id"].type, Uuid)
+    assert cols["id"].primary_key is True
+    assert isinstance(cols["payment_id"].type, Uuid)
+    assert cols["payment_id"].nullable is False
+    assert isinstance(cols["source_account_id"].type, Uuid)
+    assert cols["source_account_id"].nullable is False
+    assert isinstance(cols["amount_minor"].type, BigInteger)
+    assert cols["amount_minor"].nullable is False
+    assert isinstance(cols["currency"].type, CHAR)
+    assert cols["currency"].type.length == 3
+    assert isinstance(cols["status"].type, String)
+    assert cols["status"].type.length == 24
+    assert isinstance(cols["created_at"].type, DateTime)
+    assert cols["created_at"].type.timezone is True
+    assert isinstance(cols["released_at"].type, DateTime)
+    assert cols["released_at"].type.timezone is True
+    assert cols["released_at"].nullable is True
+
+    beneficiary, invoice_1, source_account = _create_payment_prerequisites(db_session)
+    invoice_2 = _make_invoice(beneficiary.id)
+    invoice_3 = _make_invoice(beneficiary.id)
+    db_session.add_all([invoice_2, invoice_3])
+    db_session.commit()
+
+    pay_active = _make_payment(
+        invoice_1.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.PENDING_REVIEW.value,
+    )
+    pay_released = _make_payment(
+        invoice_2.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.CANCELLED.value,
+    )
+    pay_consumed = _make_payment(
+        invoice_3.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add_all([pay_active, pay_released, pay_consumed])
+    db_session.commit()
+
+    now = utc_now()
+    res_active = _make_payment_reservation(pay_active.id, source_account.id)
+    assert res_active.status == PaymentReservationStatus.ACTIVE.value
+    assert isinstance(res_active.id, uuid.UUID)
+
+    res_released = _make_payment_reservation(
+        pay_released.id,
+        source_account.id,
+        status=PaymentReservationStatus.RELEASED.value,
+        released_at=now,
+    )
+    res_consumed = _make_payment_reservation(
+        pay_consumed.id,
+        source_account.id,
+        status=PaymentReservationStatus.CONSUMED.value,
+        released_at=None,
+    )
+    db_session.add_all([res_active, res_released, res_consumed])
+    db_session.commit()
+    db_session.expire_all()
+
+    reloaded = db_session.get(PaymentReservation, res_active.id)
+    assert reloaded is not None
+    assert reloaded.payment is not None
+    assert reloaded.payment.id == pay_active.id
+    assert reloaded.source_account is not None
+    assert reloaded.source_account.id == source_account.id
+    assert reloaded.created_at is not None
+    assert reloaded.released_at is None
+
+    # Duplicate payment_id must fail UNIQUE constraint.
+    dup_res = _make_payment_reservation(pay_active.id, source_account.id)
+    db_session.add(dup_res)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Invalid amounts, currencies, statuses, released_at combinations, and FKs fail.
+    invoice_4 = _make_invoice(beneficiary.id)
+    db_session.add(invoice_4)
+    db_session.commit()
+    pay_4 = _make_payment(invoice_4.id, beneficiary.id, source_account.id)
+    db_session.add(pay_4)
+    db_session.commit()
+
+    for bad_overrides in (
+        {"amount_minor": 0},
+        {"amount_minor": -100},
+        {"currency": "USD"},
+        {"currency": "inr"},
+        {"status": "expired"},
+        {"status": "pending"},
+        {"status": PaymentReservationStatus.RELEASED.value, "released_at": None},
+        {"status": PaymentReservationStatus.ACTIVE.value, "released_at": now},
+        {"status": PaymentReservationStatus.CONSUMED.value, "released_at": now},
+        {"payment_id": None},
+        {"source_account_id": None},
+        {"payment_id": uuid.uuid4()},
+        {"source_account_id": uuid.uuid4()},
+    ):
+        res_kwargs: dict[str, Any] = {
+            "payment_id": pay_4.id,
+            "source_account_id": source_account.id,
+            **bad_overrides,
+        }
+        bad_res = _make_payment_reservation(**res_kwargs)
+        db_session.add(bad_res)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # ON DELETE RESTRICT protects referenced Payment and Account.
+    for referenced in (pay_active, source_account):
+        db_session.delete(referenced)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
 
 
 def test_transaction_defaults_pending_and_generates_distinct_uuids(
@@ -2153,6 +2329,7 @@ def test_payment_defaults_proposed_and_generates_distinct_uuids(
     "status",
     [
         PaymentStatus.PROPOSED.value,
+        PaymentStatus.PENDING_REVIEW.value,
         PaymentStatus.GATEWAY_APPROVED.value,
         PaymentStatus.APPROVED.value,
         PaymentStatus.EXECUTED.value,
@@ -2166,7 +2343,7 @@ def test_payment_valid_statuses_persist(
     db_session: Session,
     status: str,
 ) -> None:
-    """All 8 approved PaymentStatus values persist with valid timestamp combinations."""
+    """All 9 Stage 3 PaymentStatus values persist with valid timestamp combinations."""
     beneficiary, invoice, source_account = _create_payment_prerequisites(db_session)
     now = utc_now()
     executed_at = (
@@ -2478,6 +2655,7 @@ def test_payment_uniqueness_and_active_invoice_partial_index(
     # Second active/executed payment for the same invoice fails partial unique index.
     for conflicting_status, exec_ts in (
         (PaymentStatus.PROPOSED.value, None),
+        (PaymentStatus.PENDING_REVIEW.value, None),
         (PaymentStatus.GATEWAY_APPROVED.value, None),
         (PaymentStatus.APPROVED.value, None),
         (PaymentStatus.EXECUTED.value, now),
@@ -2535,4 +2713,150 @@ def test_payment_timestamp_defaults_timezone_awareness_and_onupdate(
     assert tracked.created_at == t1
     assert tracked.updated_at == t2
     assert tracked.updated_at.tzinfo is timezone.utc
+
+
+def _make_payment_reservation(
+    payment_id: uuid.UUID | None,
+    source_account_id: uuid.UUID | None,
+    **overrides: Any,
+) -> PaymentReservation:
+    """Build a valid synthetic PaymentReservation with customizable fields."""
+    fields: dict[str, Any] = {
+        "payment_id": payment_id,
+        "source_account_id": source_account_id,
+        "amount_minor": 125_000,
+        "currency": "INR",
+    }
+    fields.update(overrides)
+    return PaymentReservation(**fields)
+
+
+def test_payment_reservation_columns_defaults_statuses_and_constraints(
+    db_session: Session,
+) -> None:
+    """PaymentReservation enforces types, defaults, constraints, FKs, and uniqueness."""
+    cols = PaymentReservation.__table__.columns
+    assert isinstance(cols["id"].type, Uuid)
+    assert cols["id"].primary_key is True
+    assert isinstance(cols["payment_id"].type, Uuid)
+    assert cols["payment_id"].nullable is False
+    assert isinstance(cols["source_account_id"].type, Uuid)
+    assert cols["source_account_id"].nullable is False
+    assert isinstance(cols["amount_minor"].type, BigInteger)
+    assert cols["amount_minor"].nullable is False
+    assert isinstance(cols["currency"].type, CHAR)
+    assert cols["currency"].type.length == 3
+    assert isinstance(cols["status"].type, String)
+    assert cols["status"].type.length == 24
+    assert isinstance(cols["created_at"].type, DateTime)
+    assert cols["created_at"].type.timezone is True
+    assert isinstance(cols["released_at"].type, DateTime)
+    assert cols["released_at"].type.timezone is True
+    assert cols["released_at"].nullable is True
+
+    beneficiary, invoice_1, source_account = _create_payment_prerequisites(db_session)
+    invoice_2 = _make_invoice(beneficiary.id)
+    invoice_3 = _make_invoice(beneficiary.id)
+    db_session.add_all([invoice_2, invoice_3])
+    db_session.commit()
+
+    pay_active = _make_payment(
+        invoice_1.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.PENDING_REVIEW.value,
+    )
+    pay_released = _make_payment(
+        invoice_2.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.CANCELLED.value,
+    )
+    pay_consumed = _make_payment(
+        invoice_3.id,
+        beneficiary.id,
+        source_account.id,
+        status=PaymentStatus.EXECUTED.value,
+        executed_at=utc_now(),
+    )
+    db_session.add_all([pay_active, pay_released, pay_consumed])
+    db_session.commit()
+
+    now = utc_now()
+    res_active = _make_payment_reservation(pay_active.id, source_account.id)
+    assert res_active.status == PaymentReservationStatus.ACTIVE.value
+    assert isinstance(res_active.id, uuid.UUID)
+
+    res_released = _make_payment_reservation(
+        pay_released.id,
+        source_account.id,
+        status=PaymentReservationStatus.RELEASED.value,
+        released_at=now,
+    )
+    res_consumed = _make_payment_reservation(
+        pay_consumed.id,
+        source_account.id,
+        status=PaymentReservationStatus.CONSUMED.value,
+        released_at=None,
+    )
+    db_session.add_all([res_active, res_released, res_consumed])
+    db_session.commit()
+    db_session.expire_all()
+
+    reloaded = db_session.get(PaymentReservation, res_active.id)
+    assert reloaded is not None
+    assert reloaded.payment is not None
+    assert reloaded.payment.id == pay_active.id
+    assert reloaded.source_account is not None
+    assert reloaded.source_account.id == source_account.id
+    assert reloaded.created_at is not None
+    assert reloaded.released_at is None
+
+    # Duplicate payment_id must fail UNIQUE constraint.
+    dup_res = _make_payment_reservation(pay_active.id, source_account.id)
+    db_session.add(dup_res)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    # Invalid amounts, currencies, statuses, released_at combinations, and FKs fail.
+    invoice_4 = _make_invoice(beneficiary.id)
+    db_session.add(invoice_4)
+    db_session.commit()
+    pay_4 = _make_payment(invoice_4.id, beneficiary.id, source_account.id)
+    db_session.add(pay_4)
+    db_session.commit()
+
+    for bad_overrides in (
+        {"amount_minor": 0},
+        {"amount_minor": -100},
+        {"currency": "USD"},
+        {"currency": "inr"},
+        {"status": "expired"},
+        {"status": "pending"},
+        {"status": PaymentReservationStatus.RELEASED.value, "released_at": None},
+        {"status": PaymentReservationStatus.ACTIVE.value, "released_at": now},
+        {"status": PaymentReservationStatus.CONSUMED.value, "released_at": now},
+        {"payment_id": None},
+        {"source_account_id": None},
+        {"payment_id": uuid.uuid4()},
+        {"source_account_id": uuid.uuid4()},
+    ):
+        res_kwargs: dict[str, Any] = {
+            "payment_id": pay_4.id,
+            "source_account_id": source_account.id,
+            **bad_overrides,
+        }
+        bad_res = _make_payment_reservation(**res_kwargs)
+        db_session.add(bad_res)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
+
+    # ON DELETE RESTRICT protects referenced Payment and Account.
+    for referenced in (pay_active, source_account):
+        db_session.delete(referenced)
+        with pytest.raises(IntegrityError):
+            db_session.flush()
+        db_session.rollback()
 

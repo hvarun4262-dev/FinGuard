@@ -226,3 +226,57 @@ def test_app_lifespan_runs_privilege_guard_and_disposes_on_failure(
 
     assert fake_engine.disposed is True
     assert application.state.db_engine is None
+
+
+def test_verify_runtime_privileges_accepts_and_restricts_payment_reservations() -> None:
+    """payment_reservations permits SELECT/INSERT and UPDATE(status, released_at) only."""
+    valid_engine = _FakeEngine(
+        role_row=_least_privilege_role_row(),
+        table_priv_rows=[
+            _table_priv_row("payments", has_any_col_update=True),
+            _table_priv_row("payment_reservations", has_any_col_update=True),
+        ],
+        updatable_column_rows=[
+            {"table_name": "payment_reservations", "column_name": "status", "can_update": True},
+            {"table_name": "payment_reservations", "column_name": "released_at", "can_update": True},
+        ],
+    )
+    verify_runtime_database_privileges(valid_engine)  # type: ignore[arg-type]
+
+    for immutable_col in ("payment_id", "source_account_id", "amount_minor", "currency", "created_at"):
+        bad_col_engine = _FakeEngine(
+            role_row=_least_privilege_role_row(),
+            table_priv_rows=[
+                _table_priv_row("payments", has_any_col_update=True),
+                _table_priv_row("payment_reservations", has_any_col_update=True),
+            ],
+            updatable_column_rows=[
+                {
+                    "table_name": "payment_reservations",
+                    "column_name": immutable_col,
+                    "can_update": True,
+                }
+            ],
+        )
+        with pytest.raises(DatabasePrivilegeError, match=f"payment_reservations.{immutable_col}"):
+            verify_runtime_database_privileges(bad_col_engine)  # type: ignore[arg-type]
+
+    table_update_engine = _FakeEngine(
+        role_row=_least_privilege_role_row(),
+        table_priv_rows=[
+            _table_priv_row("payments", has_any_col_update=True),
+            _table_priv_row("payment_reservations", has_table_update=True),
+        ],
+    )
+    with pytest.raises(DatabasePrivilegeError, match="table-level UPDATE"):
+        verify_runtime_database_privileges(table_update_engine)  # type: ignore[arg-type]
+
+    delete_engine = _FakeEngine(
+        role_row=_least_privilege_role_row(),
+        table_priv_rows=[
+            _table_priv_row("payments", has_any_col_update=True),
+            _table_priv_row("payment_reservations", has_delete=True),
+        ],
+    )
+    with pytest.raises(DatabasePrivilegeError, match="DELETE"):
+        verify_runtime_database_privileges(delete_engine)  # type: ignore[arg-type]
