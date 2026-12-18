@@ -64,6 +64,7 @@ class PaymentStatus(str, Enum):
     """Business workflow lifecycle states for simulated payment intentions."""
 
     PROPOSED = "proposed"
+    PENDING_REVIEW = "pending_review"
     GATEWAY_APPROVED = "gateway_approved"
     APPROVED = "approved"
     EXECUTED = "executed"
@@ -71,6 +72,14 @@ class PaymentStatus(str, Enum):
     FAILED = "failed"
     CANCELLED = "cancelled"
     REVERSED = "reversed"
+
+
+class PaymentReservationStatus(str, Enum):
+    """Mutable capacity-hold lifecycle states for payment reservations."""
+
+    ACTIVE = "active"
+    RELEASED = "released"
+    CONSUMED = "consumed"
 
 
 class TransactionType(str, Enum):

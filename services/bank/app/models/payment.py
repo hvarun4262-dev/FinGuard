@@ -42,9 +42,10 @@ class Payment(Base):
 
     State-Machine Enforcement Boundary:
         - **Valid status values** are enforced by ``ck_payments_status_valid``:
-          ``proposed``, ``gateway_approved``, ``approved``, ``executed``,
-          ``rejected``, ``failed``, ``cancelled``, ``reversed``.
-        - **Legal state transitions** (``proposed -> gateway_approved|rejected|cancelled``,
+          ``proposed``, ``pending_review``, ``gateway_approved``, ``approved``,
+          ``executed``, ``rejected``, ``failed``, ``cancelled``, ``reversed``.
+        - **Legal state transitions** (``proposed -> pending_review|gateway_approved|rejected|cancelled``,
+          ``pending_review -> gateway_approved|rejected|cancelled``,
           ``gateway_approved -> approved|rejected|cancelled``,
           ``approved -> executed|failed|cancelled``, ``executed -> reversed``) and
           **terminal states** (``rejected``, ``cancelled``, ``failed``, ``reversed``)
@@ -63,8 +64,8 @@ class Payment(Base):
         CheckConstraint("amount_minor > 0", name="amount_positive"),
         CheckConstraint("currency = 'INR'", name="currency_inr_only"),
         CheckConstraint(
-            "status IN ('proposed', 'gateway_approved', 'approved', 'executed', "
-            "'rejected', 'failed', 'cancelled', 'reversed')",
+            "status IN ('proposed', 'pending_review', 'gateway_approved', "
+            "'approved', 'executed', 'rejected', 'failed', 'cancelled', 'reversed')",
             name="status_valid",
         ),
         CheckConstraint(
@@ -98,11 +99,18 @@ class Payment(Base):
             "invoice_id",
             unique=True,
             sqlite_where=text(
-                "status IN ('proposed', 'gateway_approved', 'approved', 'executed')"
+                "status IN ('proposed', 'pending_review', 'gateway_approved', 'approved', 'executed')"
             ),
             postgresql_where=text(
-                "status IN ('proposed', 'gateway_approved', 'approved', 'executed')"
+                "status IN ('proposed', 'pending_review', 'gateway_approved', 'approved', 'executed')"
             ),
+        ),
+        Index(
+            "ix_payments_spend_accounting",
+            "source_account_id",
+            "executed_at",
+            sqlite_where=text("status IN ('executed', 'reversed')"),
+            postgresql_where=text("status IN ('executed', 'reversed')"),
         ),
     )
 
