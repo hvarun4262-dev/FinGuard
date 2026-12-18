@@ -18,6 +18,7 @@ from app.models.enums import (
     InvoiceStatus,
     LedgerEntryType,
     NormalBalance,
+    PaymentReservationStatus,
     PaymentStatus,
     TransactionStatus,
     TransactionType,
@@ -27,6 +28,7 @@ from app.schemas import (
     AccountCreate,
     AccountFilter,
     AccountRead,
+    AccountSpendUsageSummary,
     AccountStatusUpdate,
     ActorContext,
     AuditEventCreate,
@@ -47,6 +49,7 @@ from app.schemas import (
     PaymentFilter,
     PaymentPropose,
     PaymentRead,
+    PaymentReservationRead,
     ReversalTransactionCreate,
     TransactionFilter,
     TransactionRead,
@@ -586,3 +589,30 @@ def test_internal_transaction_audit_and_read_schemas() -> None:
     ):
         with pytest.raises(ValidationError):
             filter_cls(unexpected_filter="x")  # type: ignore[call-arg]
+
+    pending_filter = PaymentFilter(status=PaymentStatus.PENDING_REVIEW)
+    assert pending_filter.status is PaymentStatus.PENDING_REVIEW
+
+    res_read = PaymentReservationRead(
+        id=uuid.uuid4(),
+        payment_id=pay_read.id,
+        source_account_id=src_id,
+        amount_minor=100,
+        currency="INR",
+        status=PaymentReservationStatus.ACTIVE,
+        created_at=now,
+        released_at=None,
+    )
+    assert res_read.status is PaymentReservationStatus.ACTIVE
+
+    usage_summary = AccountSpendUsageSummary(
+        source_account_id=src_id,
+        currency="INR",
+        window_start=now - timedelta(hours=24),
+        window_end=now,
+        executed_minor=500,
+        reversed_minor=200,
+        active_reserved_minor=100,
+        total_usage_minor=800,
+    )
+    assert usage_summary.total_usage_minor == 800

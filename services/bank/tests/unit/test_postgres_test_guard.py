@@ -136,7 +136,7 @@ def test_postgres_migration_tests_depend_on_isolated_migrator_fixture(
         test_db_postgres.test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade,
     ):
         sig = inspect.signature(test_fn)
-        assert "postgres_test_migrator_url" in sig.parameters
+        assert "isolated_base_postgres" in sig.parameters
 
     monkeypatch.setenv(
         TEST_MIGRATOR_URL_ENV,
