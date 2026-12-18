@@ -62,8 +62,9 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     audit_chain_rev = scripts.get_revision("0007_audit_hash_chain")
     col_grants_rev = scripts.get_revision("0008_column_level_update_grants")
     hardening_rev = scripts.get_revision("0009_stage2_security_hardening")
+    allowlisted_rev = scripts.get_revision("0010_beneficiary_allowlisted_at")
 
-    assert heads == ["0009_stage2_security_hardening"]
+    assert heads == ["0010_beneficiary_allowlisted_at"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
@@ -82,9 +83,12 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     assert col_grants_rev.down_revision == "0007_audit_hash_chain"
     assert hardening_rev is not None
     assert hardening_rev.down_revision == "0008_column_level_update_grants"
+    assert allowlisted_rev is not None
+    assert allowlisted_rev.down_revision == "0009_stage2_security_hardening"
 
     walked = [rev.revision for rev in scripts.walk_revisions("base", "heads")]
     assert walked == [
+        "0010_beneficiary_allowlisted_at",
         "0009_stage2_security_hardening",
         "0008_column_level_update_grants",
         "0007_audit_hash_chain",
@@ -153,6 +157,7 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0007_audit_hash_chain" in sql_output
     assert "0008_column_level_update_grants" in sql_output
     assert "0009_stage2_security_hardening" in sql_output
+    assert "0010_beneficiary_allowlisted_at" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
         "CREATE TABLE beneficiaries",
@@ -197,6 +202,12 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "trg_payments_enforce_initial_state" in sql_output
     assert "fn_transactions_require_active_accounts" in sql_output
     assert "trg_transactions_require_active_accounts" in sql_output
+    assert "ck_beneficiaries_allowlisted_at_consistency" in sql_output
+    assert "enforce_beneficiary_insert_allowlisted_at" in sql_output
+    assert "trg_beneficiaries_insert_allowlisted_at" in sql_output
+    assert "enforce_beneficiary_update_lifecycle" in sql_output
+    assert "trg_beneficiaries_update_lifecycle" in sql_output
+    assert "GRANT UPDATE (status, is_allowlisted, allowlisted_at, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -302,13 +313,14 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4: Upgrade cleanly through 0004..0008, and head (0009_stage2_security_hardening).
+    # Step 4: Upgrade cleanly through 0004..0009, and head (0010_beneficiary_allowlisted_at).
     for expected_rev in (
         "0004_append_only_triggers",
         "0005_payment_state_transitions",
         "0006_ledger_reconciliation",
         "0007_audit_hash_chain",
         "0008_column_level_update_grants",
+        "0009_stage2_security_hardening",
     ):
         command.upgrade(config, expected_rev)
         verify_engine = create_engine(sqlite_url)
@@ -321,9 +333,33 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
         finally:
             verify_engine.dispose()
 
+    # Seed pre-0010 beneficiaries before upgrading to 0010 to verify SQLite backfill.
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO beneficiaries ("
+                    "id, beneficiary_code, legal_name, display_name, bank_name, "
+                    "bank_account_number, routing_code, currency, status, is_allowlisted, "
+                    "created_by, created_at, updated_at"
+                    ") VALUES ("
+                    "'11111111111111111111111111111111', 'BEN-BACKFILL-1', 'Alpha Co', 'Alpha', "
+                    "'SimBank', '1001', 'SBIN0001', 'INR', 'active', 1, 'admin-root', "
+                    "'2026-01-15 10:30:00', '2026-01-15 10:30:00'"
+                    "), ("
+                    "'22222222222222222222222222222222', 'BEN-BACKFILL-2', 'Beta Co', 'Beta', "
+                    "'SimBank', '1002', 'SBIN0001', 'INR', 'active', 0, 'admin-root', "
+                    "'2026-01-16 11:00:00', '2026-01-16 11:00:00'"
+                    ")"
+                )
+            )
+    finally:
+        verify_engine.dispose()
+
     command.upgrade(config, "head")
     command.current(config)
-    assert "0009_stage2_security_hardening" in output.getvalue()
+    assert "0010_beneficiary_allowlisted_at" in output.getvalue()
 
     verify_engine = create_engine(sqlite_url)
     try:
@@ -331,11 +367,22 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
             revision = conn.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0009_stage2_security_hardening"
+            rows = conn.execute(
+                text(
+                    "SELECT beneficiary_code, allowlisted_at, created_at "
+                    "FROM beneficiaries ORDER BY beneficiary_code"
+                )
+            ).all()
+        assert revision == "0010_beneficiary_allowlisted_at"
+        assert rows[0][0] == "BEN-BACKFILL-1"
+        assert rows[0][1] == rows[0][2]
+        assert rows[1][0] == "BEN-BACKFILL-2"
+        assert rows[1][1] is None
     finally:
         verify_engine.dispose()
 
-    # Step 5: Downgrade 0009 -> 0008 -> ... -> 0002 preserves tables and drops only 0003 index.
+    # Step 5: Downgrade 0010 -> 0009 -> ... -> 0002 preserves tables and drops 0010/0003 additions.
+    command.downgrade(config, "0009_stage2_security_hardening")
     command.downgrade(config, "0008_column_level_update_grants")
     command.downgrade(config, "0007_audit_hash_chain")
     command.downgrade(config, "0006_ledger_reconciliation")

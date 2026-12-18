@@ -619,6 +619,18 @@ def test_beneficiary_column_types_lengths_and_nullability() -> None:
     assert cols["is_allowlisted"].default is None
     assert cols["is_allowlisted"].server_default is None
 
+    allowlisted_at_col = cols["allowlisted_at"]
+    assert isinstance(allowlisted_at_col.type, DateTime)
+    assert allowlisted_at_col.type.timezone is True
+    assert allowlisted_at_col.nullable is True
+
+    constraint_names = {
+        constraint.name
+        for constraint in Beneficiary.__table__.constraints
+        if constraint.name is not None
+    }
+    assert "ck_beneficiaries_allowlisted_at_consistency" in constraint_names
+
     for ts_col_name in ("created_at", "updated_at"):
         ts_col = cols[ts_col_name]
         assert isinstance(ts_col.type, DateTime)
@@ -848,15 +860,43 @@ def test_beneficiary_timestamp_defaults_timezone_awareness_and_onupdate(
 
     assert tracked.created_at == t1
     assert tracked.updated_at == t1
+    assert tracked.allowlisted_at == t1
 
     monkeypatch.setattr(clock, "utc_now", lambda: t2)
     tracked.status = BeneficiaryStatus.SUSPENDED.value
     tracked.is_allowlisted = False
+    tracked.allowlisted_at = None
     db_session.flush()
 
     assert tracked.created_at == t1
     assert tracked.updated_at == t2
+    assert tracked.allowlisted_at is None
     assert tracked.updated_at.tzinfo is timezone.utc
+
+
+def test_beneficiary_allowlisted_at_consistency_check_constraint(
+    db_session: Session,
+) -> None:
+    """Allowlisted beneficiaries require non-null allowlisted_at and non-allowlisted require NULL."""
+    bad_allowlisted = _make_beneficiary(
+        beneficiary_code="BEN-CHK-1",
+        is_allowlisted=True,
+        allowlisted_at=None,
+    )
+    db_session.add(bad_allowlisted)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
+
+    bad_unallowlisted = _make_beneficiary(
+        beneficiary_code="BEN-CHK-2",
+        is_allowlisted=False,
+        allowlisted_at=datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc),
+    )
+    db_session.add(bad_unallowlisted)
+    with pytest.raises(IntegrityError):
+        db_session.flush()
+    db_session.rollback()
 
 
 def test_invoice_column_types_lengths_nullability_and_fk_metadata() -> None:

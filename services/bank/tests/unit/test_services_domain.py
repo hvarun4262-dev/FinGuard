@@ -1,7 +1,7 @@
 """Unit tests for Stage 2 Section 6C domain services (isolated in-memory SQLite)."""
 
 from collections.abc import Generator
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 import uuid
 
@@ -383,6 +383,126 @@ def test_beneficiary_service_crud_transitions_and_terminal_archived(
 
     assert len(BeneficiaryService.list_beneficiaries(db_session, BeneficiaryFilter())) == 1
     assert AuditService.verify_chain(db_session).is_valid is True
+
+
+def test_beneficiary_allowlisted_at_lifecycle_rules(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify allowlisted_at set, clear, preserve, and reset across all lifecycle paths."""
+    current_time = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("app.services.beneficiary_service.clock.utc_now", lambda: current_time)
+
+    # 1. Creation without allowlisting -> NULL allowlisted_at.
+    unallowlisted = BeneficiaryService.create_beneficiary(
+        db_session,
+        BeneficiaryCreate(
+            beneficiary_code="BEN-LC-UN",
+            legal_name="Unallowlisted Vendor Pvt Ltd",
+            display_name="Unallowlisted Vendor",
+            bank_name="Sim Bank",
+            bank_account_number="501000990001",
+            routing_code="SBIN0001234",
+            is_allowlisted=False,
+        ),
+        ADMIN_ACTOR,
+    )
+    assert unallowlisted.allowlisted_at is None
+
+    # 2. Creation with allowlisting -> current UTC time.
+    allowlisted = BeneficiaryService.create_beneficiary(
+        db_session,
+        BeneficiaryCreate(
+            beneficiary_code="BEN-LC-AL",
+            legal_name="Allowlisted Vendor Pvt Ltd",
+            display_name="Allowlisted Vendor",
+            bank_name="Sim Bank",
+            bank_account_number="501000990002",
+            routing_code="SBIN0001234",
+            is_allowlisted=True,
+        ),
+        ADMIN_ACTOR,
+    )
+    assert allowlisted.allowlisted_at == current_time
+
+    # 3. False -> True transition sets allowlisted_at to current UTC time.
+    t2 = current_time + timedelta(hours=2)
+    current_time = t2
+    promoted = BeneficiaryService.update_beneficiary(
+        db_session,
+        unallowlisted.id,
+        BeneficiaryUpdate(is_allowlisted=True),
+        ADMIN_ACTOR,
+    )
+    assert promoted.allowlisted_at == t2
+
+    # 4. Suspension while remaining allowlisted preserves allowlisted_at.
+    t3 = t2 + timedelta(hours=3)
+    current_time = t3
+    suspended = BeneficiaryService.update_beneficiary(
+        db_session,
+        promoted.id,
+        BeneficiaryUpdate(status=BeneficiaryStatus.SUSPENDED),
+        ADMIN_ACTOR,
+    )
+    assert suspended.is_allowlisted is True
+    assert suspended.allowlisted_at == t2
+    assert suspended.updated_at == t3
+
+    # 5. Reactivation while remaining allowlisted preserves original allowlisted_at.
+    t4 = t3 + timedelta(hours=1)
+    current_time = t4
+    reactivated = BeneficiaryService.update_beneficiary(
+        db_session,
+        promoted.id,
+        BeneficiaryUpdate(status=BeneficiaryStatus.ACTIVE),
+        ADMIN_ACTOR,
+    )
+    assert reactivated.is_allowlisted is True
+    assert reactivated.allowlisted_at == t2
+    assert reactivated.updated_at == t4
+
+    # 6. Identical status/allowlist update is rejected cleanly and preserves allowlisted_at.
+    t5 = t4 + timedelta(minutes=30)
+    current_time = t5
+    with pytest.raises(InvalidStateTransitionError):
+        BeneficiaryService.update_beneficiary(
+            db_session,
+            promoted.id,
+            BeneficiaryUpdate(is_allowlisted=True),
+            ADMIN_ACTOR,
+        )
+    assert reactivated.allowlisted_at == t2
+    # Direct unrelated column update preserves allowlisted_at as well.
+    reactivated.updated_at = t5
+    db_session.flush()
+    assert reactivated.allowlisted_at == t2
+
+    # 7. True -> False transition clears allowlisted_at.
+    t6 = t5 + timedelta(hours=1)
+    current_time = t6
+    removed = BeneficiaryService.update_beneficiary(
+        db_session,
+        promoted.id,
+        BeneficiaryUpdate(is_allowlisted=False),
+        ADMIN_ACTOR,
+    )
+    assert removed.is_allowlisted is False
+    assert removed.allowlisted_at is None
+    assert removed.updated_at == t6
+
+    # 8. Re-allowlisting after False starts a new cooling-off timestamp.
+    t7 = t6 + timedelta(hours=5)
+    current_time = t7
+    reallowlisted = BeneficiaryService.update_beneficiary(
+        db_session,
+        promoted.id,
+        BeneficiaryUpdate(is_allowlisted=True),
+        ADMIN_ACTOR,
+    )
+    assert reallowlisted.is_allowlisted is True
+    assert reallowlisted.allowlisted_at == t7
+    assert reallowlisted.allowlisted_at > t2
 
 
 def test_invoice_service_creation_status_transitions_and_overdue_filter(

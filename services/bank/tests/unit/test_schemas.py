@@ -473,11 +473,31 @@ def test_internal_transaction_audit_and_read_schemas() -> None:
         currency="INR",
         status=BeneficiaryStatus.ACTIVE,
         is_allowlisted=True,
+        allowlisted_at=now,
         created_by="admin-root",
         created_at=now,
         updated_at=now,
     )
     assert ben_read.is_allowlisted is True
+    assert ben_read.allowlisted_at == now
+
+    with pytest.raises(ValidationError):
+        BeneficiaryCreate(
+            beneficiary_code="BEN-X",
+            legal_name="Vendor",
+            display_name="Vendor",
+            bank_name="Bank",
+            bank_account_number="1234",
+            routing_code="SBIN0001",
+            is_allowlisted=True,
+            allowlisted_at=now,  # type: ignore[call-arg]
+        )
+
+    with pytest.raises(ValidationError):
+        BeneficiaryUpdate(
+            is_allowlisted=True,
+            allowlisted_at=now,  # type: ignore[call-arg]
+        )
 
     pay_read = PaymentRead(
         id=uuid.uuid4(),
