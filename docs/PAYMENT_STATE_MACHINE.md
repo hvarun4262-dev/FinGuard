@@ -1,6 +1,6 @@
 # FinGuard Payment State Machine
 
-> **Document Status:** Stage 2 Approved Design Specification (Decisions 1–8 Approved); Stage 3 `pending_review` & Reservation Extensions Proposed ([POLICY_RULES.md](POLICY_RULES.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md))  
+> **Document Status:** Stage 2 & Stage 3 (`3B`–`3F`) Implemented (`proposed`, `pending_review`, `gateway_approved`, `rejected`, `cancelled` + active/released `payment_reservations`); Stage 4 (`approved`, `executed`, `failed`, `reversed`) Planned ([POLICY_RULES.md](POLICY_RULES.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md))  
 > **Scope:** Authoritative `Payment` lifecycle states, legal transitions, preconditions, principal triggers, field immutability, execution/reversal linkage, and explicit separation from the `Transaction` state machine.  
 > **Related Documents:** [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [ADR 0004](adr/0004-payments-vs-transactions.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md).
 
@@ -172,13 +172,15 @@ Stage 1 already defines the `Transaction` state machine (`services/bank/app/mode
 
 ---
 
-## 8. Stage 2 Pre-Execution Guarantees (Issue 5)
+## 8. Stage 2 & Stage 3F Pre-Execution Guarantees
 
-In Stage 2 implementation (approved scope):
-- **Reachable `Payment` states in Stage 2:** Only **`proposed`** and **`cancelled`**. Because Stage 3 (`gateway_approved`, `rejected`) and Stage 4 (`approved`, `executed`, `failed`, `reversed`) are not yet exposed, `gateway_approved` and `approved` cannot exist or be cancelled from during Stage 2.
-- **Allowed `Payment` transitions in Stage 2:**
-  - `(none) -> proposed` (`POST /api/v1/payments`)
-  - `proposed -> cancelled` (`POST /api/v1/payments/{id}/cancel` by `operator` or `admin`; attempting to cancel any non-`proposed` payment fails cleanly with `409 Conflict` and an audit record)
-- **Blocked transitions in Stage 2:**
-  - Any API attempt to create a `Payment` directly as `gateway_approved`, `approved`, or `executed` is rejected (`422`/`403`).
+### 8.1 Stage 2 Historical Baseline & Isolated Seed Fixtures
+- **Stage 2 Baseline:** Initially exposed only `proposed` and `cancelled` before the Security Gateway existed.
+- **Stage 3F Seed Isolation:** Development seeding (`services/bank/app/seed.py`) uses an internal, seed-only fixture helper (`_create_seed_proposed_payment`, guarded by `ActorContext.system(actor_id="bank-seeder")`) solely for synthetic pre-gateway fixtures (`seed:pay:inv-2026-002` in `proposed` and `seed:pay:inv-2026-003` cancelled before Gateway evaluation). This helper is never exposed via FastAPI routes or agent tools, and `PaymentService.propose_payment()` has no bypass option.
+
+### 8.2 Stage 3F Runtime Payment Enforcement (Implemented)
+- **Reachable runtime `Payment` states from `POST /api/v1/payments`:** `gateway_approved` (`ALLOW`, creates `active` reservation), `pending_review` (`REVIEW`, creates `active` reservation), and `rejected` (`DENY` with `gateway.payment.denied`, or fail-closed `ERROR` with `gateway.payment.failed_closed`; zero reservation). Initial `payment.proposed` and the Gateway decision audit event commit in one atomic transaction (`payments.gateway_decision_audit_id` links to the Gateway event).
+- **Allowed `Payment` cancellations (`POST /api/v1/payments/{id}/cancel` by `operator` or `admin`):** `proposed -> cancelled`, `pending_review -> cancelled` (atomically releases `active -> released` reservation), and `gateway_approved -> cancelled` (atomically releases `active -> released` reservation). Attempting to cancel any terminal or non-cancellable state records `payment.cancel.denied` and raises `409 Conflict`.
+- **Blocked transitions:**
+  - Any API attempt to create a `Payment` directly as `gateway_approved`, `pending_review`, `approved`, or `executed` is rejected (`422`/`403`).
   - Any illegal status jump (e.g., `proposed -> executed`, `cancelled -> proposed`, `executed -> cancelled`) is rejected both at the domain service layer (`409 Conflict`) and by PostgreSQL `BEFORE UPDATE` state-transition triggers requiring valid predecessor states and required linkage (`gateway_decision_audit_id`, `approval_id`, `transaction_id`, `executed_at`).

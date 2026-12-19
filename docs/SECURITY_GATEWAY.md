@@ -35,8 +35,8 @@ Deterministic Security Gateway (Stage 3E: app/security/)
   - Emits SecurityDecision (authorizes_execution = False)
              |
              v
-Future Bank API Integration (Stage 3F)
-  - Acquires PostgreSQL row locks & persists reservations/status/audit
+Bank API Integration (Stage 3F — Implemented: app/api/payments.py, PaymentService, GatewayContextService)
+  - Acquires PostgreSQL row locks & persists reservations/status/audit atomically
              |
              v
 Banking Services & PostgreSQL Enforcement
@@ -82,6 +82,7 @@ Defined in `services/bank/app/security/context.py` (`frozen=True`, `extra="forbi
 
 - Role permission (`Permission.PAYMENTS_PROPOSE`) and `AccountType.OPERATING` do **not** grant account ownership.
 - `AccountAuthorizationContext` requires a **non-optional** `authorized_account_ids: frozenset[uuid.UUID]`. An empty set authorizes zero accounts.
+- In Stage 3F, `AuthPrincipalConfig.authorized_account_ids` propagates server-side through `BearerTokenVerifier` onto `Principal.authorized_account_ids` (**configuration-backed account authorization**, not database ownership). API callers and agents cannot supply or override it.
 - If `security_context.account_authorization is None`, the check returns `ERROR` (`ACCOUNT_AUTHORIZATION_UNAVAILABLE`).
 - If `account_authorization` principal identity conflicts with `security_context.principal`, the check returns `ERROR` (`ACCOUNT_AUTHORIZATION_PRINCIPAL_MISMATCH`).
 - If `action.source_account_id` is absent from `authorized_account_ids`, the check returns `DENY` (`ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL`).
@@ -189,13 +190,17 @@ Stage 3E prescribes `ReservationDirective` intent only and does not prescribe `P
 ## 15. Stage 3E vs. Stage 3F Responsibilities
 
 - **Stage 3E (`app/security/`):** Pure deterministic evaluation returning `SecurityDecision`. Zero FastAPI routes, zero SQL/DB writes, zero `Payment`/`PaymentReservation` mutations, zero LLM/LangGraph/HTTP dependencies.
-- **Stage 3F (Next Stage):** Integrates `SecurityGateway` into Bank Service / API workflows, acquires row locks (`Account -> Invoice -> Beneficiary -> Payment`), persists `PaymentStatus` transitions and `payment_reservations` per ADRs [0007](adr/0007-fail-closed-gateway.md) and [0008](adr/0008-decision-precedence-and-reservations.md), and appends hash-chained `AuditEvent` records via `AuditService.append_event()`.
+- **Stage 3F (Implemented — `app/api/payments.py`, `app/api/dependencies.py`, `app/services/gateway_context_service.py`, `app/services/payment_service.py`):** Loads `PolicyConfiguration` once into `app.state` via `load_policy_configuration_from_env()`, propagates configuration-backed `Principal.authorized_account_ids`, acquires ADR 0008 locks (`Account -> Invoice -> Beneficiary -> Payment`), assembles locked fresh context, invokes `SecurityGateway.evaluate(...)`, persists `gateway_approved`/`pending_review`/`rejected` + active `payment_reservations` (`ALLOW`/`REVIEW`) + hash-chained `AuditEvent`s atomically, recovers safely from concurrent idempotency races, and releases active reservations atomically on cancellation (`proposed`/`pending_review`/`gateway_approved -> cancelled`).
 
 ---
 
 ## 16. Test Coverage
 
-Unit and architecture boundary tests (without PostgreSQL, FastAPI, or LLMs):
+Unit, API, and PostgreSQL concurrency/integration suites:
 - [test_security_gateway_models.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_security_gateway_models.py): Request/context validation, strict types, UTC timestamps, extra-field/spoof rejection, non-optional `authorized_account_ids`, `ReservationContext` invariants, immutability.
 - [test_security_gateway_checks.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_security_gateway_checks.py): All 7 check groups, cross-context consistency, `auth.py` permissions, account authorization, Stage 3B beneficiary checks, Stage 3C lifecycle & POL-004 accounting, pre-window active holds, reservation conflicts.
 - [test_security_gateway.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_security_gateway.py): `ALLOW`/`REVIEW`/`DENY`/`ERROR`, Policy Engine fault injection and result tampering, `ERROR > DENY > REVIEW > ALLOW` precedence, `DENY` preservation under `ERROR`, 10x determinism (UUIDv5 & factory modes), audit allowlist sanitization, `authorizes_execution=False` invariant, and AST import-isolation checks.
+- [test_policy_wiring.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_policy_wiring.py): `PolicyConfiguration` `app.state` loading, isolation across apps, missing/incomplete/malformed policy handling, and `authorized_account_ids` override rejection.
+- [test_gateway_context_service.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_gateway_context_service.py): Canonical lock ordering, locked POL-004/POL-006/POL-007 context construction, UTC normalization, fail-closed invalid policy propagation, and SQL error mapping.
+- [test_payment_gateway_integration.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/unit/test_payment_gateway_integration.py): End-to-end Bank API/service enforcement (`ALLOW`/`REVIEW`/`DENY`/`ERROR`), reservation creation & cancellation release, atomic rollback, idempotency replay/conflict recovery, and seed isolation.
+- [test_payment_gateway_postgres.py](file:///c:/Users/LENOVO/Documents/Projects/FinGuard/services/bank/tests/integration/test_payment_gateway_postgres.py): Live PostgreSQL triggers, `finguard_bank_runtime` role enforcement, concurrent capacity/spend/velocity/idempotency/active-invoice races, freeze/de-allowlist lock ordering, rollback atomicity, and POL-004 accounting consistency.

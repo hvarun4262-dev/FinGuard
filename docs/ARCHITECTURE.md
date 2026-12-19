@@ -132,12 +132,19 @@ FinGuard separates business payment workflows from financial execution and accou
 - PostgreSQL database setup (Docker via WSL), initial SQLAlchemy ORM models (`Account`, `Transaction`, `LedgerEntry`, `AuditEvent`), and empty Alembic `0001_baseline`.
 - Least-privilege database security setup (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`, initial grants/default-privileges, startup privilege guard) and Stage 1 Pytest suite.
 
-### Stage 2 — Simulated Bank Domain (Design Approved; In Progress)
-- Immutable `Money` value type (`services/bank/app/money.py` — implemented).
-- Stage 2 domain entities (`beneficiaries`, `invoices`, `payments`), approved Stage 1 model extensions (`opening_balance`, partial reversal uniqueness index, `AuditEvent.payment_id` FK), column-level `UPDATE` hardening, append-only & deferred double-entry/balance triggers, synthetic seed data, and RBAC API + permission-matrix tests (pending implementation).
+### Stage 2 — Simulated Bank Domain (Completed)
+- Immutable `Money` value type (`services/bank/app/money.py`).
+- Stage 2 domain entities (`beneficiaries`, `invoices`, `payments`), approved Stage 1 model extensions (`opening_balance`, partial reversal uniqueness index, `AuditEvent.payment_id` FK), column-level `UPDATE` hardening, append-only & hash-chain (`0007`) & deferred double-entry/balance triggers, synthetic seed data (`services/bank/app/seed.py`), and RBAC API + permission-matrix tests.
 
-### Stages 3–8 — Security Controls, Agent & Evaluation (Planned)
-- **Stage 3 — Deterministic Security Gateway:** Invoice binding, allowlist checks, limits, duplicate prevention, explicit gateway decisions, and audit verification.
+### Stage 3 — Deterministic Security Gateway & Enforcement (Completed through Stage 3F)
+- **Stage 3A:** Threat model, policy rules (`POL-001`–`POL-007`), and ADRs (`0007`–`0009`).
+- **Stage 3B:** Beneficiary allowlisting & cooling-off timestamp enforcement (`0010_beneficiary_allowlisted_at`).
+- **Stage 3C:** `pending_review` lifecycle, `payment_reservations`, and POL-004 capacity accounting (`0011_payment_reservations`).
+- **Stage 3D:** Pure deterministic Policy Engine (`services/bank/app/policy/`).
+- **Stage 3E:** Deterministic Security Gateway (`services/bank/app/security/`).
+- **Stage 3F:** Bank API integration (`services/bank/app/services/gateway_context_service.py`, `payment_service.py`, `api/payments.py`, `api/dependencies.py`) enforcing `SecurityGateway.evaluate(...)` under canonical ADR 0008 PostgreSQL row locks, configuration-backed account allowlists, server-loaded `PolicyConfiguration`, atomic payment/reservation/audit persistence, concurrent idempotency recovery, active reservation release on cancellation, and isolated development seeding.
+
+### Stages 4–8 — Approvals, Agent & Evaluation (Planned)
 - **Stage 4 — Approvals & Execution:** Cryptographically payload-bound human approvals, separation of duties, atomic execution, full reversals, and idempotent recovery.
 - **Stage 5 — Agent Service:** LangGraph orchestration, optional Gemini Developer API integration, and deterministic mock LLM for CI.
 - **Stage 6 — Frontend Dashboard:** React + TypeScript UI limited initially to agent runs/human approvals, ledger explorer, and evaluation dashboard.
