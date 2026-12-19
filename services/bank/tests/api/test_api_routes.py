@@ -1,7 +1,8 @@
 """Comprehensive API tests for all 20 Stage 2 Section 6D Bank Service endpoints."""
 
 from collections.abc import Generator
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import uuid
 
@@ -23,13 +24,18 @@ from app.models.enums import (
     BeneficiaryStatus,
     InvoiceStatus,
     LedgerEntryType,
+    PaymentReservationStatus,
     PaymentStatus,
     TransactionType,
 )
 from app.money import INT64_MAX
+from app.policy import PolicyConfiguration, PolicyVerdict
+from app.schemas.account import AccountCreate
 from app.schemas.common import ActorContext
 from app.schemas.transaction import InternalTransactionCreate
+from app.services.account_service import AccountService
 from app.services.ledger_service import LedgerService
+from app.services.reservation_service import ReservationService
 
 TEST_TOKENS: dict[str, str] = {
     "agent_service": "test-agent-service-token-0123456789abcdef",
@@ -68,18 +74,44 @@ def _auth_header(role: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {TEST_TOKENS[role]}"}
 
 
-def _build_test_settings() -> Settings:
+def _make_test_policy_config() -> PolicyConfiguration:
+    """Explicit test PolicyConfiguration for Stage 3F API integration tests."""
+    return PolicyConfiguration(
+        config_version="2026.12.19-api-routes-test",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_000,
+        single_payment_review_enabled=False,
+        period_spend_limit_minor=20_000_000,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=0,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
+
+
+def _build_test_settings(
+    authorized_account_ids_by_role: dict[str, tuple[uuid.UUID, ...]] | None = None,
+) -> Settings:
     """Create isolated test Settings with hashed bearer tokens for all 5 principals."""
+    acl_map = authorized_account_ids_by_role or {}
     principals = (
         AuthPrincipalConfig(
             principal_id="agent-langgraph-1",
             principal_type=PrincipalType.AGENT_SERVICE.value,
             token_digests=(SecretStr(hash_bearer_token(TEST_TOKENS["agent_service"])),),
+            authorized_account_ids=acl_map.get("agent_service", ()),
         ),
         AuthPrincipalConfig(
             principal_id="op-alice",
             principal_type=PrincipalType.OPERATOR.value,
             token_digests=(SecretStr(hash_bearer_token(TEST_TOKENS["operator"])),),
+            authorized_account_ids=acl_map.get("operator", ()),
         ),
         AuthPrincipalConfig(
             principal_id="appr-bob",
@@ -106,6 +138,93 @@ def _build_test_settings() -> Settings:
         auth_principals=principals,
         _env_file=None,
     )
+
+
+@contextmanager
+def _gateway_api_env(
+    *,
+    account_number: str = "OP-PAY-001",
+    balance_minor: int = 1_000_000,
+) -> Generator[tuple[TestClient, sessionmaker[Session], uuid.UUID], None, None]:
+    """Yield TestClient + session_factory with a funded, authorized operating account & policy."""
+    engine = create_db_engine(
+        Settings(database_url=SecretStr("sqlite+pysqlite:///:memory:"), _env_file=None)
+    )
+
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_foreign_keys(
+        dbapi_connection: Any,
+        _connection_record: Any,
+    ) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    Base.metadata.create_all(engine)
+    session_factory = create_session_factory(engine)
+    setup_admin = ActorContext(actor_type=PrincipalType.ADMIN, actor_id="admin-root")
+    with session_factory() as setup_session:
+        clearing = AccountService.create_account(
+            setup_session,
+            AccountCreate(
+                account_number=f"CL-{account_number}",
+                owner_name="Clearing",
+                account_type=AccountType.CLEARING,
+                currency="INR",
+            ),
+            setup_admin,
+        )
+        operating = AccountService.create_account(
+            setup_session,
+            AccountCreate(
+                account_number=account_number,
+                owner_name="Authorized Ops",
+                account_type=AccountType.OPERATING,
+                currency="INR",
+            ),
+            setup_admin,
+        )
+        LedgerService.post_internal_transaction(
+            setup_session,
+            InternalTransactionCreate(
+                idempotency_key=f"fund-{account_number}",
+                source_account_id=clearing.id,
+                destination_account_id=operating.id,
+                transaction_type=TransactionType.SIMULATED_CREDIT,
+                amount_minor=balance_minor,
+                currency="INR",
+            ),
+            setup_admin,
+        )
+        operating_id = operating.id
+
+    application = create_app(
+        settings=_build_test_settings(
+            authorized_account_ids_by_role={
+                "agent_service": (operating_id,),
+                "operator": (operating_id,),
+            }
+        ),
+        policy_config=_make_test_policy_config(),
+    )
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        session = session_factory()
+        try:
+            yield session
+        except Exception:
+            session.rollback()
+            raise
+        finally:
+            session.close()
+
+    application.dependency_overrides[get_db] = _override_get_db
+    try:
+        with TestClient(application) as test_client:
+            yield test_client, session_factory, operating_id
+    finally:
+        application.dependency_overrides.clear()
+        engine.dispose()
 
 
 @pytest.fixture
@@ -486,80 +605,94 @@ def test_invoices_endpoints_end_to_end_and_dynamic_overdue(
     assert dispute_res.json()["is_overdue"] is False
 
 
-def test_payments_endpoints_propose_idempotency_list_get_and_cancel(
-    api_env: tuple[TestClient, sessionmaker[Session]],
-) -> None:
-    """POST propose (plus replay), GET list/by-id, and POST cancel work atomically."""
-    client, _ = api_env
-
-    operating = _create_account_via_api(
+def test_payments_endpoints_propose_idempotency_list_get_and_cancel() -> None:
+    """POST propose (Gateway ALLOW + replay), GET list/by-id, and POST cancel + reservation release work."""
+    with _gateway_api_env(account_number="OP-PAY-001") as (
         client,
-        account_number="OP-PAY-001",
-        account_type=AccountType.OPERATING.value,
-    )
-    ben = _create_beneficiary_via_api(
-        client,
-        code="BEN-PAY",
-        bank_account_number="501000778899",
-        routing_code="ICIC0002222",
-    )
-    inv = _create_invoice_via_api(
-        client,
-        invoice_number="INV-PAY-001",
-        beneficiary_id=ben["id"],
-        amount_minor=75_000,
-    )
+        session_factory,
+        operating_id,
+    ):
+        ben = _create_beneficiary_via_api(
+            client,
+            code="BEN-PAY",
+            bank_account_number="501000778899",
+            routing_code="ICIC0002222",
+        )
+        today = clock.utc_now().date()
+        inv = _create_invoice_via_api(
+            client,
+            invoice_number="INV-PAY-001",
+            beneficiary_id=ben["id"],
+            amount_minor=75_000,
+            issued_date=(today - timedelta(days=2)).isoformat(),
+            due_date=(today + timedelta(days=10)).isoformat(),
+        )
 
-    proposed = _propose_payment_via_api(
-        client,
-        role="agent_service",
-        idempotency_key="idem-pay-api-1",
-        invoice_id=inv["id"],
-        beneficiary_id=ben["id"],
-        source_account_id=operating["id"],
-        amount_minor=75_000,
-    )
-    assert proposed["status"] == PaymentStatus.PROPOSED.value
-    assert proposed["proposed_by_type"] == "agent_service"
-    assert proposed["proposed_by_id"] == "agent-langgraph-1"
-    assert proposed["transaction_id"] is None
+        proposed = _propose_payment_via_api(
+            client,
+            role="agent_service",
+            idempotency_key="idem-pay-api-1",
+            invoice_id=inv["id"],
+            beneficiary_id=ben["id"],
+            source_account_id=str(operating_id),
+            amount_minor=75_000,
+        )
+        assert proposed["status"] == PaymentStatus.GATEWAY_APPROVED.value
+        assert proposed["gateway_decision_audit_id"] is not None
+        assert proposed["proposed_by_type"] == "agent_service"
+        assert proposed["proposed_by_id"] == "agent-langgraph-1"
+        assert proposed["transaction_id"] is None
 
-    # Idempotent replay returns identical payment without creating a duplicate.
-    replayed = _propose_payment_via_api(
-        client,
-        role="agent_service",
-        idempotency_key="idem-pay-api-1",
-        invoice_id=inv["id"],
-        beneficiary_id=ben["id"],
-        source_account_id=operating["id"],
-        amount_minor=75_000,
-    )
-    assert replayed["id"] == proposed["id"]
-    assert replayed["payment_reference"] == proposed["payment_reference"]
+        # Idempotent replay returns identical payment without creating a duplicate.
+        replayed = _propose_payment_via_api(
+            client,
+            role="agent_service",
+            idempotency_key="idem-pay-api-1",
+            invoice_id=inv["id"],
+            beneficiary_id=ben["id"],
+            source_account_id=str(operating_id),
+            amount_minor=75_000,
+        )
+        assert replayed["id"] == proposed["id"]
+        assert replayed["payment_reference"] == proposed["payment_reference"]
 
-    list_res = client.get(
-        "/api/v1/payments",
-        params={"status": "proposed", "proposed_by_type": "agent_service"},
-        headers=_auth_header("operator"),
-    )
-    assert list_res.status_code == 200
-    assert [row["id"] for row in list_res.json()] == [proposed["id"]]
+        list_res = client.get(
+            "/api/v1/payments",
+            params={"status": "gateway_approved", "proposed_by_type": "agent_service"},
+            headers=_auth_header("operator"),
+        )
+        assert list_res.status_code == 200
+        assert [row["id"] for row in list_res.json()] == [proposed["id"]]
 
-    get_res = client.get(
-        f"/api/v1/payments/{proposed['id']}",
-        headers=_auth_header("agent_service"),
-    )
-    assert get_res.status_code == 200
-    assert get_res.json()["id"] == proposed["id"]
+        get_res = client.get(
+            f"/api/v1/payments/{proposed['id']}",
+            headers=_auth_header("agent_service"),
+        )
+        assert get_res.status_code == 200
+        assert get_res.json()["id"] == proposed["id"]
 
-    cancel_res = client.post(
-        f"/api/v1/payments/{proposed['id']}/cancel",
-        json={"cancellation_reason": "Operator cancelled proposal"},
-        headers=_auth_header("operator"),
-    )
-    assert cancel_res.status_code == 200
-    assert cancel_res.json()["status"] == PaymentStatus.CANCELLED.value
-    assert cancel_res.json()["cancellation_reason"] == "Operator cancelled proposal"
+        with session_factory() as check_session:
+            active_res = ReservationService.get_by_payment_id(
+                check_session, uuid.UUID(proposed["id"])
+            )
+            assert active_res is not None
+            assert active_res.status == PaymentReservationStatus.ACTIVE.value
+
+        cancel_res = client.post(
+            f"/api/v1/payments/{proposed['id']}/cancel",
+            json={"cancellation_reason": "Operator cancelled proposal"},
+            headers=_auth_header("operator"),
+        )
+        assert cancel_res.status_code == 200
+        assert cancel_res.json()["status"] == PaymentStatus.CANCELLED.value
+        assert cancel_res.json()["cancellation_reason"] == "Operator cancelled proposal"
+
+        with session_factory() as check_session:
+            released_res = ReservationService.get_by_payment_id(
+                check_session, uuid.UUID(proposed["id"])
+            )
+            assert released_res is not None
+            assert released_res.status == PaymentReservationStatus.RELEASED.value
 
 
 def test_transactions_ledger_and_audit_read_endpoints_end_to_end(
@@ -979,68 +1112,89 @@ def test_domain_errors_map_to_expected_http_responses(
         == 422
     )
 
-    # Valid proposal -> idempotency conflict (409) & active invoice conflict (409).
-    pay = _propose_payment_via_api(
-        client,
-        idempotency_key="idem-err-pay-1",
-        invoice_id=inv["id"],
-        beneficiary_id=ben["id"],
-        source_account_id=operating["id"],
-        amount_minor=50_000,
-    )
-    assert (
-        client.post(
-            "/api/v1/payments",
-            json={
-                "idempotency_key": "idem-err-pay-1",
-                "invoice_id": inv["id"],
-                "beneficiary_id": ben["id"],
-                "source_account_id": operating["id"],
-                "amount_minor": 50_001,
-            },
-            headers=_auth_header("operator"),
-        ).status_code
-        == 409
-    )
-    assert (
-        client.post(
-            "/api/v1/payments",
-            json={
-                "idempotency_key": "idem-err-pay-2",
-                "invoice_id": inv["id"],
-                "beneficiary_id": ben["id"],
-                "source_account_id": operating["id"],
-                "amount_minor": 50_000,
-            },
-            headers=_auth_header("operator"),
-        ).status_code
-        == 409
-    )
+    # Valid authorized proposal -> gateway_approved (201) -> idempotency conflict (409) & active invoice conflict (409).
+    with _gateway_api_env(account_number="OP-ERR-GW-001") as (
+        gw_client,
+        _gw_sf,
+        gw_operating_id,
+    ):
+        gw_ben = _create_beneficiary_via_api(
+            gw_client,
+            code="BEN-ERR-GW",
+            bank_account_number="501000889922",
+            routing_code="SBIN0008899",
+        )
+        today = clock.utc_now().date()
+        gw_inv = _create_invoice_via_api(
+            gw_client,
+            invoice_number="INV-ERR-GW-001",
+            beneficiary_id=gw_ben["id"],
+            amount_minor=50_000,
+            issued_date=(today - timedelta(days=2)).isoformat(),
+            due_date=(today + timedelta(days=10)).isoformat(),
+        )
+        pay = _propose_payment_via_api(
+            gw_client,
+            idempotency_key="idem-err-pay-1",
+            invoice_id=gw_inv["id"],
+            beneficiary_id=gw_ben["id"],
+            source_account_id=str(gw_operating_id),
+            amount_minor=50_000,
+        )
+        assert pay["status"] == PaymentStatus.GATEWAY_APPROVED.value
+        assert (
+            gw_client.post(
+                "/api/v1/payments",
+                json={
+                    "idempotency_key": "idem-err-pay-1",
+                    "invoice_id": gw_inv["id"],
+                    "beneficiary_id": gw_ben["id"],
+                    "source_account_id": str(gw_operating_id),
+                    "amount_minor": 50_001,
+                },
+                headers=_auth_header("operator"),
+            ).status_code
+            == 409
+        )
+        assert (
+            gw_client.post(
+                "/api/v1/payments",
+                json={
+                    "idempotency_key": "idem-err-pay-2",
+                    "invoice_id": gw_inv["id"],
+                    "beneficiary_id": gw_ben["id"],
+                    "source_account_id": str(gw_operating_id),
+                    "amount_minor": 50_000,
+                },
+                headers=_auth_header("operator"),
+            ).status_code
+            == 409
+        )
 
-    # Cancel once (200), then cancelling again fails 409 AND records payment.cancel.denied audit.
-    assert (
-        client.post(
+        # Cancel once (200), then cancelling again fails 409 AND records payment.cancel.denied audit.
+        assert (
+            gw_client.post(
+                f"/api/v1/payments/{pay['id']}/cancel",
+                json={"cancellation_reason": "First cancel"},
+                headers=_auth_header("operator"),
+            ).status_code
+            == 200
+        )
+        second_cancel = gw_client.post(
             f"/api/v1/payments/{pay['id']}/cancel",
-            json={"cancellation_reason": "First cancel"},
+            json={"cancellation_reason": "Second cancel"},
             headers=_auth_header("operator"),
-        ).status_code
-        == 200
-    )
-    second_cancel = client.post(
-        f"/api/v1/payments/{pay['id']}/cancel",
-        json={"cancellation_reason": "Second cancel"},
-        headers=_auth_header("operator"),
-    )
-    assert second_cancel.status_code == 409
+        )
+        assert second_cancel.status_code == 409
 
-    audit_res = client.get(
-        "/api/v1/audit-events",
-        params={"payment_id": pay["id"], "event_type": "payment.cancel.denied"},
-        headers=_auth_header("admin"),
-    )
-    assert audit_res.status_code == 200
-    assert len(audit_res.json()) == 1
-    assert audit_res.json()[0]["outcome"] == "denied"
+        audit_res = gw_client.get(
+            "/api/v1/audit-events",
+            params={"payment_id": pay["id"], "event_type": "payment.cancel.denied"},
+            headers=_auth_header("admin"),
+        )
+        assert audit_res.status_code == 200
+        assert len(audit_res.json()) == 1
+        assert audit_res.json()[0]["outcome"] == "denied"
 
     # PersistenceError maps to sanitized 500 without leaking raw SQL.
     from app.services.account_service import AccountService

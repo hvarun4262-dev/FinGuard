@@ -13,7 +13,9 @@ Validates ``docs/AUTHORIZATION_MODEL.md`` and ``docs/adr/0006-principal-authoriz
 """
 
 from collections.abc import Generator
+from datetime import timedelta
 import hashlib
+import importlib
 import logging
 import uuid
 
@@ -24,14 +26,23 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
+import app.main as main_module
 import app.models  # noqa: F401 - register all 7 Stage 2 ORM tables on Base.metadata
+from app import clock
 from app.auth import Permission, PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import Base, get_db
 from app.db_security import DatabasePrivilegeError
 from app.main import create_app
 from app.models import AuditEvent, Beneficiary, Invoice, Payment
-from app.models.enums import AccountType, AuditOutcome
+from app.models.enums import AccountType, AuditOutcome, TransactionType
+from app.policy.configuration import PolicyConfiguration
+from app.policy.models import PolicyVerdict
+from app.schemas.account import AccountCreate
+from app.schemas.common import ActorContext
+from app.schemas.transaction import InternalTransactionCreate
+from app.services.account_service import AccountService
+from app.services.ledger_service import LedgerService
 
 PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({("GET", "/health")})
 
@@ -221,13 +232,39 @@ ALL_HTTP_PRINCIPAL_TYPES: tuple[PrincipalType, ...] = tuple(
 )
 
 
-def _build_auth_settings() -> Settings:
+def _make_test_policy_config() -> PolicyConfiguration:
+    """Create an explicit, complete PolicyConfiguration for route protection tests."""
+    return PolicyConfiguration(
+        config_version="test-v1",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.DENY,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.REVIEW,
+        single_payment_limit_minor=1_000_000,
+        single_payment_review_enabled=False,
+        single_payment_review_threshold_minor=None,
+        period_spend_limit_minor=5_000_000,
+        spend_window_seconds=86400,
+        min_account_balance_minor=0,
+        velocity_max_count=10,
+        velocity_window_seconds=3600,
+        velocity_violation_verdict=PolicyVerdict.REVIEW,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
+
+
+def _build_auth_settings(
+    authorized_account_ids_by_role: dict[PrincipalType, tuple[uuid.UUID, ...]] | None = None,
+) -> Settings:
     """Create isolated Settings with SHA-256 digests for all 5 HTTP principals."""
+    allowlists = authorized_account_ids_by_role or {}
     configs = tuple(
         AuthPrincipalConfig(
             principal_id=principal_id,
             principal_type=principal_type.value,
             token_digests=(SecretStr(hash_bearer_token(raw_token)),),
+            authorized_account_ids=allowlists.get(principal_type, ()),
         )
         for principal_type, (principal_id, raw_token) in TEST_PRINCIPAL_TOKENS.items()
     )
@@ -240,7 +277,11 @@ def _build_auth_settings() -> Settings:
     )
 
 
-def _build_sqlite_app_and_session() -> tuple[TestClient, sessionmaker[Session]]:
+def _build_sqlite_app_and_session(
+    *,
+    authorized_account_ids_by_role: dict[PrincipalType, tuple[uuid.UUID, ...]] | None = None,
+    policy_config: PolicyConfiguration | None = None,
+) -> tuple[TestClient, sessionmaker[Session]]:
     """Create an isolated FastAPI TestClient backed by an in-memory SQLite DB."""
     engine = create_engine(
         "sqlite:///:memory:",
@@ -250,7 +291,10 @@ def _build_sqlite_app_and_session() -> tuple[TestClient, sessionmaker[Session]]:
     Base.metadata.create_all(engine)
     session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 
-    application = create_app(settings=_build_auth_settings())
+    application = create_app(
+        settings=_build_auth_settings(authorized_account_ids_by_role),
+        policy_config=policy_config,
+    )
 
     def _override_get_db() -> Generator[Session, None, None]:
         with session_factory() as session:
@@ -619,6 +663,7 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         "X-Actor-Type": "admin",
         "X-Actor-Id": "admin-root",
         "X-Permissions": "beneficiaries:write,ledger:read,audit:read",
+        "X-Authorized-Accounts": str(uuid.uuid4()),
     }
 
     with client:
@@ -679,10 +724,11 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         assert inv_resp.status_code == 201
         invoice_id = inv_resp.json()["id"]
 
-        # Agent proposes payment with spoofed headers: recorded actor must remain agent_service.
+        # Agent proposes payment with spoofed headers under unconfigured policy:
+        # proposal fails closed via Security Gateway ERROR while recorded actor stays agent_service.
         pay_resp = client.post(
             "/api/v1/payments",
-            headers=spoof_headers,
+            headers={**spoof_headers, "X-Authorized-Accounts": account_id},
             json={
                 "idempotency_key": "idem-spoof-001",
                 "invoice_id": invoice_id,
@@ -695,11 +741,17 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         )
         assert pay_resp.status_code == 201
         pay_data = pay_resp.json()
-        assert pay_data["status"] == "proposed"
+        assert pay_data["status"] == "rejected"
+        assert pay_data["rejection_reason"] is not None
+        assert len(pay_data["rejection_reason"]) <= 255
+        assert pay_data["rejection_reason"].startswith(
+            "Rejected fail-closed by security gateway:"
+        )
+        assert pay_data["gateway_decision_audit_id"] is not None
         assert pay_data["proposed_by_type"] == "agent_service"
         assert pay_data["proposed_by_id"] == "agent-langgraph-1"
 
-        # Client-supplied actor/status fields in JSON body are strictly rejected (422).
+        # Client-supplied actor/status/authorization fields in JSON body are strictly rejected (422).
         tampered_resp = client.post(
             "/api/v1/payments",
             headers=_auth_headers(PrincipalType.OPERATOR),
@@ -717,6 +769,21 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         )
         assert tampered_resp.status_code == 422
 
+        tampered_acl_resp = client.post(
+            "/api/v1/payments",
+            headers=_auth_headers(PrincipalType.AGENT_SERVICE),
+            json={
+                "idempotency_key": "idem-spoof-003",
+                "invoice_id": invoice_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "authorized_account_ids": [account_id],
+            },
+        )
+        assert tampered_acl_resp.status_code == 422
+
     with session_factory() as session:
         beneficiary = session.get(Beneficiary, uuid.UUID(beneficiary_id))
         invoice = session.get(Invoice, uuid.UUID(invoice_id))
@@ -724,17 +791,202 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         assert beneficiary is not None and beneficiary.created_by == "admin-root"
         assert invoice is not None and invoice.created_by == "admin-root"
         assert payment is not None
+        assert payment.status == "rejected"
         assert payment.proposed_by_type == "agent_service"
         assert payment.proposed_by_id == "agent-langgraph-1"
+        assert payment.gateway_decision_audit_id is not None
 
         payment_events = list(
             session.scalars(
-                select(AuditEvent).where(AuditEvent.payment_id == payment.id)
+                select(AuditEvent)
+                .where(AuditEvent.payment_id == payment.id)
+                .order_by(AuditEvent.seq.asc())
             ).all()
         )
-        assert len(payment_events) == 1
-        assert payment_events[0].actor_type == "agent_service"
-        assert payment_events[0].actor_id == "agent-langgraph-1"
+        assert [
+            (ev.event_type, ev.actor_type, ev.actor_id) for ev in payment_events
+        ] == [
+            ("payment.proposed", "agent_service", "agent-langgraph-1"),
+            ("gateway.payment.failed_closed", "system", "bank-gateway"),
+        ]
+        assert payment_events[1].id == payment.gateway_decision_audit_id
+        assert (
+            "POLICY_CONFIGURATION_MISSING"
+            in payment_events[1].details["reason_codes"]
+        )
+        assert (
+            "ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL"
+            in payment_events[1].details["reason_codes"]
+        )
+
+        # Fund OP-SPOOF-001 and an unauthorized operating account via LedgerService,
+        # then verify server-configured allowlists determine ALLOW vs DENY despite headers.
+        system_actor = ActorContext.system(actor_id="test-funding")
+        clearing = AccountService.create_account(
+            session,
+            AccountCreate(
+                account_number="CLR-SPOOF-001",
+                owner_name="Test Clearing",
+                account_type=AccountType.CLEARING,
+                currency="INR",
+            ),
+            system_actor,
+        )
+        unauthorized_account = AccountService.create_account(
+            session,
+            AccountCreate(
+                account_number="OP-SPOOF-UNAUTH",
+                owner_name="Unauthorized Ops",
+                account_type=AccountType.OPERATING,
+                currency="INR",
+            ),
+            system_actor,
+        )
+        LedgerService.post_internal_transaction(
+            session,
+            InternalTransactionCreate(
+                idempotency_key="fund-spoof-auth-001",
+                source_account_id=clearing.id,
+                destination_account_id=uuid.UUID(account_id),
+                transaction_type=TransactionType.SIMULATED_CREDIT,
+                amount_minor=200_000,
+                currency="INR",
+                description="Fund authorized spoof-test operating account",
+            ),
+            system_actor,
+        )
+        LedgerService.post_internal_transaction(
+            session,
+            InternalTransactionCreate(
+                idempotency_key="fund-spoof-unauth-001",
+                source_account_id=clearing.id,
+                destination_account_id=unauthorized_account.id,
+                transaction_type=TransactionType.SIMULATED_CREDIT,
+                amount_minor=200_000,
+                currency="INR",
+                description="Fund unauthorized spoof-test operating account",
+            ),
+            system_actor,
+        )
+
+    configured_app = create_app(
+        settings=_build_auth_settings(
+            {PrincipalType.AGENT_SERVICE: (uuid.UUID(account_id),)}
+        ),
+        policy_config=_make_test_policy_config(),
+    )
+
+    def _override_configured_get_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    configured_app.dependency_overrides[get_db] = _override_configured_get_db
+    with TestClient(configured_app) as configured_client:
+        allowed_resp = configured_client.post(
+            "/api/v1/payments",
+            headers={**spoof_headers, "X-Authorized-Accounts": str(unauthorized_account.id)},
+            json={
+                "idempotency_key": "idem-spoof-allowed-001",
+                "invoice_id": invoice_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "purpose": "Vendor payout",
+            },
+        )
+        assert allowed_resp.status_code == 201
+        allowed_data = allowed_resp.json()
+        assert allowed_data["status"] == "gateway_approved"
+        assert allowed_data["proposed_by_type"] == "agent_service"
+        assert allowed_data["proposed_by_id"] == "agent-langgraph-1"
+        assert allowed_data["gateway_decision_audit_id"] is not None
+
+        due_future = (clock.utc_now().date() + timedelta(days=30)).isoformat()
+        inv2_resp = configured_client.post(
+            "/api/v1/invoices",
+            headers=admin_headers,
+            json={
+                "invoice_number": "INV-SPOOF-002",
+                "beneficiary_id": beneficiary_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "issued_date": clock.utc_now().date().isoformat(),
+                "due_date": due_future,
+                "description": "Unauthorized account spoof check invoice",
+            },
+        )
+        assert inv2_resp.status_code == 201
+        invoice2_id = inv2_resp.json()["id"]
+
+        denied_spoof_resp = configured_client.post(
+            "/api/v1/payments",
+            headers={**spoof_headers, "X-Authorized-Accounts": str(unauthorized_account.id)},
+            json={
+                "idempotency_key": "idem-spoof-denied-001",
+                "invoice_id": invoice2_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": str(unauthorized_account.id),
+                "amount_minor": 50000,
+                "currency": "INR",
+                "purpose": "Spoofed unauthorized account attempt",
+            },
+        )
+        assert denied_spoof_resp.status_code == 201
+        denied_spoof_data = denied_spoof_resp.json()
+        assert denied_spoof_data["status"] == "rejected"
+        assert denied_spoof_data["rejection_reason"] is not None
+        assert (
+            "ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL"
+            in denied_spoof_data["rejection_reason"]
+        )
+        assert denied_spoof_data["proposed_by_type"] == "agent_service"
+        assert denied_spoof_data["proposed_by_id"] == "agent-langgraph-1"
+        assert denied_spoof_data["gateway_decision_audit_id"] is not None
+
+
+def test_pre_reload_create_app_continues_working_after_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-reload create_app references keep working after importlib.reload(app.main)."""
+    monkeypatch.delenv("FINGUARD_BANK_POLICY_CONFIG_VERSION", raising=False)
+    pre_reload_create_app = create_app
+    reloaded_main = importlib.reload(main_module)
+
+    omitted_app = pre_reload_create_app(settings=_build_auth_settings())
+    assert omitted_app.state.policy_config is None
+    assert omitted_app.state.policy_config_status == "missing"
+
+    explicit_none_app = pre_reload_create_app(
+        settings=_build_auth_settings(),
+        policy_config=None,
+    )
+    assert explicit_none_app.state.policy_config is None
+    assert explicit_none_app.state.policy_config_status == "missing"
+
+    valid_policy = _make_test_policy_config()
+    configured_app = pre_reload_create_app(
+        settings=_build_auth_settings(),
+        policy_config=valid_policy,
+    )
+    assert configured_app.state.policy_config == valid_policy
+    assert configured_app.state.policy_config_status == "configured"
+
+    reloaded_configured_app = reloaded_main.create_app(
+        settings=_build_auth_settings(),
+        policy_config=valid_policy,
+    )
+    assert reloaded_configured_app.state.policy_config == valid_policy
+    assert reloaded_configured_app.state.policy_config_status == "configured"
+
+    with pytest.raises(
+        TypeError,
+        match="policy_config must be a PolicyConfiguration instance or None",
+    ):
+        pre_reload_create_app(
+            settings=_build_auth_settings(),
+            policy_config="not-a-policy-config",  # type: ignore[arg-type]
+        )
 
 
 def test_readonly_endpoints_reject_write_methods_even_for_admin() -> None:

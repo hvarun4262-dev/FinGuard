@@ -8,6 +8,7 @@ manual seed setup.
 """
 
 from collections.abc import Generator
+from datetime import timedelta
 import uuid
 
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 import app.models  # noqa: F401 - register all 7 Stage 2 ORM tables on Base.metadata
+from app import clock
 from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import Base, get_db
@@ -41,10 +43,12 @@ from app.models.enums import (
     AccountStatus,
     AccountType,
     AuditOutcome,
+    PaymentReservationStatus,
     PaymentStatus,
     TransactionStatus,
     TransactionType,
 )
+from app.policy import PolicyConfiguration, PolicyVerdict
 from app.schemas.account import AccountCreate
 from app.schemas.common import ActorContext
 from app.schemas.transaction import InternalTransactionCreate, ReversalTransactionCreate
@@ -52,6 +56,7 @@ from app.seed import SeedSafetyError, seed_development_data, validate_cli_seed_t
 from app.services.account_service import AccountService
 from app.services.audit_service import AuditService
 from app.services.ledger_service import LedgerService
+from app.services.reservation_service import ReservationService
 
 TEST_TOKENS: dict[PrincipalType, tuple[str, str]] = {
     PrincipalType.AGENT_SERVICE: ("agent-langgraph-1", "wf-agent-token-001"),
@@ -62,13 +67,38 @@ TEST_TOKENS: dict[PrincipalType, tuple[str, str]] = {
 }
 
 
-def _auth_settings() -> Settings:
+def _make_test_policy_config() -> PolicyConfiguration:
+    """Explicit test PolicyConfiguration for Stage 3F workflow tests."""
+    return PolicyConfiguration(
+        config_version="2026.12.19-stage2-wf-test",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_000,
+        single_payment_review_enabled=False,
+        period_spend_limit_minor=20_000_000,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=0,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
+
+
+def _auth_settings(
+    authorized_account_ids_by_role: dict[PrincipalType, tuple[uuid.UUID, ...]] | None = None,
+) -> Settings:
     """Build isolated Settings with SHA-256 token digests for all 5 HTTP principals."""
+    acl_map = authorized_account_ids_by_role or {}
     configs = tuple(
         AuthPrincipalConfig(
             principal_id=principal_id,
             principal_type=principal_type.value,
             token_digests=(SecretStr(hash_bearer_token(raw_token)),),
+            authorized_account_ids=acl_map.get(principal_type, ()),
         )
         for principal_type, (principal_id, raw_token) in TEST_TOKENS.items()
     )
@@ -79,6 +109,74 @@ def _auth_settings() -> Settings:
         auth_principals=configs,
         _env_file=None,
     )
+
+
+def _create_isolated_gateway_env(
+    *,
+    operating_account_number: str = "OP-WF-PRE-001",
+    operating_balance_minor: int = 1_000_000,
+) -> tuple[TestClient, sessionmaker[Session], Account, Account]:
+    """Create SQLite DB with funded clearing/operating accounts, explicit ACLs, and policy."""
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+    setup_admin = ActorContext(actor_type=PrincipalType.ADMIN, actor_id="admin-root")
+    with session_factory() as setup_session:
+        clearing = AccountService.create_account(
+            setup_session,
+            AccountCreate(
+                account_number=f"CL-{operating_account_number}",
+                owner_name="Workflow Clearing",
+                account_type=AccountType.CLEARING,
+                currency="INR",
+            ),
+            setup_admin,
+        )
+        operating = AccountService.create_account(
+            setup_session,
+            AccountCreate(
+                account_number=operating_account_number,
+                owner_name="Workflow Operations",
+                account_type=AccountType.OPERATING,
+                currency="INR",
+            ),
+            setup_admin,
+        )
+        if operating_balance_minor > 0:
+            LedgerService.post_internal_transaction(
+                setup_session,
+                InternalTransactionCreate(
+                    idempotency_key=f"wf-fund-{operating_account_number}",
+                    source_account_id=clearing.id,
+                    destination_account_id=operating.id,
+                    transaction_type=TransactionType.SIMULATED_CREDIT,
+                    amount_minor=operating_balance_minor,
+                    currency="INR",
+                ),
+                setup_admin,
+            )
+
+    application = create_app(
+        settings=_auth_settings(
+            authorized_account_ids_by_role={
+                PrincipalType.AGENT_SERVICE: (operating.id,),
+                PrincipalType.OPERATOR: (operating.id,),
+            }
+        ),
+        policy_config=_make_test_policy_config(),
+    )
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    application.dependency_overrides[get_db] = _override_get_db
+    return TestClient(application), session_factory, clearing, operating
 
 
 def _headers(principal_type: PrincipalType, *, correlation_id: str | None = None) -> dict[str, str]:
@@ -321,8 +419,15 @@ def test_cli_seed_safety_guard_rejects_unsafe_targets() -> None:
 
 
 def test_end_to_end_stage2_api_workflow_across_requests() -> None:
-    """Exercise full Stage 2 API lifecycle across principals and separate requests."""
-    client, session_factory = _create_isolated_env()
+    """Exercise full Bank API workflow across principals, Stage 3F Gateway ALLOW, reservations, and cancel."""
+    client, session_factory, _, authorized_operating = _create_isolated_gateway_env(
+        operating_account_number="OP-WF-AUTH-001",
+        operating_balance_minor=1_000_000,
+    )
+    account_id = str(authorized_operating.id)
+    today = clock.utc_now().date()
+    issued_str = (today - timedelta(days=2)).isoformat()
+    due_str = (today + timedelta(days=10)).isoformat()
 
     with client:
         # 1. Public health check works without authentication.
@@ -342,12 +447,12 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
             },
         )
         assert acct_resp.status_code == 201
-        account_id = acct_resp.json()["id"]
+        created_account_id = acct_resp.json()["id"]
         assert acct_resp.json()["balance_minor"] == 0
         assert acct_resp.json()["status"] == "active"
 
         acct_get = client.get(
-            f"/api/v1/accounts/{account_id}",
+            f"/api/v1/accounts/{created_account_id}",
             headers=_headers(PrincipalType.AGENT_SERVICE),
         )
         assert acct_get.status_code == 200
@@ -391,8 +496,8 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
                 "beneficiary_id": beneficiary_id,
                 "amount_minor": 125_000,
                 "currency": "INR",
-                "issued_date": "2026-12-01",
-                "due_date": "2026-12-31",
+                "issued_date": issued_str,
+                "due_date": due_str,
                 "description": "Workflow cloud service invoice",
                 "raw_source_text": "Pay INR 1250.00 to BEN-WF-001",
             },
@@ -409,7 +514,7 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
         assert inv_get.status_code == 200
         assert inv_get.json()["amount_minor"] == 125_000
 
-        # 5. Agent proposes payment (with spoofed headers that must be ignored).
+        # 5. Agent proposes payment (with spoofed headers that must be ignored) -> gateway_approved.
         propose_payload = {
             "idempotency_key": "wf-idem-pay-001",
             "invoice_id": invoice_id,
@@ -431,13 +536,14 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
         assert pay_resp.status_code == 201
         pay_data = pay_resp.json()
         payment_id = pay_data["id"]
-        assert pay_data["status"] == "proposed"
+        assert pay_data["status"] == "gateway_approved"
+        assert pay_data["gateway_decision_audit_id"] is not None
         assert pay_data["proposed_by_type"] == "agent_service"
         assert pay_data["proposed_by_id"] == "agent-langgraph-1"
         assert pay_data["transaction_id"] is None
         assert pay_data["executed_at"] is None
 
-        # 6. Idempotent replay returns the same proposal without creating duplicates.
+        # 6. Idempotent replay returns the same gateway_approved proposal without creating duplicates.
         replay_resp = client.post(
             "/api/v1/payments",
             headers=_headers(PrincipalType.AGENT_SERVICE),
@@ -446,29 +552,23 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
         assert replay_resp.status_code == 201
         assert replay_resp.json()["id"] == payment_id
 
-        # 7. Separate request verifies persistence and ZERO transactions/ledger entries.
+        # 7. Separate request verifies persistence and ZERO simulated_payout transactions.
         pay_get = client.get(
             f"/api/v1/payments/{payment_id}",
             headers=_headers(PrincipalType.OPERATOR),
         )
         assert pay_get.status_code == 200
-        assert pay_get.json()["status"] == "proposed"
+        assert pay_get.json()["status"] == "gateway_approved"
 
         tx_list = client.get(
             "/api/v1/transactions",
+            params={"transaction_type": "simulated_payout"},
             headers=_headers(PrincipalType.OPERATOR),
         )
         assert tx_list.status_code == 200
         assert tx_list.json() == []
 
-        ledger_list = client.get(
-            "/api/v1/ledger-entries",
-            headers=_headers(PrincipalType.OPERATOR),
-        )
-        assert ledger_list.status_code == 200
-        assert ledger_list.json() == []
-
-        # 8. Agent cannot cancel its own or any proposal (403); operator cancels it (200).
+        # 8. Agent cannot cancel its own or any proposal (403); operator cancels it (200) and releases hold.
         agent_cancel = client.post(
             f"/api/v1/payments/{payment_id}/cancel",
             headers=_headers(PrincipalType.AGENT_SERVICE),
@@ -508,11 +608,11 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
             },
         )
         assert pay2_resp.status_code == 201
-        assert pay2_resp.json()["status"] == "proposed"
+        assert pay2_resp.json()["status"] == "gateway_approved"
         assert pay2_resp.json()["proposed_by_type"] == "operator"
         assert pay2_resp.json()["proposed_by_id"] == "op-alice"
 
-        # 11. Query audit events for payment_id and verify denied + info events.
+        # 11. Query audit events for payment_id and verify proposal + gateway + cancellation events.
         audit_for_pay1 = client.get(
             "/api/v1/audit-events",
             params={"payment_id": payment_id},
@@ -522,30 +622,45 @@ def test_end_to_end_stage2_api_workflow_across_requests() -> None:
         pay1_events = audit_for_pay1.json()
         assert [(e["event_type"], e["outcome"]) for e in pay1_events] == [
             ("payment.proposed", "info"),
+            ("gateway.payment.allowed", "allowed"),
             ("payment.cancelled", "info"),
         ]
         assert pay1_events[0]["actor_type"] == "agent_service"
         assert pay1_events[0]["actor_id"] == "agent-langgraph-1"
-        assert pay1_events[1]["actor_type"] == "operator"
-        assert pay1_events[1]["actor_id"] == "op-alice"
+        assert pay1_events[1]["actor_type"] == "system"
+        assert pay1_events[1]["actor_id"] == "bank-gateway"
+        assert pay1_events[2]["actor_type"] == "operator"
+        assert pay1_events[2]["actor_id"] == "op-alice"
 
-    # 12. Independent DB session verifies audit hash chain and zero ledger drift.
+    # 12. Independent DB session verifies audit hash chain, reservation release, and ledger reconciliation.
     with session_factory() as verify_session:
         chain_result = AuditService.verify_chain(verify_session)
         assert chain_result.is_valid is True
+        pay1_res = ReservationService.get_by_payment_id(
+            verify_session, uuid.UUID(payment_id)
+        )
+        assert pay1_res is not None
+        assert pay1_res.status == PaymentReservationStatus.RELEASED.value
+        pay2_res = ReservationService.get_by_payment_id(
+            verify_session, uuid.UUID(pay2_resp.json()["id"])
+        )
+        assert pay2_res is not None
+        assert pay2_res.status == PaymentReservationStatus.ACTIVE.value
+
         all_events = list(
             verify_session.scalars(select(AuditEvent).order_by(AuditEvent.seq.asc())).all()
         )
-        assert [(e.event_type, e.outcome) for e in all_events] == [
+        assert [(e.event_type, e.outcome) for e in all_events[-9:]] == [
             ("account.created", AuditOutcome.ALLOWED.value),
             ("beneficiary.created", AuditOutcome.ALLOWED.value),
             ("invoice.created", AuditOutcome.ALLOWED.value),
             ("payment.proposed", AuditOutcome.INFO.value),
+            ("gateway.payment.allowed", AuditOutcome.ALLOWED.value),
             ("auth.authorization.denied", AuditOutcome.DENIED.value),
             ("payment.cancelled", AuditOutcome.INFO.value),
             ("payment.proposed", AuditOutcome.INFO.value),
+            ("gateway.payment.allowed", AuditOutcome.ALLOWED.value),
         ]
-        assert chain_result.checked_events == 7
         assert LedgerService.verify_reconciliation(verify_session).is_balanced is True
 
 
@@ -713,7 +828,14 @@ def test_ledger_posting_reversal_and_api_query_workflow() -> None:
 
 def test_negative_domain_and_state_transition_workflows() -> None:
     """Verify invalid FKs, duplicate active payments, idempotency conflicts, and illegal transitions."""
-    client, session_factory = _create_isolated_env()
+    client, session_factory, _, authorized_operating = _create_isolated_gateway_env(
+        operating_account_number="OP-NEG-001",
+        operating_balance_minor=1_000_000,
+    )
+    operating_id = str(authorized_operating.id)
+    today = clock.utc_now().date()
+    issued_str = (today - timedelta(days=2)).isoformat()
+    due_str = (today + timedelta(days=10)).isoformat()
 
     with client:
         admin_h = _headers(PrincipalType.ADMIN)
@@ -727,15 +849,6 @@ def test_negative_domain_and_state_transition_workflows() -> None:
                 "account_number": "TR-NEG-001",
                 "owner_name": "Treasury",
                 "account_type": "treasury",
-            },
-        ).json()["id"]
-        operating_id = client.post(
-            "/api/v1/accounts",
-            headers=admin_h,
-            json={
-                "account_number": "OP-NEG-001",
-                "owner_name": "Operating",
-                "account_type": "operating",
             },
         ).json()["id"]
 
@@ -777,8 +890,8 @@ def test_negative_domain_and_state_transition_workflows() -> None:
                 "invoice_number": "INV-NEG-ARCH",
                 "beneficiary_id": ben_archived_id,
                 "amount_minor": 10_000,
-                "issued_date": "2026-12-01",
-                "due_date": "2026-12-31",
+                "issued_date": issued_str,
+                "due_date": due_str,
                 "description": "Should fail",
             },
         )
@@ -805,8 +918,8 @@ def test_negative_domain_and_state_transition_workflows() -> None:
                 "invoice_number": "INV-NEG-OK",
                 "beneficiary_id": ben_id,
                 "amount_minor": 10_000,
-                "issued_date": "2026-12-01",
-                "due_date": "2026-12-31",
+                "issued_date": issued_str,
+                "due_date": due_str,
                 "description": "Valid invoice",
             },
         ).json()["id"]
@@ -851,8 +964,8 @@ def test_negative_domain_and_state_transition_workflows() -> None:
             == 422
         )
 
-        # Valid proposal created.
-        pay_id = client.post(
+        # Valid authorized proposal reaches gateway_approved -> active invoice lock holds.
+        pay_res = client.post(
             "/api/v1/payments",
             headers=op_h,
             json={
@@ -862,7 +975,10 @@ def test_negative_domain_and_state_transition_workflows() -> None:
                 "source_account_id": operating_id,
                 "amount_minor": 10_000,
             },
-        ).json()["id"]
+        )
+        assert pay_res.status_code == 201
+        assert pay_res.json()["status"] == "gateway_approved"
+        pay_id = pay_res.json()["id"]
 
         # Reusing idempotency key with different amount -> 409 conflict.
         assert (
