@@ -30,6 +30,7 @@ import logging
 import threading
 from types import MappingProxyType
 from typing import TYPE_CHECKING
+import uuid
 
 from fastapi import Depends, HTTPException, Request, status
 
@@ -242,16 +243,74 @@ def permissions_for_principal_type(value: object) -> frozenset[Permission]:
     return PRINCIPAL_TYPE_PERMISSIONS[principal_type]
 
 
+def _normalize_principal_authorized_accounts(
+    value: object,
+) -> frozenset[uuid.UUID]:
+    """Validate an immutable set of UUIDs for Principal.authorized_account_ids."""
+    if value is None or isinstance(value, (str, bytes, bytearray, dict)) or not isinstance(
+        value, (frozenset, set, tuple, list)
+    ):
+        raise AuthorizationTypeError(
+            "authorized_account_ids must be a collection of uuid.UUID values."
+        )
+    parsed: set[uuid.UUID] = set()
+    for item in value:
+        if not isinstance(item, uuid.UUID):
+            raise AuthorizationTypeError(
+                "Each authorized_account_ids entry on Principal must be a uuid.UUID."
+            )
+        parsed.add(item)
+    return frozenset(parsed)
+
+
+def _parse_configured_authorized_account_ids(
+    raw_accounts: object,
+) -> frozenset[uuid.UUID]:
+    """Parse and validate server-configured authorized_account_ids fail-closed."""
+    if raw_accounts is None:
+        return frozenset()
+    if isinstance(raw_accounts, (str, bytes, bytearray, dict)) or not isinstance(
+        raw_accounts, (Sequence, set, frozenset)
+    ):
+        raise AuthenticationConfigError(
+            "Configured authorized_account_ids must be a sequence or set of valid UUIDs."
+        )
+    parsed: set[uuid.UUID] = set()
+    for item in raw_accounts:
+        if isinstance(item, uuid.UUID):
+            parsed.add(item)
+        elif isinstance(item, str):
+            stripped = item.strip()
+            if not stripped:
+                raise AuthenticationConfigError(
+                    "Configured authorized_account_ids entries must be valid UUIDs."
+                )
+            try:
+                parsed.add(uuid.UUID(stripped))
+            except ValueError as exc:
+                raise AuthenticationConfigError(
+                    "Configured authorized_account_ids entries must be valid UUIDs."
+                ) from exc
+        else:
+            raise AuthenticationConfigError(
+                "Configured authorized_account_ids entries must be valid UUIDs."
+            )
+    return frozenset(parsed)
+
+
 @dataclass(frozen=True, slots=True)
 class Principal:
     """Immutable authenticated HTTP principal with server-derived permissions.
 
     ``permissions`` is excluded from ``__init__`` (``init=False``) so caller or
     request payloads can never supply or override granted permissions.
+    ``authorized_account_ids`` defaults to an empty ``frozenset()`` (authorizing
+    zero source accounts) and is populated strictly from server configuration.
     """
 
     principal_id: str
     principal_type: PrincipalType
+    authorized_account_ids: frozenset[uuid.UUID] = frozenset()
     permissions: frozenset[Permission] = field(init=False)
 
     def __post_init__(self) -> None:
@@ -265,8 +324,12 @@ class Principal:
             )
         resolved_type = parse_http_principal_type(self.principal_type)
         derived_permissions = PRINCIPAL_TYPE_PERMISSIONS[resolved_type]
+        frozen_accounts = _normalize_principal_authorized_accounts(
+            self.authorized_account_ids
+        )
 
         object.__setattr__(self, "principal_type", resolved_type)
+        object.__setattr__(self, "authorized_account_ids", frozen_accounts)
         object.__setattr__(self, "permissions", derived_permissions)
 
 
@@ -340,6 +403,9 @@ class BearerTokenVerifier:
             principal_id = getattr(config_item, "principal_id", None)
             principal_type = getattr(config_item, "principal_type", None)
             raw_digests = getattr(config_item, "token_digests", None)
+            raw_authorized_accounts = getattr(
+                config_item, "authorized_account_ids", ()
+            )
 
             if not isinstance(principal_id, str) or not principal_id.strip():
                 raise AuthenticationConfigError(
@@ -351,9 +417,13 @@ class BearerTokenVerifier:
                 )
             seen_principals.add(principal_id)
 
+            authorized_accounts = _parse_configured_authorized_account_ids(
+                raw_authorized_accounts
+            )
             principal = Principal(
                 principal_id=principal_id,
                 principal_type=principal_type,  # type: ignore[arg-type]
+                authorized_account_ids=authorized_accounts,
             )
 
             if (

@@ -1,9 +1,21 @@
 """Unit tests for Bank Service configuration loading."""
 
+import json
+from types import SimpleNamespace
+import uuid
+
 import pytest
 from pydantic import SecretStr, ValidationError
 
-from app.config import Settings, get_settings
+from app.auth import (
+    AuthenticationConfigError,
+    AuthorizationTypeError,
+    BearerTokenVerifier,
+    Principal,
+    PrincipalType,
+    hash_bearer_token,
+)
+from app.config import AuthPrincipalConfig, Settings, get_settings
 
 
 def _clear_bank_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -138,3 +150,85 @@ def test_unrelated_environment_variables_are_ignored(
 
     assert not hasattr(settings, "unrelated_app_secret")
     assert settings.environment == "development"
+
+
+def test_auth_principal_config_authorized_account_ids_defaults_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AuthPrincipalConfig defaults missing/empty authorized_account_ids to () and validates UUIDs."""
+    digest = hash_bearer_token("stage3f-test-token-12345678901234567890")
+    acct_1 = uuid.uuid4()
+    acct_2 = uuid.uuid4()
+
+    # Missing authorized_account_ids -> empty tuple (authorizes zero accounts)
+    cfg_default = AuthPrincipalConfig(
+        principal_id="agent-1",
+        principal_type="agent_service",
+        token_digests=(SecretStr(digest),),
+    )
+    assert cfg_default.authorized_account_ids == ()
+
+    # Null / empty authorized_account_ids -> empty tuple
+    cfg_none = AuthPrincipalConfig(
+        principal_id="agent-1",
+        principal_type="agent_service",
+        token_digests=(SecretStr(digest),),
+        authorized_account_ids=None,  # type: ignore[arg-type]
+    )
+    assert cfg_none.authorized_account_ids == ()
+
+    # Valid UUID strings & objects deduplicated
+    _clear_bank_env(monkeypatch)
+    monkeypatch.setenv(
+        "FINGUARD_BANK_AUTH_PRINCIPALS",
+        json.dumps(
+            [
+                {
+                    "principal_id": "agent-1",
+                    "principal_type": "agent_service",
+                    "token_digests": [digest],
+                    "authorized_account_ids": [str(acct_1), str(acct_2), str(acct_1)],
+                }
+            ]
+        ),
+    )
+    settings = get_settings()
+    assert len(settings.auth_principals) == 1
+    assert settings.auth_principals[0].authorized_account_ids == (acct_1, acct_2)
+
+    verifier = BearerTokenVerifier.from_settings(settings)
+    principal = verifier.verify_token("stage3f-test-token-12345678901234567890")
+    assert principal.authorized_account_ids == frozenset({acct_1, acct_2})
+
+    # Invalid UUIDs or non-sequence shapes fail validation
+    for bad_accounts in ("not-a-list", ["not-a-uuid"], [""], [123], [True], {str(acct_1): True}):
+        with pytest.raises(ValidationError):
+            AuthPrincipalConfig(
+                principal_id="agent-1",
+                principal_type="agent_service",
+                token_digests=(SecretStr(digest),),
+                authorized_account_ids=bad_accounts,  # type: ignore[arg-type]
+            )
+
+    # BearerTokenVerifier also fails closed on malformed stub configs & Principal validates UUIDs
+    bad_stub = SimpleNamespace(
+        principal_id="agent-1",
+        principal_type=PrincipalType.AGENT_SERVICE,
+        token_digests=(digest,),
+        authorized_account_ids=("bad-uuid",),
+    )
+    with pytest.raises(AuthenticationConfigError):
+        BearerTokenVerifier([bad_stub])
+
+    default_principal = Principal(
+        principal_id="agent-1",
+        principal_type=PrincipalType.AGENT_SERVICE,
+    )
+    assert default_principal.authorized_account_ids == frozenset()
+
+    with pytest.raises(AuthorizationTypeError):
+        Principal(
+            principal_id="agent-1",
+            principal_type=PrincipalType.AGENT_SERVICE,
+            authorized_account_ids=(str(acct_1),),  # type: ignore[arg-type]
+        )
