@@ -151,7 +151,7 @@ When both `ERROR` and `DENY` occur, `status` is `ERROR`, while `deny_reason_code
 | `GatewayDecisionStatus` | `recommended_audit_outcome` | `ReservationDirective` | `authorizes_execution` |
 |---|---|---|---|
 | `ALLOW` | `AuditOutcome.ALLOWED` | `CREATE_ACTIVE_HOLD` | `False` |
-| `REVIEW` | `AuditOutcome.INFO` | `NONE` | `False` |
+| `REVIEW` | `AuditOutcome.INFO` | `CREATE_ACTIVE_HOLD` | `False` |
 | `DENY` | `AuditOutcome.DENIED` | `NONE` | `False` |
 | `ERROR` | `AuditOutcome.ERROR` | `NONE` | `False` |
 

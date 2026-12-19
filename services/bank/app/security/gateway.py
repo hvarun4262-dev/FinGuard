@@ -600,7 +600,7 @@ class SecurityGateway:
         if status == GatewayDecisionStatus.ALLOW:
             return AuditOutcome.ALLOWED, ReservationDirective.CREATE_ACTIVE_HOLD
         if status == GatewayDecisionStatus.REVIEW:
-            return AuditOutcome.INFO, ReservationDirective.NONE
+            return AuditOutcome.INFO, ReservationDirective.CREATE_ACTIVE_HOLD
         if status == GatewayDecisionStatus.DENY:
             return AuditOutcome.DENIED, ReservationDirective.NONE
         return AuditOutcome.ERROR, ReservationDirective.NONE

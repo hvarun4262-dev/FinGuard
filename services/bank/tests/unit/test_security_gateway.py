@@ -266,7 +266,7 @@ def test_gateway_allow_review_deny_and_error_outcomes() -> None:
     assert PolicyReasonCode.INVOICE_BOUND in allow_dec.policy_reason_codes
     assert allow_dec.deny_reason_codes == ()
 
-    # 2. REVIEW (overdue open invoice) -> ReservationDirective.NONE, AuditOutcome.INFO
+    # 2. REVIEW (overdue open invoice) -> ReservationDirective.CREATE_ACTIVE_HOLD (ADR 0008), AuditOutcome.INFO
     assert pol_ctx.invoice is not None
     review_pol_ctx = pol_ctx.model_copy(
         update={
@@ -283,7 +283,7 @@ def test_gateway_allow_review_deny_and_error_outcomes() -> None:
     )
     assert review_dec.status == GatewayDecisionStatus.REVIEW
     assert review_dec.recommended_audit_outcome == AuditOutcome.INFO
-    assert review_dec.reservation_directive == ReservationDirective.NONE
+    assert review_dec.reservation_directive == ReservationDirective.CREATE_ACTIVE_HOLD
     assert review_dec.authorizes_execution is False
     assert PolicyReasonCode.INVOICE_OVERDUE_REVIEW in review_dec.policy_reason_codes
 
@@ -601,6 +601,28 @@ def test_decision_precedence_error_gt_deny_gt_review_gt_allow() -> None:
     )
     assert dec_bad_env.status == GatewayDecisionStatus.ERROR
     assert tuple(c.check_name for c in dec_bad_env.checks) == REQUIRED_SECURITY_CHECK_ORDER
+
+    # 6. ERROR + REVIEW -> ERROR overrides REVIEW with ReservationDirective.NONE
+    overdue_pol_ctx = pol_ctx.model_copy(
+        update={
+            "invoice": pol_ctx.invoice.model_copy(
+                update={"due_date": sec_ctx.evaluated_at.date() - timedelta(days=1)}
+            )
+        }
+    )
+    dec_err_review = gateway.evaluate(
+        request=request,
+        security_context=sec_ctx.model_copy(update={"account_authorization": None}),
+        policy_context=overdue_pol_ctx,
+        policy_config=pol_cfg,
+    )
+    assert dec_err_review.status == GatewayDecisionStatus.ERROR
+    assert dec_err_review.recommended_audit_outcome == AuditOutcome.ERROR
+    assert dec_err_review.reservation_directive == ReservationDirective.NONE
+    assert dec_err_review.authorizes_execution is False
+    assert dec_err_review.checks[1].status == GatewayDecisionStatus.ERROR
+    assert dec_err_review.checks[6].status == GatewayDecisionStatus.REVIEW
+    assert PolicyReasonCode.INVOICE_OVERDUE_REVIEW in dec_err_review.policy_reason_codes
 
 
 # ---------------------------------------------------------------------------
