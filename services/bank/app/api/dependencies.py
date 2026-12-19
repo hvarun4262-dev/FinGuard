@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
 
 from app.auth import Principal
+from app.policy.configuration import PolicyConfiguration
 from app.schemas.common import ActorContext
 
 TFilter = TypeVar("TFilter", bound=BaseModel)
@@ -28,6 +29,31 @@ def build_actor_context(
 ) -> ActorContext:
     """Construct a verified ActorContext strictly from the authenticated Principal."""
     return ActorContext.from_principal(principal, correlation_id=correlation_id)
+
+
+def get_policy_configuration(request: Request) -> PolicyConfiguration | None:
+    """Retrieve server-loaded PolicyConfiguration from application state.
+
+    Never reads policy parameters from request payloads, query params, or
+    headers, and never reloads environment variables per request. Returns ``None``
+    when unconfigured or invalid so downstream Gateway evaluation fails closed.
+    """
+    policy_config = getattr(request.app.state, "policy_config", None)
+    if isinstance(policy_config, PolicyConfiguration):
+        return policy_config
+    return None
+
+
+def get_policy_configuration_status(request: Request) -> str:
+    """Return internal policy configuration load status ('configured', 'missing', 'invalid')."""
+    status = getattr(request.app.state, "policy_config_status", None)
+    if status in {"configured", "missing", "invalid"}:
+        return status
+    return (
+        "configured"
+        if isinstance(getattr(request.app.state, "policy_config", None), PolicyConfiguration)
+        else "missing"
+    )
 
 
 def build_filter_model(

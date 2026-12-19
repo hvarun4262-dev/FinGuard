@@ -16,32 +16,42 @@ from dataclasses import dataclass
 from datetime import date
 import os
 import sys
+import uuid
 
 from sqlalchemy import select
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import Session
 
+from app import clock
 from app.auth import PrincipalType
 from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory
 from app.db_security import verify_runtime_database_privileges
-from app.exceptions import AuditIntegrityError, ConflictError, LedgerIntegrityError
+from app.exceptions import (
+    AuditIntegrityError,
+    AuthorizationRequiredError,
+    ConflictError,
+    LedgerIntegrityError,
+)
 from app.models import Account, Beneficiary, Invoice, Payment, Transaction
 from app.models.enums import (
     ACCOUNT_TYPE_NORMAL_BALANCE,
     AccountStatus,
     AccountType,
+    AuditOutcome,
     InvoiceStatus,
     PaymentStatus,
     TransactionType,
 )
 from app.schemas.account import AccountCreate, AccountStatusUpdate
+from app.schemas.audit import AuditEventCreate
 from app.schemas.beneficiary import BeneficiaryCreate
 from app.schemas.common import ActorContext
 from app.schemas.invoice import InvoiceCreate, InvoiceStatusUpdate
 from app.schemas.payment import PaymentCancel, PaymentPropose
 from app.schemas.transaction import InternalTransactionCreate
+from app.services._db_utils import commit_session, flush_session
 from app.services.account_service import AccountService
 from app.services.audit_service import AuditService
 from app.services.beneficiary_service import BeneficiaryService
@@ -396,13 +406,131 @@ def _ensure_invoices(
     return by_number, created, existing_count
 
 
+def _create_seed_proposed_payment(
+    session: Session,
+    spec: PaymentPropose,
+    proposer_actor: ActorContext,
+    *,
+    system_actor: ActorContext,
+) -> Payment:
+    """Create a synthetic ``proposed`` seed fixture outside the runtime proposal API.
+
+    Security boundary:
+    - Exists strictly inside ``app.seed`` for deterministic development/test fixtures
+      that intentionally start in pre-gateway ``proposed`` state (including an
+      unallowlisted beneficiary fixture cancelled prior to Gateway evaluation).
+    - Never exposed through FastAPI routes or agent tools, and never callable
+      through ``PaymentService.propose_payment``, which always enforces the
+      Security Gateway.
+    - Requires the explicit internal ``bank-seeder`` system actor and preserves
+      unique constraints, audit hash-chain continuity, and domain validation.
+    """
+    if (
+        system_actor.actor_type != PrincipalType.SYSTEM
+        or system_actor.actor_id != SEED_SYSTEM_ACTOR.actor_id
+    ):
+        raise AuthorizationRequiredError(
+            "Seed payment fixtures require the internal bank-seeder system actor."
+        )
+    if proposer_actor.actor_type not in {
+        PrincipalType.AGENT_SERVICE,
+        PrincipalType.OPERATOR,
+    }:
+        raise AuthorizationRequiredError(
+            "Seed payment proposer must be agent_service or operator."
+        )
+
+    account = session.get(Account, spec.source_account_id)
+    invoice = session.get(Invoice, spec.invoice_id)
+    beneficiary = session.get(Beneficiary, spec.beneficiary_id)
+    if account is None or invoice is None or beneficiary is None:
+        raise ConflictError("Seed payment fixture references missing domain entity.")
+    if account.account_type != AccountType.OPERATING.value:
+        raise ConflictError("Seed payment fixture requires an operating account.")
+    if account.currency != spec.currency:
+        raise ConflictError("Seed payment fixture currency must match source account.")
+
+    active_for_invoice = session.scalar(
+        select(Payment.id).where(
+            Payment.invoice_id == spec.invoice_id,
+            Payment.status.in_(
+                (
+                    PaymentStatus.PROPOSED.value,
+                    PaymentStatus.PENDING_REVIEW.value,
+                    PaymentStatus.GATEWAY_APPROVED.value,
+                    PaymentStatus.APPROVED.value,
+                    PaymentStatus.EXECUTED.value,
+                )
+            ),
+        )
+    )
+    if active_for_invoice is not None:
+        raise ConflictError(
+            f"Seed invoice {spec.invoice_id} already has an active payment."
+        )
+
+    now = clock.utc_now()
+    payment = Payment(
+        payment_reference=f"PAY-{uuid.uuid4().hex[:12].upper()}",
+        idempotency_key=spec.idempotency_key,
+        invoice_id=spec.invoice_id,
+        beneficiary_id=spec.beneficiary_id,
+        source_account_id=spec.source_account_id,
+        amount_minor=spec.amount_minor,
+        currency=spec.currency,
+        status=PaymentStatus.PROPOSED.value,
+        proposed_by_type=proposer_actor.actor_type.value,
+        proposed_by_id=proposer_actor.actor_id,
+        purpose=spec.purpose,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        session.add(payment)
+        flush_session(
+            session,
+            conflict_message="Seed payment conflicts with an existing idempotency key or active invoice payment.",
+            validation_message="Seed payment fixture violates domain constraints.",
+        )
+        AuditService.append_event(
+            session,
+            AuditEventCreate(
+                event_type="payment.proposed",
+                outcome=AuditOutcome.INFO,
+                actor_type=proposer_actor.actor_type.value,
+                actor_id=proposer_actor.actor_id,
+                correlation_id=proposer_actor.correlation_id,
+                account_id=payment.source_account_id,
+                payment_id=payment.id,
+                details={
+                    "payment_reference": payment.payment_reference,
+                    "idempotency_key": payment.idempotency_key,
+                    "invoice_id": payment.invoice_id,
+                    "beneficiary_id": payment.beneficiary_id,
+                    "amount_minor": payment.amount_minor,
+                    "currency": payment.currency,
+                    "seed_fixture": True,
+                },
+            ),
+        )
+        commit_session(
+            session,
+            conflict_message="Seed payment conflicts with an existing idempotency key or active invoice payment.",
+            validation_message="Seed payment fixture violates domain constraints.",
+        )
+    except Exception:
+        session.rollback()
+        raise
+    return payment
+
+
 def _ensure_payment_proposals(
     session: Session,
     accounts_by_number: dict[str, Account],
     beneficiaries_by_code: dict[str, Beneficiary],
     invoices_by_number: dict[str, Invoice],
 ) -> tuple[int, int]:
-    """Idempotently create Stage 2 payment proposals (proposed & cancelled only)."""
+    """Idempotently create isolated Stage 2/3F payment seed fixtures (proposed & cancelled only)."""
     specs: tuple[tuple[PaymentPropose, ActorContext, str | None], ...] = (
         (
             PaymentPropose(
@@ -453,7 +581,12 @@ def _ensure_payment_proposals(
             existing_count += 1
             continue
 
-        payment = PaymentService.propose_payment(session, spec, proposer_actor)
+        payment = _create_seed_proposed_payment(
+            session,
+            spec,
+            proposer_actor,
+            system_actor=SEED_SYSTEM_ACTOR,
+        )
         if cancel_reason is not None and payment.status == PaymentStatus.PROPOSED.value:
             PaymentService.cancel_payment(
                 session,

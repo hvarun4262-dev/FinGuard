@@ -1,4 +1,4 @@
-"""Payment proposal and Stage 2 cancellation API routes."""
+"""Payment proposal and cancellation API routes with Stage 3F Gateway enforcement."""
 
 import uuid
 
@@ -9,6 +9,8 @@ from app.api.dependencies import (
     build_actor_context,
     build_filter_model,
     get_correlation_id,
+    get_policy_configuration,
+    get_policy_configuration_status,
 )
 from app.auth import (
     Permission,
@@ -18,6 +20,7 @@ from app.auth import (
 )
 from app.db import get_db
 from app.models.enums import PaymentStatus
+from app.policy.configuration import PolicyConfiguration
 from app.schemas.payment import (
     PaymentCancel,
     PaymentFilter,
@@ -95,11 +98,19 @@ def propose_payment(
     data: PaymentPropose,
     session: Session = Depends(get_db),
     principal: Principal = Depends(get_current_principal),
+    policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
+    policy_config_status: str = Depends(get_policy_configuration_status),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> PaymentRead:
-    """Submit a new payment intention in proposed status (idempotent by key)."""
-    actor = build_actor_context(principal, correlation_id=correlation_id)
-    return PaymentService.propose_payment(session, data, actor)  # type: ignore[return-value]
+    """Submit a payment proposal, enforce the Security Gateway, and persist atomically."""
+    return PaymentService.propose_payment(  # type: ignore[return-value]
+        session,
+        data,
+        principal,
+        policy_config=policy_config,
+        policy_config_status=policy_config_status,
+        correlation_id=correlation_id,
+    )
 
 
 @router.post(
@@ -114,6 +125,6 @@ def cancel_payment(
     principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> PaymentRead:
-    """Cancel an unexecuted proposed payment (proposed -> cancelled)."""
+    """Cancel an unexecuted payment (proposed, pending_review, or gateway_approved -> cancelled)."""
     actor = build_actor_context(principal, correlation_id=correlation_id)
     return PaymentService.cancel_payment(session, payment_id, data, actor)  # type: ignore[return-value]

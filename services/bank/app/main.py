@@ -2,8 +2,10 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from app.api import (
     accounts_router,
@@ -19,6 +21,55 @@ from app.api import (
 from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory
 from app.db_security import verify_runtime_database_privileges
+from app.policy.configuration import PolicyConfiguration, load_policy_configuration_from_env
+
+logger = logging.getLogger(__name__)
+
+
+class _UnsetPolicyConfig:
+    """Private marker distinguishing omitted policy_config from explicit None."""
+
+    __slots__ = ()
+
+
+_UNSET_POLICY_CONFIG = _UnsetPolicyConfig()
+
+
+def _is_unset_policy_config(value: object) -> bool:
+    """Return True for the internal unset sentinel across importlib.reload(app.main)."""
+    if value is _UNSET_POLICY_CONFIG:
+        return True
+    value_type = type(value)
+    return (
+        value_type.__module__ == __name__
+        and value_type.__name__ == "_UnsetPolicyConfig"
+    )
+
+
+def _resolve_initial_policy_configuration(
+    policy_config: object,
+) -> tuple[PolicyConfiguration | None, str]:
+    """Load and validate server-side PolicyConfiguration without inventing defaults."""
+    if not _is_unset_policy_config(policy_config):
+        if policy_config is None:
+            return None, "missing"
+        if not isinstance(policy_config, PolicyConfiguration):
+            raise TypeError(
+                "policy_config must be a PolicyConfiguration instance or None."
+            )
+        return policy_config, "configured"
+
+    try:
+        loaded = load_policy_configuration_from_env()
+    except ValidationError:
+        logger.warning(
+            "Policy environment configuration failed validation; policy evaluation will fail closed."
+        )
+        return None, "invalid"
+
+    if loaded is None:
+        return None, "missing"
+    return loaded, "configured"
 
 
 @asynccontextmanager
@@ -54,7 +105,11 @@ async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
             application.state.session_factory = None
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    policy_config: PolicyConfiguration | None | object = _UNSET_POLICY_CONFIG,
+) -> FastAPI:
     """Create and configure the Bank Service FastAPI application.
 
     No database connections are opened during ``create_app()``; when a runtime
@@ -62,6 +117,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     startup before requests are served.
     """
     active_settings = settings if settings is not None else get_settings()
+    resolved_policy_config, policy_config_status = _resolve_initial_policy_configuration(
+        policy_config
+    )
 
     application = FastAPI(
         title=active_settings.service_name,
@@ -69,8 +127,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         debug=active_settings.debug,
         lifespan=_lifespan,
     )
-    # Attach settings to app.state so handlers and tests avoid global state.
+    # Attach settings and policy configuration to app.state so handlers and tests
+    # avoid shared mutable global state and per-request env reloading.
     application.state.settings = active_settings
+    application.state.policy_config = resolved_policy_config
+    application.state.policy_config_status = policy_config_status
     register_exception_handlers(application)
     application.include_router(health_router)
     application.include_router(accounts_router)
