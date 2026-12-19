@@ -10,31 +10,33 @@ Exercises the domain service layer directly against the isolated disposable
   (0004) under the least-privilege ``finguard_bank_runtime`` role.
 """
 
-from collections.abc import Generator
 from datetime import date
 import os
-from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
 from pydantic import SecretStr
 import pytest
 from sqlalchemy import text
 
-from app.auth import PrincipalType
+from app.auth import Permission, Principal, PrincipalType
 from app.config import Settings
 from app.db import create_db_engine, create_session_factory
-from app.exceptions import InvalidStateTransitionError, LedgerIntegrityError
+from app.exceptions import (
+    AuthorizationRequiredError,
+    InvalidStateTransitionError,
+    LedgerIntegrityError,
+)
 from app.models.enums import (
     AccountStatus,
     AccountType,
     AuditOutcome,
     BeneficiaryStatus,
     InvoiceStatus,
+    PaymentReservationStatus,
     PaymentStatus,
     TransactionStatus,
     TransactionType,
 )
+from app.policy import PolicyConfiguration, PolicyVerdict
 from app.schemas import (
     AccountCreate,
     AccountStatusUpdate,
@@ -56,6 +58,7 @@ from app.services import (
     InvoiceService,
     LedgerService,
     PaymentService,
+    ReservationService,
 )
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
@@ -63,8 +66,6 @@ from tests.postgres_guard import (
     TEST_RUNTIME_URL_ENV,
     IsolatedPostgresTestUrls,
 )
-
-ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 _POSTGRES_SKIP_REASON = (
     "Requires live PostgreSQL admin, migrator, and runtime URLs for "
@@ -81,30 +82,37 @@ OPERATOR_ACTOR = ActorContext(actor_type=PrincipalType.OPERATOR, actor_id="op-al
 SEED_ACTOR = ActorContext.system("bank-seeder")
 
 
-@pytest.fixture
-def migrated_head_postgres(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
-    postgres_test_migrator_url: str,
-) -> Generator[IsolatedPostgresTestUrls, None, None]:
-    """Migrate isolated ``finguard_bank_test`` to head (0007) and reset to base."""
-    assert postgres_test_migrator_url
-    config = Config(str(ALEMBIC_INI_PATH))
-    command.upgrade(config, "head")
-    try:
-        yield postgres_test_all_urls
-    finally:
-        command.downgrade(config, "base")
+def _make_pg_policy_config() -> PolicyConfiguration:
+    """Create an explicit test-only PolicyConfiguration matching Stage 3F PG fixtures."""
+    return PolicyConfiguration(
+        config_version="2026.12.19-pg-svc-stage3f",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_00,
+        single_payment_review_enabled=True,
+        single_payment_review_threshold_minor=7_500_00,
+        period_spend_limit_minor=25_000_00,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=1_000_00,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
 
 
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_ledger_and_account_services_pass_deferred_reconciliation(
-    migrated_head_postgres: IsolatedPostgresTestUrls,
+    clean_head_postgres: IsolatedPostgresTestUrls,
 ) -> None:
     """LedgerService and AccountService commit cleanly under 0006/0007 triggers as runtime."""
-    assert migrated_head_postgres.runtime_url is not None
+    assert clean_head_postgres.runtime_url is not None
     runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_head_postgres.runtime_url))
+        Settings(database_url=SecretStr(clean_head_postgres.runtime_url))
     )
     runtime_session_factory = create_session_factory(runtime_engine)
 
@@ -218,24 +226,45 @@ def test_postgres_ledger_and_account_services_pass_deferred_reconciliation(
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
 def test_postgres_payment_invoice_beneficiary_services_and_triggers(
-    migrated_head_postgres: IsolatedPostgresTestUrls,
+    clean_head_postgres: IsolatedPostgresTestUrls,
 ) -> None:
     """Payment, Beneficiary, and Invoice services integrate with 0005/0007/0008 as runtime."""
-    assert migrated_head_postgres.runtime_url is not None
+    assert clean_head_postgres.runtime_url is not None
 
     runtime_engine = create_db_engine(
-        Settings(database_url=SecretStr(migrated_head_postgres.runtime_url))
+        Settings(database_url=SecretStr(clean_head_postgres.runtime_url))
     )
     runtime_session_factory = create_session_factory(runtime_engine)
 
     try:
         with runtime_session_factory() as session:
+            clearing = AccountService.create_account(
+                session,
+                AccountCreate(
+                    account_number="CL-PG-PAY-1",
+                    owner_name="Clearing Reserve",
+                    account_type=AccountType.CLEARING,
+                ),
+                ADMIN_ACTOR,
+            )
             operating = AccountService.create_account(
                 session,
                 AccountCreate(
                     account_number="OP-PG-PAY-1",
                     owner_name="Acme Operating",
                     account_type=AccountType.OPERATING,
+                ),
+                ADMIN_ACTOR,
+            )
+            LedgerService.post_internal_transaction(
+                session,
+                InternalTransactionCreate(
+                    idempotency_key="pg:svc:fund:op-pay-1",
+                    source_account_id=clearing.id,
+                    destination_account_id=operating.id,
+                    transaction_type=TransactionType.SIMULATED_CREDIT,
+                    amount_minor=500_000,
+                    description="Fund operating account for PG service test",
                 ),
                 ADMIN_ACTOR,
             )
@@ -264,6 +293,30 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                 ),
                 ADMIN_ACTOR,
             )
+
+            policy_config = _make_pg_policy_config()
+            with pytest.raises(AuthorizationRequiredError):
+                PaymentService.propose_payment(
+                    session,
+                    PaymentPropose(
+                        idempotency_key="pg:pay:actor-only-rejected",
+                        invoice_id=invoice.id,
+                        beneficiary_id=beneficiary.id,
+                        source_account_id=operating.id,
+                        amount_minor=150_000,
+                        purpose="Raw ActorContext caller must fail closed",
+                    ),
+                    OPERATOR_ACTOR,  # type: ignore[arg-type]
+                    policy_config=policy_config,
+                )
+
+            operator_principal = Principal(
+                principal_id=OPERATOR_ACTOR.actor_id,
+                principal_type=PrincipalType.OPERATOR,
+                authorized_account_ids=frozenset({operating.id}),
+            )
+            assert Permission.PAYMENTS_PROPOSE in operator_principal.permissions
+
             payment = PaymentService.propose_payment(
                 session,
                 PaymentPropose(
@@ -274,9 +327,17 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                     amount_minor=150_000,
                     purpose="Pay INV-PG-001",
                 ),
-                OPERATOR_ACTOR,
+                operator_principal,
+                policy_config=policy_config,
             )
-            assert payment.status == PaymentStatus.PROPOSED.value
+            assert payment.status == PaymentStatus.GATEWAY_APPROVED.value
+            assert payment.gateway_decision_audit_id is not None
+
+            active_reservation = ReservationService.get_by_payment_id(
+                session, payment.id
+            )
+            assert active_reservation is not None
+            assert active_reservation.status == PaymentReservationStatus.ACTIVE.value
 
             cancelled = PaymentService.cancel_payment(
                 session,
@@ -285,6 +346,13 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                 OPERATOR_ACTOR,
             )
             assert cancelled.status == PaymentStatus.CANCELLED.value
+            released_reservation = ReservationService.get_by_payment_id(
+                session, payment.id
+            )
+            assert released_reservation is not None
+            assert (
+                released_reservation.status == PaymentReservationStatus.RELEASED.value
+            )
 
             with pytest.raises(InvalidStateTransitionError):
                 PaymentService.cancel_payment(
@@ -318,6 +386,7 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
             )
             assert [e.event_type for e in payment_audits] == [
                 "payment.proposed",
+                "gateway.payment.allowed",
                 "payment.cancelled",
                 "payment.cancel.denied",
             ]

@@ -183,11 +183,14 @@ def test_principal_construction_and_exact_runtime_attributes() -> None:
     assert principal.principal_id == "agent-langgraph-1"
     assert principal.principal_type is PrincipalType.AGENT_SERVICE
     assert principal.permissions == PRINCIPAL_TYPE_PERMISSIONS[PrincipalType.AGENT_SERVICE]
+    assert principal.authorized_account_ids == frozenset()
     assert from_raw_type.principal_type is PrincipalType.OPERATOR
     assert from_raw_type.permissions == PRINCIPAL_TYPE_PERMISSIONS[PrincipalType.OPERATOR]
+    assert from_raw_type.authorized_account_ids == frozenset()
     assert set(Principal.__dataclass_fields__.keys()) == {
         "principal_id",
         "principal_type",
+        "authorized_account_ids",
         "permissions",
     }
 

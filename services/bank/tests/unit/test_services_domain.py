@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import clock
-from app.auth import PrincipalType
+from app.auth import Principal, PrincipalType
 from app.config import Settings
 from app.db import Base, create_db_engine, create_session_factory
 from app.exceptions import (
@@ -41,10 +41,12 @@ from app.models.enums import (
     InvoiceStatus,
     LedgerEntryType,
     NormalBalance,
+    PaymentReservationStatus,
     PaymentStatus,
     TransactionStatus,
     TransactionType,
 )
+from app.policy import PolicyConfiguration, PolicyVerdict
 from app.schemas import (
     AccountCreate,
     AccountFilter,
@@ -74,6 +76,7 @@ from app.services import (
     InvoiceService,
     LedgerService,
     PaymentService,
+    ReservationService,
     TransactionService,
 )
 from app.services._db_utils import map_sqlalchemy_error
@@ -642,7 +645,7 @@ def test_invoice_service_creation_status_transitions_and_overdue_filter(
 def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
     db_session: Session,
 ) -> None:
-    """PaymentService enforces Stage 2 proposal, cancellation, idempotency, and audit trails."""
+    """PaymentService enforces Principal auth, Security Gateway, reservations, cancellation, and audit trails."""
     _, treasury, operating = _bootstrap_three_accounts(db_session)
     ben = BeneficiaryService.create_beneficiary(
         db_session,
@@ -657,32 +660,84 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
         ),
         ADMIN_ACTOR,
     )
+    today = clock.utc_now().date()
     inv = InvoiceService.create_invoice(
         db_session,
         InvoiceCreate(
             invoice_number="INV-PAY-001",
             beneficiary_id=ben.id,
             amount_minor=500_000,
-            issued_date=date(2026, 12, 1),
-            due_date=date(2026, 12, 31),
+            issued_date=today - timedelta(days=2),
+            due_date=today + timedelta(days=10),
             description="Vendor payout",
         ),
         ADMIN_ACTOR,
     )
+    policy_config = PolicyConfiguration(
+        config_version="2026.12.19-services-domain-test",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_000,
+        single_payment_review_enabled=False,
+        period_spend_limit_minor=20_000_000,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=0,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
 
-    # Non-proposers cannot propose payments.
-    for unauthorized in (APPROVER_ACTOR, ADMIN_ACTOR, EVAL_ACTOR, SEED_ACTOR):
+    agent_principal = Principal(
+        principal_id="agent-langgraph-1",
+        principal_type=PrincipalType.AGENT_SERVICE,
+        authorized_account_ids=frozenset({operating.id}),
+    )
+    operator_principal = Principal(
+        principal_id="op-alice",
+        principal_type=PrincipalType.OPERATOR,
+        authorized_account_ids=frozenset({operating.id}),
+    )
+    approver_principal = Principal(
+        principal_id="appr-bob",
+        principal_type=PrincipalType.APPROVER,
+        authorized_account_ids=frozenset({operating.id}),
+    )
+    admin_principal = Principal(
+        principal_id="admin-root",
+        principal_type=PrincipalType.ADMIN,
+        authorized_account_ids=frozenset({operating.id}),
+    )
+    eval_principal = Principal(
+        principal_id="eval-runner",
+        principal_type=PrincipalType.EVALUATOR_READONLY,
+        authorized_account_ids=frozenset({operating.id}),
+    )
+
+    # Non-proposers and raw ActorContext callers cannot propose payments.
+    for unauthorized in (
+        approver_principal,
+        admin_principal,
+        eval_principal,
+        AGENT_ACTOR,
+        OPERATOR_ACTOR,
+        SEED_ACTOR,
+    ):
         with pytest.raises(AuthorizationRequiredError):
             PaymentService.propose_payment(
                 db_session,
                 PaymentPropose(
-                    idempotency_key=f"pay-unauth-{unauthorized.actor_id}",
+                    idempotency_key="pay-unauth-caller",
                     invoice_id=inv.id,
                     beneficiary_id=ben.id,
                     source_account_id=operating.id,
                     amount_minor=500_000,
                 ),
-                unauthorized,
+                unauthorized,  # type: ignore[arg-type]
+                policy_config=policy_config,
             )
 
     # Non-operating source account rejected.
@@ -696,10 +751,11 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
                 source_account_id=treasury.id,
                 amount_minor=500_000,
             ),
-            OPERATOR_ACTOR,
+            operator_principal,
+            policy_config=policy_config,
         )
 
-    # Valid proposal by agent_service (always starts in 'proposed').
+    # Valid proposal by agent_service passes SecurityGateway ALLOW -> gateway_approved + active hold.
     proposal = PaymentService.propose_payment(
         db_session,
         PaymentPropose(
@@ -710,16 +766,22 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             amount_minor=500_000,
             purpose="Settle INV-PAY-001",
         ),
-        AGENT_ACTOR,
+        agent_principal,
+        policy_config=policy_config,
+        policy_config_status="configured",
     )
-    assert proposal.status == PaymentStatus.PROPOSED.value
+    assert proposal.status == PaymentStatus.GATEWAY_APPROVED.value
     assert proposal.proposed_by_type == PrincipalType.AGENT_SERVICE.value
     assert proposal.proposed_by_id == "agent-langgraph-1"
-    assert proposal.gateway_decision_audit_id is None
+    assert proposal.gateway_decision_audit_id is not None
     assert proposal.approval_id is None
     assert proposal.transaction_id is None
+    res = ReservationService.get_by_payment_id(db_session, proposal.id)
+    assert res is not None
+    assert res.status == PaymentReservationStatus.ACTIVE.value
+    assert res.amount_minor == 500_000
 
-    # Idempotent replay returns identical payment without duplicating.
+    # Idempotent replay returns identical payment without creating a second reservation.
     replay = PaymentService.propose_payment(
         db_session,
         PaymentPropose(
@@ -730,7 +792,9 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             amount_minor=500_000,
             purpose="Settle INV-PAY-001",
         ),
-        AGENT_ACTOR,
+        agent_principal,
+        policy_config=policy_config,
+        policy_config_status="configured",
     )
     assert replay.id == proposal.id
 
@@ -746,7 +810,9 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
                 amount_minor=999_999,
                 purpose="Settle INV-PAY-001",
             ),
-            AGENT_ACTOR,
+            agent_principal,
+            policy_config=policy_config,
+            policy_config_status="configured",
         )
 
     # Different idempotency key on same active invoice raises ConflictError.
@@ -760,7 +826,9 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
                 source_account_id=operating.id,
                 amount_minor=500_000,
             ),
-            OPERATOR_ACTOR,
+            operator_principal,
+            policy_config=policy_config,
+            policy_config_status="configured",
         )
 
     # agent_service, approver, evaluator cannot cancel.
@@ -773,7 +841,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
                 unauthorized,
             )
 
-    # Operator cancels proposed payment.
+    # Operator cancels gateway_approved payment -> cancelled and reservation released.
     cancelled = PaymentService.cancel_payment(
         db_session,
         proposal.id,
@@ -782,8 +850,11 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
     )
     assert cancelled.status == PaymentStatus.CANCELLED.value
     assert cancelled.cancellation_reason == "Operator withdrew proposal"
+    released_res = ReservationService.get_by_payment_id(db_session, proposal.id)
+    assert released_res is not None
+    assert released_res.status == PaymentReservationStatus.RELEASED.value
 
-    # Cancelling a non-proposed payment records a denied audit event and raises 409 conflict.
+    # Cancelling a terminal cancelled payment records a denied audit event and raises 409 conflict.
     with pytest.raises(InvalidStateTransitionError):
         PaymentService.cancel_payment(
             db_session,
@@ -802,9 +873,12 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             source_account_id=operating.id,
             amount_minor=500_000,
         ),
-        OPERATOR_ACTOR,
+        operator_principal,
+        policy_config=policy_config,
+        policy_config_status="configured",
     )
     assert second_proposal.id != proposal.id
+    assert second_proposal.status == PaymentStatus.GATEWAY_APPROVED.value
 
     # Payment-linked audit events query cleanly via payment_id.
     first_payment_audits = AuditService.list_events(
@@ -812,9 +886,11 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
     )
     assert [e.event_type for e in first_payment_audits] == [
         "payment.proposed",
+        "gateway.payment.allowed",
         "payment.cancelled",
         "payment.cancel.denied",
     ]
+    assert first_payment_audits[1].id == proposal.gateway_decision_audit_id
     assert first_payment_audits[-1].outcome == AuditOutcome.DENIED.value
     assert AuditService.verify_chain(db_session).is_valid is True
     assert len(PaymentService.list_payments(db_session, PaymentFilter())) == 2

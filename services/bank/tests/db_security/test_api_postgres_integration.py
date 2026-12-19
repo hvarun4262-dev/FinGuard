@@ -19,11 +19,13 @@ from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import create_session_factory
 from app.main import create_app
-from app.models.enums import TransactionType
+from app.models.enums import PaymentReservationStatus, TransactionType
+from app.policy import PolicyConfiguration, PolicyVerdict
 from app.schemas.common import ActorContext
 from app.schemas.transaction import InternalTransactionCreate
 from app.services.audit_service import AuditService
 from app.services.ledger_service import LedgerService
+from app.services.reservation_service import ReservationService
 from tests.conftest import PostgresDbTestHarness
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
@@ -51,6 +53,28 @@ PG_TEST_TOKENS: dict[str, str] = {
 
 def _pg_headers(role: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {PG_TEST_TOKENS[role]}"}
+
+
+def _make_pg_policy_config() -> PolicyConfiguration:
+    """Create an explicit test-only PolicyConfiguration matching Stage 3F PG fixtures."""
+    return PolicyConfiguration(
+        config_version="2026.12.19-pg-api-stage3f",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_00,
+        single_payment_review_enabled=True,
+        single_payment_review_threshold_minor=7_500_00,
+        period_spend_limit_minor=25_000_00,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=1_000_00,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
 
 
 @pytest.mark.postgres
@@ -130,8 +154,57 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         )
         assert dup_acct.status_code == 409
 
-        # 2. Create beneficiary, update status/allowlist, create invoice, propose & cancel payment.
-        ben_res = client.post(
+    # 2. Fund the newly created operating account via the established OPENING_BALANCE transaction
+    # before invoking the Stage 3F Security Gateway payment proposal API.
+    with session_factory() as session:
+        tx = LedgerService.post_internal_transaction(
+            session,
+            InternalTransactionCreate(
+                idempotency_key="pg-api-open-1",
+                source_account_id=uuid.UUID(clearing_id),
+                destination_account_id=uuid.UUID(operating_id),
+                transaction_type=TransactionType.OPENING_BALANCE,
+                amount_minor=500_000,
+                description="PG opening balance",
+            ),
+            ActorContext.system("bank-seeder", correlation_id="pg-corr-seed"),
+        )
+        tx_id = str(tx.id)
+
+    payment_principals = (
+        AuthPrincipalConfig(
+            principal_id="agent-pg-1",
+            principal_type=PrincipalType.AGENT_SERVICE.value,
+            token_digests=(SecretStr(hash_bearer_token(PG_TEST_TOKENS["agent_service"])),),
+            authorized_account_ids=(uuid.UUID(operating_id),),
+        ),
+        AuthPrincipalConfig(
+            principal_id="op-pg-1",
+            principal_type=PrincipalType.OPERATOR.value,
+            token_digests=(SecretStr(hash_bearer_token(PG_TEST_TOKENS["operator"])),),
+        ),
+        AuthPrincipalConfig(
+            principal_id="admin-pg-1",
+            principal_type=PrincipalType.ADMIN.value,
+            token_digests=(SecretStr(hash_bearer_token(PG_TEST_TOKENS["admin"])),),
+        ),
+    )
+    payment_settings = Settings(
+        environment="test",
+        database_url=SecretStr(clean_head_postgres.runtime_url),
+        auth_principals=payment_principals,
+        _env_file=None,
+    )
+    payment_app = create_app(
+        settings=payment_settings,
+        policy_config=_make_pg_policy_config(),
+    )
+    payment_app.state.db_engine = runtime_engine
+    payment_app.state.session_factory = session_factory
+
+    with TestClient(payment_app) as payment_client:
+        # 3. Create beneficiary, update status/allowlist, create invoice, propose & cancel payment.
+        ben_res = payment_client.post(
             "/api/v1/beneficiaries",
             json={
                 "beneficiary_code": "BEN-PG-001",
@@ -147,7 +220,7 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert ben_res.status_code == 201
         ben_id = ben_res.json()["id"]
 
-        ben_patch = client.patch(
+        ben_patch = payment_client.patch(
             f"/api/v1/beneficiaries/{ben_id}/status",
             json={"is_allowlisted": True},
             headers=_pg_headers("admin"),
@@ -155,7 +228,7 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert ben_patch.status_code == 200
         assert ben_patch.json()["is_allowlisted"] is True
 
-        inv_res = client.post(
+        inv_res = payment_client.post(
             "/api/v1/invoices",
             json={
                 "invoice_number": "INV-PG-001",
@@ -170,7 +243,7 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert inv_res.status_code == 201
         inv_id = inv_res.json()["id"]
 
-        pay_res = client.post(
+        pay_res = payment_client.post(
             "/api/v1/payments",
             json={
                 "idempotency_key": "idem-pg-api-1",
@@ -183,9 +256,19 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
             headers={**_pg_headers("agent_service"), "X-Correlation-ID": "pg-corr-1"},
         )
         assert pay_res.status_code == 201
-        pay_id = pay_res.json()["id"]
+        pay_data = pay_res.json()
+        pay_id = pay_data["id"]
+        assert pay_data["status"] == "gateway_approved"
+        assert pay_data["gateway_decision_audit_id"] is not None
 
-        cancel_res = client.post(
+        with session_factory() as session:
+            active_hold = ReservationService.get_by_payment_id(
+                session, uuid.UUID(pay_id)
+            )
+            assert active_hold is not None
+            assert active_hold.status == PaymentReservationStatus.ACTIVE.value
+
+        cancel_res = payment_client.post(
             f"/api/v1/payments/{pay_id}/cancel",
             json={"cancellation_reason": "Cancelled during Stage 2 test"},
             headers={**_pg_headers("operator"), "X-Correlation-ID": "pg-corr-2"},
@@ -193,38 +276,30 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert cancel_res.status_code == 200
         assert cancel_res.json()["status"] == "cancelled"
 
+        with session_factory() as session:
+            released_hold = ReservationService.get_by_payment_id(
+                session, uuid.UUID(pay_id)
+            )
+            assert released_hold is not None
+            assert released_hold.status == PaymentReservationStatus.RELEASED.value
+
         # Second cancel fails PostgreSQL/service state check -> 409 + denied audit event committed.
-        second_cancel = client.post(
+        second_cancel = payment_client.post(
             f"/api/v1/payments/{pay_id}/cancel",
             json={"cancellation_reason": "Repeat cancel"},
             headers=_pg_headers("operator"),
         )
         assert second_cancel.status_code == 409
 
-        # 3. Post a balanced opening transaction via LedgerService, then read via API.
-        with session_factory() as session:
-            tx = LedgerService.post_internal_transaction(
-                session,
-                InternalTransactionCreate(
-                    idempotency_key="pg-api-open-1",
-                    source_account_id=uuid.UUID(clearing_id),
-                    destination_account_id=uuid.UUID(operating_id),
-                    transaction_type=TransactionType.OPENING_BALANCE,
-                    amount_minor=500_000,
-                    description="PG opening balance",
-                ),
-                ActorContext.system("bank-seeder", correlation_id="pg-corr-seed"),
-            )
-            tx_id = str(tx.id)
-
-        tx_get = client.get(
+        # 4. Read posted opening transaction, ledger entries, and payment audit trail via API.
+        tx_get = payment_client.get(
             f"/api/v1/transactions/{tx_id}",
             headers=_pg_headers("agent_service"),
         )
         assert tx_get.status_code == 200
         assert tx_get.json()["status"] == "executed"
 
-        ledger_res = client.get(
+        ledger_res = payment_client.get(
             "/api/v1/ledger-entries",
             params={"transaction_id": tx_id},
             headers=_pg_headers("operator"),
@@ -232,7 +307,7 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert ledger_res.status_code == 200
         assert len(ledger_res.json()) == 2
 
-        audit_res = client.get(
+        audit_res = payment_client.get(
             "/api/v1/audit-events",
             params={"payment_id": pay_id},
             headers=_pg_headers("admin"),
@@ -240,11 +315,12 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert audit_res.status_code == 200
         assert [ev["event_type"] for ev in audit_res.json()] == [
             "payment.proposed",
+            "gateway.payment.allowed",
             "payment.cancelled",
             "payment.cancel.denied",
         ]
 
-        # 4. Verify PostgreSQL audit hash-chain & ledger reconciliation remain valid.
+        # 5. Verify PostgreSQL audit hash-chain & ledger reconciliation remain valid.
         with session_factory() as session:
             chain_check = AuditService.verify_chain(session)
             recon_check = LedgerService.verify_reconciliation(session)

@@ -6,33 +6,32 @@ validated by ``tests/postgres_guard.py`` under the least-privilege
 """
 
 import os
-from pathlib import Path
 import uuid
 
-from alembic import command
-from alembic.config import Config
 from fastapi.testclient import TestClient
 import psycopg.errors
 from pydantic import SecretStr
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
 from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import create_db_engine, create_session_factory
 from app.main import create_app
+from app.models import Account
+from app.models.enums import PaymentReservationStatus
+from app.policy import PolicyConfiguration, PolicyVerdict
 from app.seed import seed_development_data
 from app.services.audit_service import AuditService
 from app.services.ledger_service import LedgerService
+from app.services.reservation_service import ReservationService
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
     TEST_POSTGRES_URL_ENV,
     TEST_RUNTIME_URL_ENV,
     IsolatedPostgresTestUrls,
 )
-
-ALEMBIC_INI_PATH = Path(__file__).resolve().parents[2] / "alembic.ini"
 
 PG_TEST_TOKENS: dict[PrincipalType, tuple[str, str]] = {
     PrincipalType.AGENT_SERVICE: ("agent-langgraph-1", "pg-wf-agent-token-001"),
@@ -43,13 +42,41 @@ PG_TEST_TOKENS: dict[PrincipalType, tuple[str, str]] = {
 }
 
 
-def _pg_auth_settings(runtime_url: str) -> Settings:
+def _make_pg_policy_config() -> PolicyConfiguration:
+    """Create an explicit test-only PolicyConfiguration matching Stage 3F PG fixtures."""
+    return PolicyConfiguration(
+        config_version="2026.12.19-pg-seed-wf-stage3f",
+        currency="INR",
+        overdue_invoice_verdict=PolicyVerdict.REVIEW,
+        beneficiary_cooling_off_seconds=0,
+        cooling_off_violation_verdict=PolicyVerdict.DENY,
+        single_payment_limit_minor=10_000_00,
+        single_payment_review_enabled=True,
+        single_payment_review_threshold_minor=7_500_00,
+        period_spend_limit_minor=25_000_00,
+        spend_window_seconds=86_400,
+        min_account_balance_minor=1_000_00,
+        velocity_max_count=10,
+        velocity_window_seconds=3_600,
+        velocity_violation_verdict=PolicyVerdict.DENY,
+        cross_invoice_duplicate_check_enabled=False,
+        duplicate_heuristic_window_seconds=None,
+    )
+
+
+def _pg_auth_settings(
+    runtime_url: str,
+    *,
+    authorized_account_ids_by_role: dict[PrincipalType, tuple[uuid.UUID, ...]] | None = None,
+) -> Settings:
     """Create Settings bound to the validated finguard_bank_test runtime URL."""
+    allowlists = authorized_account_ids_by_role or {}
     configs = tuple(
         AuthPrincipalConfig(
             principal_id=principal_id,
             principal_type=principal_type.value,
             token_digests=(SecretStr(hash_bearer_token(raw_token)),),
+            authorized_account_ids=allowlists.get(principal_type, ()),
         )
         for principal_type, (principal_id, raw_token) in PG_TEST_TOKENS.items()
     )
@@ -79,18 +106,14 @@ def _pg_headers(principal_type: PrincipalType) -> dict[str, str]:
     ),
 )
 def test_live_postgres_seed_api_workflow_and_enforcement(
-    postgres_test_all_urls: IsolatedPostgresTestUrls,
-    postgres_test_migrator_url: str,
+    clean_head_postgres: IsolatedPostgresTestUrls,
 ) -> None:
     """Verify seed, HTTP API workflow, triggers, grants, ledger, and audit chain on PostgreSQL."""
-    assert postgres_test_migrator_url
-    assert postgres_test_all_urls.runtime_url is not None
+    assert clean_head_postgres.runtime_url is not None
 
-    config = Config(str(ALEMBIC_INI_PATH))
-    runtime_url = postgres_test_all_urls.runtime_url
+    runtime_url = clean_head_postgres.runtime_url
     runtime_engine = create_db_engine(Settings(database_url=SecretStr(runtime_url)))
     try:
-        command.upgrade(config, "head")
         # 1. Seed data runs as finguard_bank_runtime and is idempotent on repeat.
         session_factory = create_session_factory(runtime_engine)
         with session_factory() as seed_session:
@@ -107,9 +130,22 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
             assert report2.accounts_existing == 4
             assert report2.payments_created == 0
             assert report2.payments_existing == 2
+            op_acme_account = seed_session_2.scalar(
+                select(Account).where(Account.account_number == "OP-ACME-001")
+            )
+            assert op_acme_account is not None
+            op_acme_account_id = op_acme_account.id
 
-        # 2. FastAPI app passes startup privilege guard and serves Stage 2 API workflows.
-        application = create_app(settings=_pg_auth_settings(runtime_url))
+        # 2. FastAPI app passes startup privilege guard and serves Stage 3F API workflows.
+        application = create_app(
+            settings=_pg_auth_settings(
+                runtime_url,
+                authorized_account_ids_by_role={
+                    PrincipalType.AGENT_SERVICE: (op_acme_account_id,)
+                },
+            ),
+            policy_config=_make_pg_policy_config(),
+        )
         with TestClient(application) as client:
             assert client.get("/health").status_code == 200
 
@@ -180,8 +216,17 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
                 },
             )
             assert pay_resp.status_code == 201
-            pay_id = pay_resp.json()["id"]
-            assert pay_resp.json()["status"] == "proposed"
+            pay_data = pay_resp.json()
+            pay_id = pay_data["id"]
+            assert pay_data["status"] == "gateway_approved"
+            assert pay_data["gateway_decision_audit_id"] is not None
+
+            with session_factory() as check_session:
+                active_hold = ReservationService.get_by_payment_id(
+                    check_session, uuid.UUID(pay_id)
+                )
+                assert active_hold is not None
+                assert active_hold.status == PaymentReservationStatus.ACTIVE.value
 
             # Agent denied cancel (403) -> emits denied AuditEvent in PostgreSQL.
             assert (
@@ -201,6 +246,13 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
             assert cancel_resp.status_code == 200
             assert cancel_resp.json()["status"] == "cancelled"
 
+            with session_factory() as check_session:
+                released_hold = ReservationService.get_by_payment_id(
+                    check_session, uuid.UUID(pay_id)
+                )
+                assert released_hold is not None
+                assert released_hold.status == PaymentReservationStatus.RELEASED.value
+
             # Audit events and ledger entries accessible to evaluator_readonly.
             audit_resp = client.get(
                 "/api/v1/audit-events",
@@ -210,6 +262,7 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
             assert audit_resp.status_code == 200
             assert [(e["event_type"], e["outcome"]) for e in audit_resp.json()] == [
                 ("payment.proposed", "info"),
+                ("gateway.payment.allowed", "allowed"),
                 ("payment.cancelled", "info"),
             ]
 
@@ -245,4 +298,3 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
             assert AuditService.verify_chain(verify_session).is_valid is True
     finally:
         runtime_engine.dispose()
-        command.downgrade(config, "base")
