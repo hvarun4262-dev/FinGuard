@@ -1,12 +1,14 @@
-"""Domain service for simulated payment proposals and Stage 2 lifecycle (`payments`)."""
+"""Domain service for simulated payment proposals and lifecycle (``payments``)."""
 
+from datetime import timedelta
 import uuid
 
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import clock
-from app.auth import PrincipalType
+from app.auth import Permission, Principal, PrincipalType
 from app.exceptions import (
     AuthorizationRequiredError,
     ConflictError,
@@ -15,13 +17,27 @@ from app.exceptions import (
     NotFoundError,
     ValidationDomainError,
 )
-from app.models import Account, Beneficiary, Invoice, Payment
-from app.models.enums import AccountType, AuditOutcome, PaymentStatus
+from app.models import Account, Payment
+from app.models.enums import (
+    AccountType,
+    AuditOutcome,
+    PaymentReservationStatus,
+    PaymentStatus,
+)
+from app.policy.configuration import PolicyConfiguration
 from app.schemas.audit import AuditEventCreate
 from app.schemas.common import ActorContext
 from app.schemas.payment import PaymentCancel, PaymentFilter, PaymentPropose
-from app.services._db_utils import commit_session, flush_session
+from app.security import (
+    GatewayDecisionStatus,
+    ReservationDirective,
+    SecurityDecision,
+    SecurityGateway,
+)
+from app.services._db_utils import commit_session, flush_session, map_sqlalchemy_error
 from app.services.audit_service import AuditService
+from app.services.gateway_context_service import GatewayContextService
+from app.services.reservation_service import ReservationService
 
 _PROPOSE_ACTORS: frozenset[PrincipalType] = frozenset(
     {PrincipalType.AGENT_SERVICE, PrincipalType.OPERATOR}
@@ -36,6 +52,12 @@ _ACTIVE_PAYMENT_STATUSES: tuple[str, ...] = (
     PaymentStatus.APPROVED.value,
     PaymentStatus.EXECUTED.value,
 )
+_CANCELLABLE_PAYMENT_STATUSES: tuple[str, ...] = (
+    PaymentStatus.PROPOSED.value,
+    PaymentStatus.PENDING_REVIEW.value,
+    PaymentStatus.GATEWAY_APPROVED.value,
+)
+_GATEWAY_ACTOR_ID = "bank-gateway"
 
 
 def _generate_payment_reference() -> str:
@@ -43,64 +65,143 @@ def _generate_payment_reference() -> str:
     return f"PAY-{uuid.uuid4().hex[:12].upper()}"
 
 
-class PaymentService:
-    """Stage 2 business operations for payment proposals and unexecuted cancellation.
+def _resolve_idempotent_payment(
+    existing: Payment,
+    data: PaymentPropose,
+    actor: ActorContext,
+) -> Payment:
+    """Return existing payment when proposal payload and proposer match, else raise 409."""
+    matches = (
+        existing.invoice_id == data.invoice_id
+        and existing.beneficiary_id == data.beneficiary_id
+        and existing.source_account_id == data.source_account_id
+        and existing.amount_minor == data.amount_minor
+        and existing.currency == data.currency
+        and existing.purpose == data.purpose
+        and existing.proposed_by_type == actor.actor_type.value
+        and existing.proposed_by_id == actor.actor_id
+    )
+    if matches:
+        return existing
+    raise IdempotencyConflictError(
+        "Idempotency key has already been used for a different payment proposal."
+    )
 
-    Enforces ``docs/PAYMENT_STATE_MACHINE.md`` §8: in Stage 2, payments may only
-    be created in ``proposed`` status and cancelled from ``proposed -> cancelled``.
-    Stage 3 Security Gateway evaluation and Stage 4 human approval, execution,
-    and reversal remain intentionally unavailable until those stages are built.
+
+def _build_sanitized_rejection_reason(decision: SecurityDecision) -> str:
+    """Construct a bounded, secret-free rejection reason from Gateway codes only."""
+    if decision.status == GatewayDecisionStatus.DENY:
+        codes = decision.deny_reason_codes or decision.reason_codes
+        prefix = "Denied by security gateway"
+    else:
+        codes = decision.reason_codes
+        prefix = "Rejected fail-closed by security gateway"
+    code_summary = ", ".join(code.value for code in codes)
+    raw = f"{prefix}: {code_summary}" if code_summary else prefix
+    if len(raw) <= 255:
+        return raw
+    return f"{raw[:252]}..."
+
+
+def _gateway_outcome_mapping(
+    decision: SecurityDecision,
+) -> tuple[PaymentStatus, str, AuditOutcome, str | None]:
+    """Map deterministic SecurityDecision status to persisted Payment & Audit outcomes."""
+    if decision.status == GatewayDecisionStatus.ALLOW:
+        return (
+            PaymentStatus.GATEWAY_APPROVED,
+            "gateway.payment.allowed",
+            AuditOutcome.ALLOWED,
+            None,
+        )
+    if decision.status == GatewayDecisionStatus.REVIEW:
+        return (
+            PaymentStatus.PENDING_REVIEW,
+            "gateway.payment.review_required",
+            AuditOutcome.INFO,
+            None,
+        )
+    if decision.status == GatewayDecisionStatus.DENY:
+        return (
+            PaymentStatus.REJECTED,
+            "gateway.payment.denied",
+            AuditOutcome.DENIED,
+            _build_sanitized_rejection_reason(decision),
+        )
+    return (
+        PaymentStatus.REJECTED,
+        "gateway.payment.failed_closed",
+        AuditOutcome.ERROR,
+        _build_sanitized_rejection_reason(decision),
+    )
+
+
+class PaymentService:
+    """Transactional lifecycle operations for payment proposals, Security Gateway
+    enforcement, active reservation linkage, and unexecuted cancellation.
     """
 
     @staticmethod
     def propose_payment(
         session: Session,
         data: PaymentPropose,
-        actor: ActorContext,
+        principal: Principal,
+        *,
+        policy_config: PolicyConfiguration | None = None,
+        policy_config_status: str = "configured",
+        correlation_id: str | None = None,
+        gateway: SecurityGateway | None = None,
     ) -> Payment:
-        """Submit a new payment intention in ``proposed`` status (idempotent by key)."""
-        if actor.actor_type not in _PROPOSE_ACTORS:
+        """Propose a payment and atomically enforce the deterministic Security Gateway."""
+        if not isinstance(principal, Principal):
+            raise AuthorizationRequiredError(
+                "Authenticated Principal is required to propose payments."
+            )
+        if principal.principal_type not in _PROPOSE_ACTORS:
             raise AuthorizationRequiredError(
                 "Only agent_service or operator actors may propose payments."
             )
+        if Permission.PAYMENTS_PROPOSE not in principal.permissions:
+            raise AuthorizationRequiredError(
+                "Principal lacks required 'payments:propose' permission."
+            )
+
+        resolved_correlation_id = (
+            correlation_id.strip() or None if correlation_id is not None else None
+        )
+        actor = ActorContext.from_principal(
+            principal,
+            correlation_id=resolved_correlation_id,
+        )
 
         existing_by_key = session.scalar(
             select(Payment).where(Payment.idempotency_key == data.idempotency_key)
         )
         if existing_by_key is not None:
-            matches = (
-                existing_by_key.invoice_id == data.invoice_id
-                and existing_by_key.beneficiary_id == data.beneficiary_id
-                and existing_by_key.source_account_id == data.source_account_id
-                and existing_by_key.amount_minor == data.amount_minor
-                and existing_by_key.currency == data.currency
-                and existing_by_key.purpose == data.purpose
-                and existing_by_key.proposed_by_type == actor.actor_type.value
-                and existing_by_key.proposed_by_id == actor.actor_id
+            return _resolve_idempotent_payment(existing_by_key, data, actor)
+
+        source_account, invoice, beneficiary = (
+            GatewayContextService.lock_proposal_entities(
+                session,
+                source_account_id=data.source_account_id,
+                invoice_id=data.invoice_id,
+                beneficiary_id=data.beneficiary_id,
             )
-            if matches:
-                return existing_by_key
-            raise IdempotencyConflictError(
-                "Idempotency key has already been used for a different payment proposal."
-            )
+        )
 
-        invoice = session.get(Invoice, data.invoice_id)
-        if invoice is None:
-            raise NotFoundError(f"Invoice {data.invoice_id} was not found.")
-
-        beneficiary = session.get(Beneficiary, data.beneficiary_id)
-        if beneficiary is None:
-            raise NotFoundError(f"Beneficiary {data.beneficiary_id} was not found.")
-
-        source_account = session.get(Account, data.source_account_id)
-        if source_account is None:
-            raise NotFoundError(f"Source account {data.source_account_id} was not found.")
+        existing_after_lock = session.scalar(
+            select(Payment).where(Payment.idempotency_key == data.idempotency_key)
+        )
+        if existing_after_lock is not None:
+            return _resolve_idempotent_payment(existing_after_lock, data, actor)
 
         if source_account.account_type != AccountType.OPERATING.value:
+            session.rollback()
             raise ValidationDomainError(
                 "Payment source account must have account_type 'operating'."
             )
         if source_account.currency != data.currency:
+            session.rollback()
             raise ValidationDomainError(
                 "Payment currency must match source account currency."
             )
@@ -112,6 +213,7 @@ class PaymentService:
             )
         )
         if active_for_invoice is not None:
+            session.rollback()
             raise ConflictError(
                 f"An active or executed payment already exists for invoice {data.invoice_id}."
             )
@@ -133,37 +235,131 @@ class PaymentService:
             updated_at=now,
         )
         session.add(payment)
-        flush_session(
-            session,
-            conflict_message="Payment conflicts with an existing idempotency key or active invoice payment.",
-            validation_message="Payment proposal violates domain constraints.",
-        )
+        try:
+            flush_session(
+                session,
+                conflict_message="Payment conflicts with an existing idempotency key or active invoice payment.",
+                validation_message="Payment proposal violates domain constraints.",
+            )
+        except ConflictError:
+            concurrent_by_key = session.scalar(
+                select(Payment).where(Payment.idempotency_key == data.idempotency_key)
+            )
+            if concurrent_by_key is not None:
+                return _resolve_idempotent_payment(concurrent_by_key, data, actor)
+            raise
 
-        AuditService.append_event(
-            session,
-            AuditEventCreate(
-                event_type="payment.proposed",
-                outcome=AuditOutcome.INFO,
-                actor_type=actor.actor_type.value,
-                actor_id=actor.actor_id,
-                correlation_id=actor.correlation_id,
-                account_id=payment.source_account_id,
-                payment_id=payment.id,
-                details={
-                    "payment_reference": payment.payment_reference,
-                    "idempotency_key": payment.idempotency_key,
-                    "invoice_id": payment.invoice_id,
-                    "beneficiary_id": payment.beneficiary_id,
-                    "amount_minor": payment.amount_minor,
-                    "currency": payment.currency,
-                },
-            ),
-        )
-        commit_session(
-            session,
-            conflict_message="Payment conflicts with an existing idempotency key or active invoice payment.",
-            validation_message="Payment proposal violates domain constraints.",
-        )
+        try:
+            AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.proposed",
+                    outcome=AuditOutcome.INFO,
+                    actor_type=actor.actor_type.value,
+                    actor_id=actor.actor_id,
+                    correlation_id=actor.correlation_id,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details={
+                        "payment_reference": payment.payment_reference,
+                        "idempotency_key": payment.idempotency_key,
+                        "invoice_id": payment.invoice_id,
+                        "beneficiary_id": payment.beneficiary_id,
+                        "amount_minor": payment.amount_minor,
+                        "currency": payment.currency,
+                    },
+                ),
+            )
+
+            inputs = GatewayContextService.build_proposal_evaluation_inputs(
+                session,
+                principal=principal,
+                payment=payment,
+                account=source_account,
+                invoice=invoice,
+                beneficiary=beneficiary,
+                policy_config=policy_config,
+                policy_config_status=policy_config_status,
+                correlation_id=resolved_correlation_id,
+                evaluated_at=now,
+            )
+
+            active_gateway = gateway if gateway is not None else SecurityGateway()
+            decision = active_gateway.evaluate(
+                request=inputs.request,
+                security_context=inputs.security_context,
+                policy_context=inputs.policy_context,
+                policy_config=inputs.policy_config,
+            )
+
+            target_status, audit_event_type, audit_outcome, rejection_reason = (
+                _gateway_outcome_mapping(decision)
+            )
+            gateway_actor = ActorContext.system(
+                actor_id=_GATEWAY_ACTOR_ID,
+                correlation_id=resolved_correlation_id,
+            )
+            gateway_audit = AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type=audit_event_type,
+                    outcome=audit_outcome,
+                    actor_type=gateway_actor.actor_type.value,
+                    actor_id=gateway_actor.actor_id,
+                    correlation_id=gateway_actor.correlation_id,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details=decision.to_audit_details(),
+                ),
+            )
+
+            payment.status = target_status.value
+            payment.gateway_decision_audit_id = gateway_audit.id
+            payment.rejection_reason = rejection_reason
+            payment.updated_at = inputs.evaluated_at
+            flush_session(
+                session,
+                conflict_message="Payment conflicts with an existing idempotency key or active invoice payment.",
+                validation_message="Payment gateway decision transition violates domain constraints.",
+            )
+
+            if decision.reservation_directive == ReservationDirective.CREATE_ACTIVE_HOLD:
+                if target_status not in (
+                    PaymentStatus.GATEWAY_APPROVED,
+                    PaymentStatus.PENDING_REVIEW,
+                ):
+                    raise ValidationDomainError(
+                        "Active reservations are only permitted for gateway_approved or pending_review payments."
+                    )
+                if (
+                    not isinstance(inputs.policy_config, PolicyConfiguration)
+                    or inputs.policy_config.min_account_balance_minor is None
+                    or inputs.policy_config.period_spend_limit_minor is None
+                    or inputs.policy_config.spend_window_seconds is None
+                ):
+                    raise ValidationDomainError(
+                        "Active reservation creation requires complete server policy configuration."
+                    )
+                ReservationService.create_reservation(
+                    session,
+                    payment_id=payment.id,
+                    actor=gateway_actor,
+                    min_remaining_balance_minor=inputs.policy_config.min_account_balance_minor,
+                    period_spend_limit_minor=inputs.policy_config.period_spend_limit_minor,
+                    window_start=inputs.evaluated_at
+                    - timedelta(seconds=inputs.policy_config.spend_window_seconds),
+                    window_end=inputs.evaluated_at,
+                )
+
+            commit_session(
+                session,
+                conflict_message="Payment conflicts with an existing idempotency key or active invoice payment.",
+                validation_message="Payment proposal violates domain constraints.",
+            )
+        except Exception:
+            session.rollback()
+            raise
+
         return payment
 
     @staticmethod
@@ -173,24 +369,48 @@ class PaymentService:
         data: PaymentCancel,
         actor: ActorContext,
     ) -> Payment:
-        """Cancel an unexecuted ``proposed`` payment (``proposed -> cancelled``).
+        """Cancel an unexecuted payment and atomically release any active reservation.
 
-        Per ``docs/PAYMENT_STATE_MACHINE.md`` §8, attempting to cancel any
-        non-``proposed`` payment in Stage 2 records a denied audit event and
-        raises ``InvalidStateTransitionError``.
+        Supports ``proposed``, ``pending_review``, and ``gateway_approved`` ->
+        ``cancelled`` under canonical ``Account -> Payment`` locking.
         """
         if actor.actor_type not in _CANCEL_ACTORS:
             raise AuthorizationRequiredError(
                 "Only operator or admin actors may cancel payments."
             )
 
-        payment = session.scalar(
-            select(Payment).where(Payment.id == payment_id).with_for_update()
+        source_account_id = session.scalar(
+            select(Payment.source_account_id).where(Payment.id == payment_id)
         )
-        if payment is None:
+        if source_account_id is None:
             raise NotFoundError(f"Payment {payment_id} was not found.")
 
-        if payment.status != PaymentStatus.PROPOSED.value:
+        # Canonical lock ordering: Account -> Payment (ADR 0008 §5.4).
+        try:
+            account = session.scalar(
+                select(Account)
+                .where(Account.id == source_account_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if account is None:
+                raise NotFoundError(
+                    f"Source account {source_account_id} was not found."
+                )
+
+            payment = session.scalar(
+                select(Payment)
+                .where(Payment.id == payment_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if payment is None:
+                raise NotFoundError(f"Payment {payment_id} was not found.")
+        except SQLAlchemyError as exc:
+            session.rollback()
+            raise map_sqlalchemy_error(exc) from None
+
+        if payment.status not in _CANCELLABLE_PAYMENT_STATUSES:
             current_status = payment.status
             AuditService.append_event(
                 session,
@@ -205,7 +425,10 @@ class PaymentService:
                     details={
                         "payment_reference": payment.payment_reference,
                         "current_status": current_status,
-                        "reason": "Only proposed payments can be cancelled in Stage 2.",
+                        "reason": (
+                            "Only proposed, pending_review, or gateway_approved "
+                            "payments can be cancelled."
+                        ),
                     },
                 ),
             )
@@ -214,39 +437,72 @@ class PaymentService:
                 validation_message="Unable to persist denied payment cancellation audit event.",
             )
             raise InvalidStateTransitionError(
-                f"Cannot cancel payment in status {current_status!r}; only 'proposed' payments can be cancelled."
+                f"Cannot cancel payment in status {current_status!r}; only 'proposed', "
+                "'pending_review', or 'gateway_approved' payments can be cancelled."
             )
 
-        payment.status = PaymentStatus.CANCELLED.value
-        payment.cancellation_reason = data.cancellation_reason
-        payment.updated_at = clock.utc_now()
-        flush_session(
-            session,
-            validation_message="Payment cancellation violates domain constraints.",
-        )
+        previous_status = payment.status
+        cancelled_at = clock.utc_now()
+        try:
+            payment.status = PaymentStatus.CANCELLED.value
+            payment.cancellation_reason = data.cancellation_reason
+            payment.updated_at = cancelled_at
+            flush_session(
+                session,
+                validation_message="Payment cancellation violates domain constraints.",
+            )
 
-        AuditService.append_event(
-            session,
-            AuditEventCreate(
-                event_type="payment.cancelled",
-                outcome=AuditOutcome.INFO,
-                actor_type=actor.actor_type.value,
-                actor_id=actor.actor_id,
-                correlation_id=actor.correlation_id,
-                account_id=payment.source_account_id,
-                payment_id=payment.id,
-                details={
-                    "payment_reference": payment.payment_reference,
-                    "from_status": PaymentStatus.PROPOSED.value,
-                    "to_status": PaymentStatus.CANCELLED.value,
-                    "cancellation_reason": payment.cancellation_reason,
-                },
-            ),
-        )
-        commit_session(
-            session,
-            validation_message="Payment cancellation violates domain constraints.",
-        )
+            existing_reservation = ReservationService.get_by_payment_id(
+                session, payment.id
+            )
+            reservation_released = False
+            released_reservation_id: uuid.UUID | None = None
+            if existing_reservation is not None:
+                if existing_reservation.status != PaymentReservationStatus.ACTIVE.value:
+                    raise InvalidStateTransitionError(
+                        f"Cannot cancel payment {payment.id} with reservation in status "
+                        f"{existing_reservation.status!r}."
+                    )
+                gateway_actor = ActorContext.system(
+                    actor_id=_GATEWAY_ACTOR_ID,
+                    correlation_id=actor.correlation_id,
+                )
+                released_reservation = ReservationService.release_reservation(
+                    session,
+                    payment_id=payment.id,
+                    actor=gateway_actor,
+                )
+                reservation_released = True
+                released_reservation_id = released_reservation.id
+
+            AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.cancelled",
+                    outcome=AuditOutcome.INFO,
+                    actor_type=actor.actor_type.value,
+                    actor_id=actor.actor_id,
+                    correlation_id=actor.correlation_id,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details={
+                        "payment_reference": payment.payment_reference,
+                        "from_status": previous_status,
+                        "to_status": PaymentStatus.CANCELLED.value,
+                        "cancellation_reason": payment.cancellation_reason,
+                        "reservation_released": reservation_released,
+                        "reservation_id": released_reservation_id,
+                    },
+                ),
+            )
+            commit_session(
+                session,
+                validation_message="Payment cancellation violates domain constraints.",
+            )
+        except Exception:
+            session.rollback()
+            raise
+
         return payment
 
     @staticmethod
