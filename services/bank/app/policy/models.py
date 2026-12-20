@@ -18,6 +18,7 @@ from app.schemas.common import (
     NonEmptyTrimmedStr,
     OptionalTrimmedStr,
     PositiveMinorUnit,
+    Sha256HexStr,
     StrictInputModel,
     SupportedCurrency,
     normalize_json_value,
@@ -189,6 +190,7 @@ class PolicyEvaluationResult(StrictInputModel):
     action_id: uuid.UUID | None
     action_type: PolicyActionType | None
     config_version: str | None
+    config_hash: Sha256HexStr | None = None
     evaluated_at: StrictAwareDatetime | None
     evaluated_rule_ids: tuple[PolicyRuleId, ...]
     outcome: PolicyEvaluationOutcome
@@ -214,6 +216,7 @@ class PolicyEvaluationResult(StrictInputModel):
             "action_id": self.action_id,
             "action_type": self.action_type,
             "config_version": self.config_version,
+            "config_hash": self.config_hash,
             "evaluated_at": self.evaluated_at,
             "evaluated_rule_ids": [rule_id.value for rule_id in self.evaluated_rule_ids],
             "outcome": self.outcome.value,

@@ -5,6 +5,10 @@ receive silently invented default values here. When left ``None``, rules that
 depend on them explicitly report ``CONFIGURATION_UNAVAILABLE`` and fail closed.
 """
 
+import hashlib
+import json
+from typing import Any
+
 from pydantic import ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -15,7 +19,13 @@ from app.policy.models import (
     PolicyConfigurationError,
     PolicyVerdict,
 )
-from app.schemas.common import ExplicitBool, NonEmptyTrimmedStr, StrictInputModel, SupportedCurrency
+from app.schemas.common import (
+    ExplicitBool,
+    NonEmptyTrimmedStr,
+    StrictInputModel,
+    SupportedCurrency,
+    normalize_json_value,
+)
 
 
 class PolicyConfiguration(StrictInputModel):
@@ -182,6 +192,59 @@ class PolicyConfiguration(StrictInputModel):
             raise PolicyConfigurationError(
                 f"Policy configuration {self.config_version!r} is incomplete; unconfigured parameters: {joined}."
             )
+
+    def canonical_payload(self) -> dict[str, Any]:
+        """Return a deterministic, JSON-safe mapping of all validated policy settings."""
+        return canonicalize_policy_configuration(self)
+
+    def compute_hash(self) -> str:
+        """Return the canonical SHA-256 hex digest of this validated configuration."""
+        return compute_policy_configuration_hash(self)
+
+
+def canonicalize_policy_configuration(config: PolicyConfiguration) -> dict[str, Any]:
+    """Serialize all validated PolicyConfiguration fields to a deterministic dict.
+
+    Fails closed with ``PolicyConfigurationError`` if ``config`` is not a
+    validated ``PolicyConfiguration`` instance or contains non-deterministic /
+    unsupported values.
+    """
+    if not isinstance(config, PolicyConfiguration):
+        raise PolicyConfigurationError(
+            "Canonical policy hashing requires a validated PolicyConfiguration instance."
+        )
+    raw_fields: dict[str, Any] = {}
+    for field_name in sorted(type(config).model_fields.keys()):
+        raw_fields[field_name] = getattr(config, field_name)
+    try:
+        normalized = normalize_json_value(raw_fields)
+    except ValueError as exc:
+        raise PolicyConfigurationError(
+            "Policy configuration contains unsupported values for canonical hashing."
+        ) from exc
+    if not isinstance(normalized, dict):
+        raise PolicyConfigurationError(
+            "Canonical policy configuration payload must be a dictionary."
+        )
+    return normalized
+
+
+def compute_policy_configuration_hash(config: PolicyConfiguration) -> str:
+    """Compute a deterministic SHA-256 hex digest over a complete PolicyConfiguration."""
+    payload = canonicalize_policy_configuration(config)
+    try:
+        canonical_bytes = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PolicyConfigurationError(
+            "Failed to serialize policy configuration for canonical hashing."
+        ) from exc
+    return hashlib.sha256(canonical_bytes).hexdigest()
 
 
 class PolicyEnvironmentSettings(BaseSettings):

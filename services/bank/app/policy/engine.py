@@ -19,7 +19,7 @@ import uuid
 
 from pydantic import ValidationError
 
-from app.policy.configuration import PolicyConfiguration
+from app.policy.configuration import PolicyConfiguration, compute_policy_configuration_hash
 from app.policy.context import PolicyEvaluationContext
 from app.policy.models import (
     PolicyEvaluationOutcome,
@@ -118,6 +118,7 @@ class DeterministicPolicyEngine:
                 action_id=validated_action.action_id,
                 action_type=validated_action.action_type,
                 config_version=None,
+                config_hash=None,
                 evaluated_at=(
                     context.evaluated_at
                     if isinstance(context, PolicyEvaluationContext)
@@ -130,6 +131,27 @@ class DeterministicPolicyEngine:
                 reason_codes=(config_reason,),
             )
 
+        try:
+            config_hash = compute_policy_configuration_hash(validated_config)
+        except Exception:
+            return PolicyEvaluationResult(
+                evaluation_id=resolved_eval_id,
+                action_id=validated_action.action_id,
+                action_type=validated_action.action_type,
+                config_version=validated_config.config_version,
+                config_hash=None,
+                evaluated_at=(
+                    context.evaluated_at
+                    if isinstance(context, PolicyEvaluationContext)
+                    else None
+                ),
+                evaluated_rule_ids=(),
+                outcome=PolicyEvaluationOutcome.CONFIGURATION_UNAVAILABLE,
+                gateway_verdict=PolicyVerdict.DENY,
+                findings=(),
+                reason_codes=(PolicyReasonCode.POLICY_CONFIG_INVALID,),
+            )
+
         validated_context = self._coerce_context(context)
         if validated_context is None:
             return PolicyEvaluationResult(
@@ -137,6 +159,7 @@ class DeterministicPolicyEngine:
                 action_id=validated_action.action_id,
                 action_type=validated_action.action_type,
                 config_version=validated_config.config_version,
+                config_hash=config_hash,
                 evaluated_at=None,
                 evaluated_rule_ids=(),
                 outcome=PolicyEvaluationOutcome.DATA_UNAVAILABLE,
@@ -182,6 +205,7 @@ class DeterministicPolicyEngine:
             action_id=validated_action.action_id,
             action_type=validated_action.action_type,
             config_version=validated_config.config_version,
+            config_hash=config_hash,
             evaluated_at=validated_context.evaluated_at,
             evaluated_rule_ids=tuple(finding.rule_id for finding in findings),
             outcome=outcome,

@@ -3,6 +3,8 @@
 from app.policy.configuration import (
     PolicyConfiguration,
     PolicyEnvironmentSettings,
+    canonicalize_policy_configuration,
+    compute_policy_configuration_hash,
     load_policy_configuration_from_env,
 )
 from app.policy.context import (
@@ -70,6 +72,8 @@ __all__ = [
     "RuleFindingStatus",
     "SpendUsageContext",
     "VelocityContext",
+    "canonicalize_policy_configuration",
+    "compute_policy_configuration_hash",
     "evaluate_pol_001_invoice_binding",
     "evaluate_pol_002_beneficiary_verification",
     "evaluate_pol_003_beneficiary_cooling_off",
