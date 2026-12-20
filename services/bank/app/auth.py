@@ -685,4 +685,5 @@ def require_permission(
 
         return principal
 
+    _authorize_principal._required_permission = required_permission  # type: ignore[attr-defined]
     return _authorize_principal

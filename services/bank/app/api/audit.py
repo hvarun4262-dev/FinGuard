@@ -9,7 +9,11 @@ from app.api.dependencies import build_filter_model
 from app.auth import Permission, get_current_principal, require_permission
 from app.db import get_db
 from app.models.enums import AuditOutcome
-from app.schemas.audit import AuditEventFilter, AuditEventRead
+from app.schemas.audit import (
+    AuditChainVerificationResult,
+    AuditEventFilter,
+    AuditEventRead,
+)
 from app.services.audit_service import AuditService
 
 router = APIRouter(
@@ -60,3 +64,15 @@ def list_audit_events(
 ) -> list[AuditEventRead]:
     """List append-only hash-chained audit events ordered monotonically by seq."""
     return AuditService.list_events(session, filters)  # type: ignore[return-value]
+
+
+@router.get(
+    "/verify",
+    response_model=AuditChainVerificationResult,
+    dependencies=[Depends(require_permission(Permission.AUDIT_READ))],
+)
+def verify_audit_chain(
+    session: Session = Depends(get_db),
+) -> AuditChainVerificationResult:
+    """Verify full append-only audit hash-chain continuity and SHA-256 digests."""
+    return AuditService.verify_chain(session)
