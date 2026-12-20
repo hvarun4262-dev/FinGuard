@@ -12,6 +12,7 @@ from app.policy.reason_codes import PolicyReasonCode
 from app.schemas.common import (
     NonEmptyTrimmedStr,
     OptionalTrimmedStr,
+    Sha256HexStr,
     StrictInputModel,
     normalize_json_value,
 )
@@ -75,6 +76,7 @@ _ALLOWED_CHECK_EVIDENCE_KEYS: frozenset[str] = frozenset(
         "mismatch_fields",
         "missing_contexts",
         "payment_id",
+        "policy_config_hash",
         "policy_evaluation_id",
         "policy_gateway_verdict",
         "policy_outcome",
@@ -138,6 +140,7 @@ class SecurityDecision(StrictInputModel):
     principal_type: str | None
     policy_evaluation_id: uuid.UUID | None
     policy_config_version: str | None
+    policy_config_hash: Sha256HexStr | None = None
     status: GatewayDecisionStatus
     recommended_audit_outcome: AuditOutcome
     reservation_directive: ReservationDirective
@@ -160,6 +163,7 @@ class SecurityDecision(StrictInputModel):
             "principal_type": self.principal_type,
             "policy_evaluation_id": self.policy_evaluation_id,
             "policy_config_version": self.policy_config_version,
+            "policy_config_hash": self.policy_config_hash,
             "status": self.status.value,
             "recommended_audit_outcome": self.recommended_audit_outcome.value,
             "reservation_directive": self.reservation_directive.value,

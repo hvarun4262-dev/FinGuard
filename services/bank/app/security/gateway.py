@@ -19,7 +19,7 @@ from pydantic import ValidationError
 
 from app.auth import Principal
 from app.models.enums import AuditOutcome
-from app.policy.configuration import PolicyConfiguration
+from app.policy.configuration import PolicyConfiguration, compute_policy_configuration_hash
 from app.policy.context import PolicyEvaluationContext
 from app.policy.engine import DeterministicPolicyEngine
 from app.policy.models import PolicyEvaluationResult, ProposedFinancialAction
@@ -272,6 +272,14 @@ class SecurityGateway:
             if isinstance(policy_config, PolicyConfiguration)
             else None
         )
+        config_hash, hash_failed = self._safe_policy_config_hash(policy_config)
+        if hash_failed:
+            overall_status = GatewayDecisionStatus.ERROR
+            audit_outcome, reservation_directive = self._map_status_outputs(
+                overall_status
+            )
+            if GatewayReasonCode.POLICY_CONFIGURATION_UNAVAILABLE not in reason_codes:
+                reason_codes = (*reason_codes, GatewayReasonCode.POLICY_CONFIGURATION_UNAVAILABLE)
 
         return SecurityDecision(
             decision_id=decision_id,
@@ -284,6 +292,7 @@ class SecurityGateway:
                 policy_result.evaluation_id if policy_result is not None else None
             ),
             policy_config_version=config_version,
+            policy_config_hash=config_hash,
             status=overall_status,
             recommended_audit_outcome=audit_outcome,
             reservation_directive=reservation_directive,
@@ -439,6 +448,7 @@ class SecurityGateway:
                 if isinstance(policy_config, PolicyConfiguration)
                 else None
             ),
+            policy_config_hash=self._safe_policy_config_hash(policy_config)[0],
             status=GatewayDecisionStatus.ERROR,
             recommended_audit_outcome=AuditOutcome.ERROR,
             reservation_directive=ReservationDirective.NONE,
@@ -499,6 +509,7 @@ class SecurityGateway:
                 if isinstance(policy_config, PolicyConfiguration)
                 else None
             ),
+            policy_config_hash=self._safe_policy_config_hash(policy_config)[0],
             status=GatewayDecisionStatus.ERROR,
             recommended_audit_outcome=AuditOutcome.ERROR,
             reservation_directive=ReservationDirective.NONE,
@@ -517,6 +528,17 @@ class SecurityGateway:
                 else None
             ),
         )
+
+    @staticmethod
+    def _safe_policy_config_hash(
+        policy_config: PolicyConfiguration | _InvalidInputSentinel | None,
+    ) -> tuple[str | None, bool]:
+        if not isinstance(policy_config, PolicyConfiguration):
+            return None, False
+        try:
+            return compute_policy_configuration_hash(policy_config), False
+        except Exception:
+            return None, True
 
     @staticmethod
     def _coerce_request(

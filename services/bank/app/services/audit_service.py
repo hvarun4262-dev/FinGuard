@@ -4,6 +4,7 @@ from datetime import timezone
 import uuid
 
 from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app import clock
@@ -14,7 +15,7 @@ from app.schemas.audit import (
     AuditEventCreate,
     AuditEventFilter,
 )
-from app.services._db_utils import commit_session, flush_session
+from app.services._db_utils import commit_session, flush_session, map_sqlalchemy_error
 
 _AUDIT_CHAIN_LOCK_KEY = "finguard.audit_events.hash_chain"
 
@@ -144,9 +145,12 @@ class AuditService:
     @staticmethod
     def verify_chain(session: Session) -> AuditChainVerificationResult:
         """Verify full hash-chain sequence continuity and SHA-256 digests."""
-        events = list(
-            session.scalars(select(AuditEvent).order_by(AuditEvent.seq.asc())).all()
-        )
+        try:
+            events = list(
+                session.scalars(select(AuditEvent).order_by(AuditEvent.seq.asc())).all()
+            )
+        except SQLAlchemyError as exc:
+            raise map_sqlalchemy_error(exc) from None
         if not events:
             return AuditChainVerificationResult(
                 is_valid=True,
@@ -189,21 +193,32 @@ class AuditService:
                 created_at = created_at.replace(tzinfo=timezone.utc)
 
             details = event.details if isinstance(event.details, dict) else {}
-            expected_hash = compute_audit_event_hash(
-                seq=event.seq,
-                prev_hash=event.prev_hash,
-                event_type=event.event_type,
-                outcome=event.outcome,
-                actor_type=event.actor_type,
-                actor_id=event.actor_id,
-                correlation_id=event.correlation_id,
-                account_id=event.account_id,
-                transaction_id=event.transaction_id,
-                payment_id=event.payment_id,
-                attempt_id=event.attempt_id,
-                details=details,
-                created_at=created_at,
-            )
+            try:
+                expected_hash = compute_audit_event_hash(
+                    seq=event.seq,
+                    prev_hash=event.prev_hash,
+                    event_type=event.event_type,
+                    outcome=event.outcome,
+                    actor_type=event.actor_type,
+                    actor_id=event.actor_id,
+                    correlation_id=event.correlation_id,
+                    account_id=event.account_id,
+                    transaction_id=event.transaction_id,
+                    payment_id=event.payment_id,
+                    attempt_id=event.attempt_id,
+                    details=details,
+                    created_at=created_at,
+                )
+            except (ValueError, TypeError):
+                return AuditChainVerificationResult(
+                    is_valid=False,
+                    checked_events=checked,
+                    latest_seq=expected_seq - 1 if expected_seq > 1 else None,
+                    latest_event_hash=expected_prev_hash if expected_seq > 1 else None,
+                    error_message=(
+                        f"Audit event integrity error at seq {event.seq}."
+                    ),
+                )
             if event.event_hash != expected_hash:
                 return AuditChainVerificationResult(
                     is_valid=False,

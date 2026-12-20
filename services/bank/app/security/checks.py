@@ -22,7 +22,7 @@ from app.models.enums import (
     PaymentStatus,
 )
 from app.money import INT64_MAX, INT64_MIN, Money, MoneyOverflowError
-from app.policy.configuration import PolicyConfiguration
+from app.policy.configuration import PolicyConfiguration, compute_policy_configuration_hash
 from app.policy.context import PolicyEvaluationContext
 from app.policy.models import (
     PolicyEvaluationOutcome,
@@ -759,6 +759,7 @@ def _validate_policy_result_integrity(
     request: GatewayRequest,
     security_context: SecurityContext,
     policy_config: PolicyConfiguration,
+    expected_config_hash: str,
 ) -> GatewayReasonCode | None:
     """Validate Stage 3D PolicyEvaluationResult structure, binding, and internal consistency."""
     if not isinstance(result, PolicyEvaluationResult):
@@ -775,6 +776,9 @@ def _validate_policy_result_integrity(
 
     if result.evaluated_at != security_context.evaluated_at:
         return GatewayReasonCode.POLICY_RESULT_TIMESTAMP_MISMATCH
+
+    if result.config_hash != expected_config_hash:
+        return GatewayReasonCode.POLICY_RESULT_CONFIG_MISMATCH
 
     finding_rule_ids = tuple(finding.rule_id for finding in result.findings)
     if (
@@ -861,6 +865,23 @@ def check_policy_engine(
                 reason_codes=(GatewayReasonCode.POLICY_CONFIGURATION_UNAVAILABLE,),
                 message="Policy configuration object is invalid; failing closed.",
                 evidence={"action_id": request.action.action_id},
+            ),
+            None,
+        )
+
+    try:
+        expected_config_hash = compute_policy_configuration_hash(policy_config)
+    except Exception:
+        return (
+            SecurityCheckResult(
+                check_name=SecurityCheckName.POLICY_ENGINE,
+                status=GatewayDecisionStatus.ERROR,
+                reason_codes=(GatewayReasonCode.POLICY_CONFIGURATION_UNAVAILABLE,),
+                message="Policy configuration hashing failed; failing closed.",
+                evidence={
+                    "action_id": request.action.action_id,
+                    "config_version": policy_config.config_version,
+                },
             ),
             None,
         )
@@ -969,6 +990,7 @@ def check_policy_engine(
         request=request,
         security_context=security_context,
         policy_config=policy_config,
+        expected_config_hash=expected_config_hash,
     )
     if integrity_error is not None:
         return (
@@ -980,6 +1002,7 @@ def check_policy_engine(
                 evidence={
                     "action_id": request.action.action_id,
                     "config_version": policy_config.config_version,
+                    "policy_config_hash": expected_config_hash,
                 },
             ),
             None,
@@ -989,6 +1012,7 @@ def check_policy_engine(
     evidence = {
         "action_id": result.action_id,
         "config_version": result.config_version,
+        "policy_config_hash": expected_config_hash,
         "policy_evaluation_id": result.evaluation_id,
         "policy_outcome": result.outcome.value,
         "policy_gateway_verdict": result.gateway_verdict.value,
