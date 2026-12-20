@@ -1,6 +1,6 @@
 # ADR 0008: Decision Precedence and Reservations
 
-- **Status:** Proposed — Stage 3 Security Gateway Specification (Pending Project-Owner Confirmation of `pending_review` / `payment_reservations` Schema Extensions & `U1`–`U9` Parameters)
+- **Status:** Implemented in Stage 3 (`0011_payment_reservations`, `app/security/`, `app/services/reservation_service.py`) — Pending Final Stage 3 Project-Owner Acceptance Sign-Off (`U2`–`U9` Runtime Parameters via `FINGUARD_BANK_POLICY_*`; Human `pending_review` Clearance Deferred Outside Stage 3)
 - **Date:** 2026-12-18
 
 ## Context
@@ -21,8 +21,8 @@ Because multiple policies execute per payment and multiple payment proposals may
 
 ## Decision
 
-### 1. Decision Precedence (`DENY` > `REVIEW` > `ALLOW`)
-Aggregate Gateway decision combination follows strict fail-closed precedence:
+### 1. Decision Precedence (`ERROR` > `DENY` > `REVIEW` > `ALLOW`)
+Aggregate Gateway decision combination follows strict fail-closed precedence (with `PolicyEngine` mapping violations/faults to `DENY` verdict + distinct outcomes, and Stage 3E `SecurityGateway` elevating internal/config/context faults to `GatewayDecisionStatus.ERROR` above `DENY` while still rejecting the `Payment` with zero reservation):
 1. **`DENY` overrides everything:** If one or more required policies return `DENY` (or fail/error), the aggregate decision is **`DENY`**—even if other policies returned `ALLOW` or `REVIEW`.
 2. **`REVIEW` overrides `ALLOW`:** If zero policies return `DENY` and one or more required policies return `REVIEW`, the aggregate decision is **`REVIEW`**—never `ALLOW`.
 3. **Unanimous `ALLOW`:** The aggregate decision is **`ALLOW`** *only* when every required policy in the fixed active registry (`POL-001`–`POL-007`) executed and returned `ALLOW`.

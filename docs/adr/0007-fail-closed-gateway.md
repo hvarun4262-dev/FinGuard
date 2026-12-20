@@ -1,6 +1,6 @@
 # ADR 0007: Fail-Closed Deterministic Security Gateway
 
-- **Status:** Proposed — Stage 3 Security Gateway Specification (Pending Project-Owner Confirmation of Business Thresholds & `U1`–`U9` Parameters)
+- **Status:** Implemented in Stage 3 (`services/bank/app/security/`, `app/services/payment_service.py`) — Pending Final Stage 3 Project-Owner Acceptance Sign-Off (Runtime `U2`–`U9` Thresholds Supplied Explicitly via `FINGUARD_BANK_POLICY_*`)
 - **Date:** 2026-12-18
 
 ## Context
@@ -22,7 +22,7 @@ FinGuard establishes a **fail-closed, deterministic Security Gateway** strictly 
 ### 1. Gateway Responsibility
 - **Sole Stage 3 Authorization Boundary:** The Security Gateway is the exclusive internal Bank Service component authorized to evaluate `proposed` payments and emit `gateway_allow` (`proposed -> gateway_approved`), `gateway_review_required` (`proposed -> pending_review`, pending `U1` confirmation), or `gateway_deny` (`proposed -> rejected`) transitions.
 - **Deterministic & Non-AI:** The Gateway evaluates fixed, code-defined deterministic rules (`POL-001`–`POL-007`) using exact integer minor units (`Money`, `INR` paise per [ADR 0003](0003-currency-and-minor-units.md)) and UTC timestamps (`app.clock.utc_now()`), configured via static server-side `Settings` (`U10` — no runtime DB policy config table or admin config API). It **never** calls an LLM, embedding model, or RAG retrieval system, and **never** reads `Invoice.raw_source_text` or `Payment.purpose` as authorization inputs.
-- **Single Audit Hash-Chain Reuse:** Every persisted Gateway decision appends a hash-chained `AuditEvent` via Stage 2 `AuditService.append_event()` (`compute_audit_event_hash()` + PostgreSQL trigger `0007_audit_hash_chain`), linked to `payment_id` (`ActorContext.system(actor_id="bank-gateway")`) and stored in `Payment.gateway_decision_audit_id` within the same atomic database transaction. **No second audit hash chain may be created.**
+- **Single Audit Hash-Chain Reuse:** Every persisted Gateway decision appends a hash-chained `AuditEvent` via Stage 2 `AuditService.append_event()` (`compute_audit_event_hash()` + PostgreSQL trigger `0007_audit_hash_chain`), linked to `payment_id` (`ActorContext.system(actor_id="bank-gateway")`), storing both `policy_config_version` and canonical SHA-256 `policy_config_hash` in `AuditEvent.details`, and stored in `Payment.gateway_decision_audit_id` within the same atomic database transaction. **No second audit hash chain may be created.** Chain integrity is exposed read-only via `GET /api/v1/audit-events/verify` (`audit:read`).
 
 ### 2. Policy, Context, and Configuration Failure Behavior (DB Available)
 - If a rule deterministically violates policy (`POL-001`–`POL-007`), the Gateway rejects (`proposed -> rejected`), creates **zero** `payment_reservations` row, and commits `AuditEvent(event_type='gateway.payment.denied', outcome='denied')` atomically with the `Payment` update.
