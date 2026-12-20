@@ -1,7 +1,7 @@
 # FinGuard Architecture
 
-> **Project Status:** Stage 1 Foundation Completed; Stage 2 Domain Design Approved (Decisions 1–8 Approved; Stage 2 Task 1 `Money` Implemented, Remaining Domain/API Tasks Pending).  
-> Stage 1 established the Bank Service FastAPI foundation, SQLAlchemy/Alembic `0001_baseline`, Docker/WSL PostgreSQL setup, least-privilege roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), startup privilege guard, and initial ORM models. ADRs `0001`–`0006` are `Accepted`; [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), and [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md) govern Stage 2 implementation.
+> **Project Status:** Stage 1 & Stage 2 Completed; Stage 3 (`3A`–`3F` Deterministic Security Gateway & Final Acceptance Controls) Implemented Pending Project-Owner Acceptance Sign-Off; Stages 4–8 Planned.  
+> Stage 1–3 implementation resides in the Bank Service (`services/bank/`), backed by PostgreSQL migrations through `0011_payment_reservations`, least-privilege roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), fail-closed startup privilege verification, and deterministic Security Gateway enforcement. [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md), [THREAT_MODEL.md](THREAT_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [SECURITY_GATEWAY.md](SECURITY_GATEWAY.md), and [ADRs 0001–0009](adr/) govern Stage 1–3 architecture.
 
 ## 1. Overview & Simulation Boundaries
 
@@ -22,7 +22,7 @@ AI models and retrieval systems (RAG) are inherently probabilistic and vulnerabl
 
 FinGuard is structured around a **two-service architecture** (see [ADR 0001](adr/0001-two-service-trust-boundary.md)):
 
-1. **Bank Service** *(Stage 1 Foundation Completed; Stage 2 Domain & API Pending)*
+1. **Bank Service** *(Stages 1–2 Completed; Stage 3 Deterministic Security Gateway Implemented; Stage 4 Approvals & Execution Planned)*
 2. **Agent Service** *(Planned for a later stage)*
 
 ### 3.1 Bank Service (Trusted Core)
@@ -136,13 +136,14 @@ FinGuard separates business payment workflows from financial execution and accou
 - Immutable `Money` value type (`services/bank/app/money.py`).
 - Stage 2 domain entities (`beneficiaries`, `invoices`, `payments`), approved Stage 1 model extensions (`opening_balance`, partial reversal uniqueness index, `AuditEvent.payment_id` FK), column-level `UPDATE` hardening, append-only & hash-chain (`0007`) & deferred double-entry/balance triggers, synthetic seed data (`services/bank/app/seed.py`), and RBAC API + permission-matrix tests.
 
-### Stage 3 — Deterministic Security Gateway & Enforcement (Completed through Stage 3F)
+### Stage 3 — Deterministic Security Gateway & Enforcement (Implemented — Pending Acceptance Review)
 - **Stage 3A:** Threat model, policy rules (`POL-001`–`POL-007`), and ADRs (`0007`–`0009`).
 - **Stage 3B:** Beneficiary allowlisting & cooling-off timestamp enforcement (`0010_beneficiary_allowlisted_at`).
 - **Stage 3C:** `pending_review` lifecycle, `payment_reservations`, and POL-004 capacity accounting (`0011_payment_reservations`).
 - **Stage 3D:** Pure deterministic Policy Engine (`services/bank/app/policy/`).
 - **Stage 3E:** Deterministic Security Gateway (`services/bank/app/security/`).
 - **Stage 3F:** Bank API integration (`services/bank/app/services/gateway_context_service.py`, `payment_service.py`, `api/payments.py`, `api/dependencies.py`) enforcing `SecurityGateway.evaluate(...)` under canonical ADR 0008 PostgreSQL row locks, configuration-backed account allowlists, server-loaded `PolicyConfiguration`, atomic payment/reservation/audit persistence, concurrent idempotency recovery, active reservation release on cancellation, and isolated development seeding.
+- **Stage 3 Acceptance Controls:** Canonical SHA-256 `PolicyConfiguration` hashing (`compute_policy_configuration_hash`) propagated through `PolicyEvaluationResult`, `SecurityDecision`, and persisted Gateway `AuditEvent.details`; read-only `GET /api/v1/audit-events/verify` (`audit:read`) backed by `AuditService.verify_chain()`; and full FastAPI application route-permission matrix introspection (`tests/api/test_route_permission_matrix.py`).
 
 ### Stages 4–8 — Approvals, Agent & Evaluation (Planned)
 - **Stage 4 — Approvals & Execution:** Cryptographically payload-bound human approvals, separation of duties, atomic execution, full reversals, and idempotent recovery.
@@ -153,7 +154,7 @@ FinGuard separates business payment workflows from financial execution and accou
 
 ## 9. Architectural Decisions Status
 
-The Stage 1 and Stage 2 foundational decisions are now captured in **Accepted** [ADRs 0001–0006](adr/). Remaining items intentionally deferred to later stages:
+The Stage 1 and Stage 2 foundational decisions are captured in **Accepted** [ADRs 0001–0006](adr/), and Stage 3 Gateway decisions (`0007`–`0009`) are implemented in `services/bank/app/policy/` and `services/bank/app/security/` (pending final Stage 3 acceptance sign-off and business-threshold environment configuration `U1`–`U9`). Remaining items intentionally deferred to later stages:
 - Exact Docker/runtime container port bindings and inter-service wiring for the Stage 5 Agent Service and Stage 6 UI. *(Stage 2 API versioning `/api/v1/...` and Bank Service routes are specified in [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md); Bank Service opaque bearer authentication is finalized in [ADR 0006](adr/0006-principal-authorization.md).)*
 - Exact cryptographic signing algorithm and key management approach for Stage 4 human approval binding.
 - Whether the future Stage 5 Agent Service maintains isolated non-bank persistence (e.g., LangGraph checkpoints) completely separate from the Bank Service PostgreSQL database.

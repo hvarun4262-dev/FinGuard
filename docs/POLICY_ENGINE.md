@@ -1,7 +1,7 @@
 # FinGuard Stage 3D: Deterministic Policy Engine
 
-> **Document Status:** Stage 3D Implemented (`services/bank/app/policy/`) — Unresolved `U1`–`U9` Business Thresholds Explicitly Unconfigured Pending Project-Owner Confirmation  
-> **Scope:** Pure deterministic policy evaluation package (`POL-001`–`POL-007`), input/context/configuration contracts, reason codes, fail-closed semantics, and strict separation from the future Stage 3E Security Gateway.  
+> **Document Status:** Stage 3D Implemented (`services/bank/app/policy/`) — Integrated with Stage 3E/3F Security Gateway; `U2`–`U9` Business Thresholds Loaded Strictly from Explicit `FINGUARD_BANK_POLICY_*` Environment Settings (Fail-Closed When Unconfigured)  
+> **Scope:** Pure deterministic policy evaluation package (`POL-001`–`POL-007`), input/context/configuration contracts, canonical SHA-256 `PolicyConfiguration` hashing, reason codes, fail-closed semantics, and strict isolation from database/Gateway orchestration (`services/bank/app/security/`).  
 > **Related Documents:** [POLICY_RULES.md](POLICY_RULES.md), [THREAT_MODEL.md](THREAT_MODEL.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), [ADR 0007](adr/0007-fail-closed-gateway.md), [ADR 0008](adr/0008-decision-precedence-and-reservations.md), [ADR 0009](adr/0009-deterministic-policy-engine.md).
 
 ---
@@ -23,9 +23,10 @@ Deterministic Policy Engine (Stage 3D: services/bank/app/policy/)
   - Emits PolicyEvaluationResult (authorizes_execution = False)
         |
         v
-Future Security Gateway (Stage 3E)
-  - Acquires row locks (Account -> Invoice -> Beneficiary -> Payment)
-  - Coordinates payment_reservations and Payment status transitions
+Security Gateway (Stage 3E: services/bank/app/security/)
+  - Acquires row locks via GatewayContextService (Account -> Invoice -> Beneficiary -> Payment)
+  - Evaluates DeterministicPolicyEngine and verifies config_hash integrity
+  - Coordinates payment_reservations and Payment status transitions in PaymentService
   - Appends hash-chained AuditEvent via AuditService
   - Makes the authoritative gatekeeping decision
         |
@@ -118,7 +119,7 @@ Frozen `StrictInputModel` identified by `config_version`:
 ## 5. Output Contract, Precedence, and Fail-Closed Behavior
 
 `DeterministicPolicyEngine.evaluate(...)` returns `PolicyEvaluationResult`:
-- `evaluation_id`, `action_id`, `action_type`, `config_version`, `evaluated_at`
+- `evaluation_id`, `action_id`, `action_type`, `config_version`, `config_hash` (canonical SHA-256 hex digest of validated `PolicyConfiguration`), `evaluated_at`
 - `evaluated_rule_ids`: ordered `(POL-001, ..., POL-007)`
 - `outcome: PolicyEvaluationOutcome`:
   - `passed`
@@ -159,6 +160,6 @@ Frozen `StrictInputModel` identified by `config_version`:
 2. **Co-Occurring Engine Fault vs. Violation Precedence (`ADR 0008` Clarification):**
    - `ADR 0008` mandates all violations and faults map to `DENY` at the Gateway level, but does not define priority among Policy Engine `outcome` values when one rule reports `CONFIGURATION_UNAVAILABLE` or `DATA_UNAVAILABLE` while another rule reports `VIOLATION`. The engine preserves all per-rule findings and applies deterministic outcome priority `EVALUATION_ERROR > CONFIGURATION_UNAVAILABLE > DATA_UNAVAILABLE > POLICY_VIOLATION > MANUAL_REVIEW_REQUIRED > PASSED` pending owner confirmation.
 3. **`POL-006` Velocity Timestamp Source (`POLICY_RULES.md` §3):**
-   - `POLICY_RULES.md` refers to "decision/creation timestamp". Stage 3E must confirm whether PostgreSQL velocity queries filter on `Payment.created_at` or linked `AuditEvent.created_at`.
+   - `POLICY_RULES.md` refers to "decision/creation timestamp". Stage 3F `GatewayContextService.build_proposal_evaluation_inputs()` filters `POL-006` velocity on `Payment.created_at`.
 4. **Future-Dated Invoices (`POL-001`):**
    - `POLICY_RULES.md` does not specify behavior when `evaluated_utc_date < invoice.issued_date`. No unapproved rule was invented.

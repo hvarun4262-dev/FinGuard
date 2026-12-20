@@ -308,7 +308,7 @@ The replay demo should be usable publicly without requiring a running backend.
 
 ## Current Project Structure
 
-The repository currently contains the Stage 1 Bank Service foundation. Additional services and modules will be added as their roadmap stages are implemented.
+The repository currently implements **Stage 1 (Foundation)**, **Stage 2 (Simulated Bank Domain)**, and **Stage 3 (`3A`–`3F` Deterministic Security Gateway & Acceptance Controls)** in the Bank Service (pending final Stage 3 acceptance review; Stages 4–8 remain future roadmap stages).
 
 ```text
 FinGuard/
@@ -326,11 +326,19 @@ FinGuard/
         ├── app/
         │   ├── api/
         │   ├── models/
+        │   ├── policy/
+        │   ├── schemas/
+        │   ├── security/
+        │   ├── services/
+        │   ├── auth.py
         │   ├── clock.py
         │   ├── config.py
         │   ├── db.py
         │   ├── db_security.py
-        │   └── main.py
+        │   ├── exceptions.py
+        │   ├── main.py
+        │   ├── money.py
+        │   └── seed.py
         ├── tests/
         └── pyproject.toml
 ```
@@ -396,7 +404,7 @@ Ensure PostgreSQL is running, Alembic migrations are applied (`alembic upgrade h
 python -m app.seed
 ```
 
-To verify the seeded data without executing future-stage payment settlement (Stage 3 gateway and Stage 4 execution are not yet implemented), query the Bank Service API with a configured read-capable principal (for example `GET /api/v1/accounts`, `GET /api/v1/beneficiaries`, `GET /api/v1/invoices`, `GET /api/v1/payments`, `GET /api/v1/ledger-entries`, and `GET /api/v1/audit-events`). Repeated runs skip existing seed records by deterministic unique keys (`account_number`, `idempotency_key`, `beneficiary_code`, `invoice_number`) without modifying non-seed data.
+To verify the seeded data without executing future-stage payment settlement (Stage 3 gateway evaluation runs automatically on runtime `POST /api/v1/payments`; Stage 4 human approvals and payment execution are not yet implemented), query the Bank Service API with a configured read-capable principal (for example `GET /api/v1/accounts`, `GET /api/v1/beneficiaries`, `GET /api/v1/invoices`, `GET /api/v1/payments`, `GET /api/v1/ledger-entries`, `GET /api/v1/audit-events`, and `GET /api/v1/audit-events/verify`). Repeated runs skip existing seed records by deterministic unique keys (`account_number`, `idempotency_key`, `beneficiary_code`, `invoice_number`) without modifying non-seed data.
 
 ### Stop PostgreSQL
 

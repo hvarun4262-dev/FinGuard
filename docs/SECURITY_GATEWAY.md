@@ -20,7 +20,7 @@ The **Deterministic Security Gateway** (`services/bank/app/security/`) is FinGua
 ## 2. Position in FinGuard Architecture
 
 ```text
-Future Agent Service (Stage 3G / Stage 5)
+Future Agent Service (Stage 5)
              |
              v
    Untrusted GatewayRequest
@@ -97,7 +97,7 @@ Defined in `services/bank/app/security/context.py` (`frozen=True`, `extra="forbi
 Before trusting any returned `PolicyEvaluationResult`, `check_policy_engine()` verifies:
 1. Result is an instance of `PolicyEvaluationResult`.
 2. `action_id` and `action_type` match `request.action`.
-3. `config_version` matches `policy_config.config_version`.
+3. `config_version` matches `policy_config.config_version`, and `config_hash` matches `compute_policy_configuration_hash(policy_config)` (`POLICY_RESULT_CONFIG_MISMATCH` if missing or mismatched).
 4. `evaluated_at` matches `security_context.evaluated_at`.
 5. `evaluated_rule_ids == REQUIRED_POLICY_RULE_ORDER` and all 7 rules (`POL-001`–`POL-007`) are present without duplicates.
 6. `authorizes_execution is False`.
@@ -175,7 +175,7 @@ Stage 3E prescribes `ReservationDirective` intent only and does not prescribe `P
 
 ## 13. Audit-Ready Output & Sanitization
 
-`SecurityDecision.to_audit_details()` emits deterministic, JSON-safe, float-free audit metadata suitable for Stage 3F `AuditService.append_event()`. Evidence fields pass through an explicit allowlist (`_ALLOWED_CHECK_EVIDENCE_KEYS` in `decisions.py`) plus `normalize_json_value()`, preventing leakage of credentials, tokens, secrets, bank coordinates, untrusted invoice text, or raw exception messages.
+`SecurityDecision.to_audit_details()` emits deterministic, JSON-safe, float-free audit metadata (including `policy_config_version` and canonical SHA-256 `policy_config_hash`) suitable for Stage 3F `AuditService.append_event()`. Evidence fields pass through an explicit allowlist (`_ALLOWED_CHECK_EVIDENCE_KEYS` in `decisions.py`) plus `normalize_json_value()`, preventing leakage of credentials, tokens, secrets, bank coordinates, untrusted invoice text, or raw exception messages.
 
 ---
 
