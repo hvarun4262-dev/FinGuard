@@ -1,10 +1,10 @@
 """Comprehensive Stage 2 API route protection, authentication, and permission-matrix tests.
 
 Validates ``docs/AUTHORIZATION_MODEL.md`` and ``docs/adr/0006-principal-authorization.md``:
-- OpenAPI route-to-permission matrix completeness (all 20 domain routes + public ``GET /health``).
-- Fail-closed 401 authentication across all 20 protected endpoints (missing, duplicate,
+- OpenAPI route-to-permission matrix completeness (all 21 domain routes + public ``GET /health``).
+- Fail-closed 401 authentication across all 21 protected endpoints (missing, duplicate,
   malformed, invalid, and unconfigured credentials) without leaking secrets.
-- Full 20 x 5 principal permission matrix enforcement (403 Forbidden + denied AuditEvent
+- Full 21 x 5 principal permission matrix enforcement (403 Forbidden + denied AuditEvent
   for every DENY cell, non-401/403 dispatch for every ALLOW cell).
 - Dependency ordering: auth/authz fail closed before DB session creation or query/body
   validation.
@@ -71,9 +71,10 @@ ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("GET", "/api/v1/transactions/{transaction_id}"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/ledger-entries"): Permission.LEDGER_READ,
     ("GET", "/api/v1/audit-events"): Permission.AUDIT_READ,
+    ("GET", "/api/v1/audit-events/verify"): Permission.AUDIT_READ,
 }
 
-# Explicit 20 x 5 allowlist from docs/AUTHORIZATION_MODEL.md §5.
+# Explicit 21 x 5 allowlist from docs/AUTHORIZATION_MODEL.md §5.
 ALLOWED_PRINCIPALS_BY_ROUTE: dict[tuple[str, str], frozenset[PrincipalType]] = {
     ("GET", "/api/v1/accounts"): frozenset(
         {
@@ -192,6 +193,14 @@ ALLOWED_PRINCIPALS_BY_ROUTE: dict[tuple[str, str], frozenset[PrincipalType]] = {
         }
     ),
     ("GET", "/api/v1/audit-events"): frozenset(
+        {
+            PrincipalType.OPERATOR,
+            PrincipalType.APPROVER,
+            PrincipalType.ADMIN,
+            PrincipalType.EVALUATOR_READONLY,
+        }
+    ),
+    ("GET", "/api/v1/audit-events/verify"): frozenset(
         {
             PrincipalType.OPERATOR,
             PrincipalType.APPROVER,
@@ -394,12 +403,11 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
 
     expected_routes = PUBLIC_ROUTES | set(ROUTE_PERMISSION_MATRIX.keys())
     assert discovered_routes == expected_routes
-    assert len(ROUTE_PERMISSION_MATRIX) == 20
+    assert len(ROUTE_PERMISSION_MATRIX) == 21
     assert set(ALLOWED_PRINCIPALS_BY_ROUTE.keys()) == set(ROUTE_PERMISSION_MATRIX.keys())
 
-    # Stage 3/4 routes must remain unexposed in Stage 2.
-    forbidden_stage3_4_paths = {
-        "/api/v1/audit-events/verify",
+    # Stage 4 routes must remain unexposed.
+    forbidden_stage4_paths = {
         "/api/v1/payments/{payment_id}/approve",
         "/api/v1/payments/{payment_id}/reject",
         "/api/v1/payments/{payment_id}/execute",
@@ -407,7 +415,7 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
         "/api/v1/transactions/internal-transfers",
         "/api/v1/transactions/{transaction_id}/reverse",
     }
-    assert forbidden_stage3_4_paths.isdisjoint(set(openapi_paths.keys()))
+    assert forbidden_stage4_paths.isdisjoint(set(openapi_paths.keys()))
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +472,7 @@ def test_startup_enforces_runtime_database_privilege_guard() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Authentication enforcement across all 20 protected endpoints
+# 3. Authentication enforcement across all 21 protected endpoints
 # ---------------------------------------------------------------------------
 
 
@@ -507,7 +515,7 @@ def test_malformed_and_invalid_credentials_rejected_with_401(
     route_template: str,
     bad_header: str,
 ) -> None:
-    """Malformed or invalid Authorization headers must return 401 on all 20 routes."""
+    """Malformed or invalid Authorization headers must return 401 on all 21 routes."""
     application = create_app(settings=_build_auth_settings())
     with TestClient(application) as client:
         response = client.request(
@@ -577,7 +585,7 @@ def test_duplicate_authorization_headers_rejected_and_redacted(
 
 
 # ---------------------------------------------------------------------------
-# 4. Complete 20 x 5 permission matrix enforcement & denied AuditEvent logging
+# 4. Complete 21 x 5 permission matrix enforcement & denied AuditEvent logging
 # ---------------------------------------------------------------------------
 
 

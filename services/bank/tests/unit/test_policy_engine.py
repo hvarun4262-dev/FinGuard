@@ -30,6 +30,8 @@ from app.policy import (
     RuleFindingStatus,
     SpendUsageContext,
     VelocityContext,
+    canonicalize_policy_configuration,
+    compute_policy_configuration_hash,
 )
 
 POLICY_PACKAGE_DIR = Path(__file__).resolve().parents[2] / "app" / "policy"
@@ -421,6 +423,99 @@ def test_identical_inputs_produce_identical_deterministic_results() -> None:
     assert config.model_dump() == config_before
     assert context.model_dump() == context_before
     assert action.model_dump() == action_before
+
+
+# ---------------------------------------------------------------------------
+# Canonical PolicyConfiguration SHA-256 hash tests
+# ---------------------------------------------------------------------------
+
+
+def test_policy_configuration_hash_determinism_sensitivity_and_key_order() -> None:
+    """Canonical SHA-256 hash reflects every threshold/toggle and ignores key order."""
+    _, _, config = _build_passing_inputs()
+
+    h1 = compute_policy_configuration_hash(config)
+    h2 = config.compute_hash()
+    assert h1 == h2
+    assert len(h1) == 64
+    assert all(ch in "0123456789abcdef" for ch in h1)
+
+    # Re-ordered input keys yield the exact same validated hash.
+    raw_items = list(config.model_dump(mode="python").items())
+    reversed_dict = dict(reversed(raw_items))
+    reordered_config = PolicyConfiguration.model_validate(reversed_dict)
+    assert compute_policy_configuration_hash(reordered_config) == h1
+    assert canonicalize_policy_configuration(reordered_config) == canonicalize_policy_configuration(config)
+
+    # Same config_version with different threshold -> different hash.
+    changed_threshold = config.model_copy(
+        update={"single_payment_limit_minor": config.single_payment_limit_minor + 1}  # type: ignore[operator]
+    )
+    assert changed_threshold.config_version == config.config_version
+    assert compute_policy_configuration_hash(changed_threshold) != h1
+
+    # Different minimum balance / cooling-off / velocity thresholds -> different hashes.
+    for field_name, new_val in (
+        ("min_account_balance_minor", (config.min_account_balance_minor or 0) + 100),
+        ("beneficiary_cooling_off_seconds", (config.beneficiary_cooling_off_seconds or 0) + 60),
+        ("period_spend_limit_minor", (config.period_spend_limit_minor or 0) + 1),
+        ("spend_window_seconds", (config.spend_window_seconds or 0) + 60),
+        ("velocity_max_count", (config.velocity_max_count or 0) + 1),
+        ("velocity_window_seconds", (config.velocity_window_seconds or 0) + 60),
+        ("overdue_invoice_verdict", PolicyVerdict.DENY),
+        ("cooling_off_violation_verdict", PolicyVerdict.REVIEW),
+        ("velocity_violation_verdict", PolicyVerdict.REVIEW),
+    ):
+        mutated = config.model_copy(update={field_name: new_val})
+        assert compute_policy_configuration_hash(mutated) != h1
+
+    # Changing toggles (and paired thresholds) -> different hashes.
+    toggled_review = config.model_copy(
+        update={
+            "single_payment_review_enabled": False,
+            "single_payment_review_threshold_minor": None,
+        }
+    )
+    assert compute_policy_configuration_hash(toggled_review) != h1
+
+    toggled_dup = config.model_copy(
+        update={
+            "cross_invoice_duplicate_check_enabled": False,
+            "duplicate_heuristic_window_seconds": None,
+        }
+    )
+    assert compute_policy_configuration_hash(toggled_dup) != h1
+
+
+def test_policy_configuration_hash_propagates_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PolicyEvaluationResult propagates config_hash and hashing errors fail closed."""
+    engine = DeterministicPolicyEngine()
+    action, context, config = _build_passing_inputs()
+    expected_hash = compute_policy_configuration_hash(config)
+
+    # Identical dicts with reversed key order produce identical evaluation config_hash.
+    raw_items = list(config.model_dump(mode="python").items())
+    res_a = engine.evaluate(action=action, context=context, config=dict(raw_items))
+    res_b = engine.evaluate(action=action, context=context, config=dict(reversed(raw_items)))
+    assert res_a.outcome == PolicyEvaluationOutcome.PASSED
+    assert res_a.config_hash == expected_hash
+    assert res_b.config_hash == expected_hash
+    assert res_a.to_audit_details()["config_hash"] == expected_hash
+
+    # Hashing failure must fail closed (never PASSED / ALLOW).
+    from app.policy import engine as engine_mod
+
+    def _boom_hash(_cfg: PolicyConfiguration) -> str:
+        raise PolicyConfigurationError("simulated canonical hashing error")
+
+    monkeypatch.setattr(engine_mod, "compute_policy_configuration_hash", _boom_hash)
+    res_fail = engine.evaluate(action=action, context=context, config=config)
+    assert res_fail.outcome == PolicyEvaluationOutcome.CONFIGURATION_UNAVAILABLE
+    assert res_fail.gateway_verdict == PolicyVerdict.DENY
+    assert res_fail.config_hash is None
+    assert res_fail.is_fail_closed is True
 
 
 # ---------------------------------------------------------------------------

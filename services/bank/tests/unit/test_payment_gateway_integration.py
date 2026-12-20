@@ -44,7 +44,11 @@ from app.models.enums import (
     PaymentReservationStatus,
     PaymentStatus,
 )
-from app.policy import PolicyConfiguration, PolicyVerdict
+from app.policy import (
+    PolicyConfiguration,
+    PolicyVerdict,
+    compute_policy_configuration_hash,
+)
 from app.schemas.common import ActorContext
 from app.schemas.payment import PaymentCancel, PaymentPropose
 from app.seed import SEED_AGENT_ACTOR, SEED_SYSTEM_ACTOR, _create_seed_proposed_payment, seed_development_data
@@ -355,6 +359,10 @@ def test_propose_payment_allow_persists_gateway_approved_reservation_and_audits(
     assert audits[1].id == payment.gateway_decision_audit_id
     assert audits[1].details["authorizes_execution"] is False
     assert audits[1].details["reservation_directive"] == "create_active_hold"
+    assert audits[1].details["policy_config_version"] == policy_config.config_version
+    assert audits[1].details["policy_config_hash"] == compute_policy_configuration_hash(
+        policy_config
+    )
 
     serialized = str(audits[1].details)
     assert beneficiary.bank_account_number not in serialized
@@ -529,6 +537,8 @@ def test_propose_payment_error_missing_and_incomplete_policy_fails_closed(
     assert err_audit is not None
     assert err_audit.event_type == "gateway.payment.failed_closed"
     assert err_audit.outcome == AuditOutcome.ERROR.value
+    assert err_audit.details["policy_config_version"] is None
+    assert err_audit.details["policy_config_hash"] is None
 
     # Because rejected payment does NOT block active invoice uniqueness, retrying
     # with incomplete U2-U9 policy config ALSO runs and fails closed as ERROR.

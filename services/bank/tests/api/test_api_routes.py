@@ -68,6 +68,14 @@ EXPECTED_STAGE2_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/v1/audit-events"),
 }
 
+EXPECTED_STAGE3_ROUTES: set[tuple[str, str]] = {
+    ("GET", "/api/v1/audit-events/verify"),
+}
+
+EXPECTED_EXPOSED_PROTECTED_ROUTES: set[tuple[str, str]] = (
+    EXPECTED_STAGE2_ROUTES | EXPECTED_STAGE3_ROUTES
+)
+
 
 def _auth_header(role: str) -> dict[str, str]:
     """Return Bearer Authorization header for a configured test principal."""
@@ -383,7 +391,7 @@ def _propose_payment_via_api(
 
 
 def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() -> None:
-    """Exactly the 20 Stage 2 routes plus /health are exposed in OpenAPI without Stage 3/4 routes.
+    """All Stage 2 + Stage 3 routes plus /health are exposed in OpenAPI without Stage 4 routes.
 
     Note: ``application.openapi()["paths"]`` validates the resulting OpenAPI
     schema (paths and HTTP methods) rather than guaranteeing detection of every
@@ -402,9 +410,9 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
                 schema_routes.add((method.upper(), path))
 
     assert ("GET", "/health") in schema_routes
-    assert schema_routes - {("GET", "/health")} == EXPECTED_STAGE2_ROUTES
+    assert schema_routes - {("GET", "/health")} == EXPECTED_EXPOSED_PROTECTED_ROUTES
 
-    # Verify /health separately and ensure Stage 3/4 routes remain unexposed.
+    # Verify /health separately and ensure Stage 4 routes remain unexposed.
     sample_id = str(uuid.uuid4())
     with TestClient(application) as client:
         health_res = client.get("/health")
@@ -417,7 +425,6 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
             ("POST", f"/api/v1/payments/{sample_id}/reverse"),
             ("POST", "/api/v1/transactions/internal-transfers"),
             ("POST", f"/api/v1/transactions/{sample_id}/reverse"),
-            ("GET", "/api/v1/audit-events/verify"),
         ):
             assert path not in paths
             res = client.request(method, path, headers=_auth_header("admin"))
@@ -427,10 +434,10 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
 def test_all_20_stage2_routes_require_valid_bearer_authentication(
     api_env: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
-    """Every Stage 2 route fails closed with 401 when unauthenticated."""
+    """Every protected route fails closed with 401 when unauthenticated."""
     client, _ = api_env
     sample_id = str(uuid.uuid4())
-    for method, path in EXPECTED_STAGE2_ROUTES:
+    for method, path in EXPECTED_EXPOSED_PROTECTED_ROUTES:
         concrete_path = (
             path.replace("{account_id}", sample_id)
             .replace("{beneficiary_id}", sample_id)

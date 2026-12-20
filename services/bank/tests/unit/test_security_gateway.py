@@ -38,6 +38,7 @@ from app.policy import (
     RuleFindingStatus,
     SpendUsageContext,
     VelocityContext,
+    compute_policy_configuration_hash,
 )
 from app.security import (
     REQUIRED_SECURITY_CHECK_ORDER,
@@ -352,6 +353,7 @@ def test_malformed_mismatched_and_failing_policy_engine_fail_closed() -> None:
             "action_id": request.action.action_id,
             "action_type": request.action.action_type,
             "config_version": pol_cfg.config_version,
+            "config_hash": compute_policy_configuration_hash(pol_cfg),
             "evaluated_at": sec_ctx.evaluated_at,
             "evaluated_rule_ids": REQUIRED_POLICY_RULE_ORDER,
             "outcome": PolicyEvaluationOutcome.PASSED,
@@ -391,11 +393,13 @@ def test_malformed_mismatched_and_failing_policy_engine_fail_closed() -> None:
         assert dec.status == GatewayDecisionStatus.ERROR
         assert GatewayReasonCode.POLICY_RESULT_INVALID in dec.reason_codes
 
-    # 3. Mismatched action_id, action_type, config_version, evaluated_at
+    # 3. Mismatched action_id, action_type, config_version, config_hash, evaluated_at
     mismatch_scenarios = [
         (_base_valid_result(action_id=uuid.uuid4()), GatewayReasonCode.POLICY_RESULT_ACTION_MISMATCH),
         (_base_valid_result(action_type=None), GatewayReasonCode.POLICY_RESULT_ACTION_MISMATCH),
         (_base_valid_result(config_version="different-v2"), GatewayReasonCode.POLICY_RESULT_CONFIG_MISMATCH),
+        (_base_valid_result(config_hash="0" * 64), GatewayReasonCode.POLICY_RESULT_CONFIG_MISMATCH),
+        (_base_valid_result(config_hash=None), GatewayReasonCode.POLICY_RESULT_CONFIG_MISMATCH),
         (
             _base_valid_result(
                 evaluated_at=sec_ctx.evaluated_at - timedelta(seconds=1)
@@ -575,6 +579,7 @@ def test_decision_precedence_error_gt_deny_gt_review_gt_allow() -> None:
             action_id=request.action.action_id,
             action_type=request.action.action_type,
             config_version=pol_cfg.config_version,
+            config_hash=compute_policy_configuration_hash(pol_cfg),
             evaluated_at=sec_ctx.evaluated_at,
             evaluated_rule_ids=REQUIRED_POLICY_RULE_ORDER,
             outcome=PolicyEvaluationOutcome.PASSED,
@@ -710,6 +715,64 @@ def test_audit_sanitization_and_non_authorizing_invariant() -> None:
     )
     with pytest.raises(ValidationError):
         SecurityDecision.model_validate({**dec.model_dump(), "authorizes_execution": True})
+
+
+def test_gateway_propagates_policy_config_hash_and_fails_closed_on_hash_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SecurityDecision propagates policy_config_hash and fails closed if hashing raises."""
+    gateway = SecurityGateway()
+    request, sec_ctx, pol_ctx, pol_cfg = _build_valid_gateway_inputs()
+    expected_hash = compute_policy_configuration_hash(pol_cfg)
+
+    dec = gateway.evaluate(
+        request=request,
+        security_context=sec_ctx,
+        policy_context=pol_ctx,
+        policy_config=pol_cfg,
+    )
+    assert dec.status == GatewayDecisionStatus.ALLOW
+    assert dec.policy_config_version == pol_cfg.config_version
+    assert dec.policy_config_hash == expected_hash
+    audit_details = dec.to_audit_details()
+    assert audit_details["policy_config_version"] == pol_cfg.config_version
+    assert audit_details["policy_config_hash"] == expected_hash
+    assert audit_details["checks"][6]["evidence"]["policy_config_hash"] == expected_hash
+
+    # Changing a threshold with the same version changes SecurityDecision.policy_config_hash.
+    altered_cfg = pol_cfg.model_copy(
+        update={"single_payment_limit_minor": pol_cfg.single_payment_limit_minor + 500}  # type: ignore[operator]
+    )
+    altered_dec = gateway.evaluate(
+        request=request,
+        security_context=sec_ctx,
+        policy_context=pol_ctx,
+        policy_config=altered_cfg,
+    )
+    assert altered_dec.policy_config_version == dec.policy_config_version
+    assert altered_dec.policy_config_hash != expected_hash
+
+    # Hashing failure must fail closed (never ALLOW).
+    from app.security import checks as checks_mod
+    from app.security import gateway as gateway_mod
+
+    def _fail_hash(_cfg: PolicyConfiguration) -> str:
+        raise RuntimeError("hashing failure")
+
+    monkeypatch.setattr(checks_mod, "compute_policy_configuration_hash", _fail_hash)
+    monkeypatch.setattr(gateway_mod, "compute_policy_configuration_hash", _fail_hash)
+
+    err_dec = gateway.evaluate(
+        request=request,
+        security_context=sec_ctx,
+        policy_context=pol_ctx,
+        policy_config=pol_cfg,
+    )
+    assert err_dec.status == GatewayDecisionStatus.ERROR
+    assert err_dec.recommended_audit_outcome == AuditOutcome.ERROR
+    assert err_dec.reservation_directive == ReservationDirective.NONE
+    assert err_dec.policy_config_hash is None
+    assert GatewayReasonCode.POLICY_CONFIGURATION_UNAVAILABLE in err_dec.reason_codes
 
 
 def test_security_package_architecture_boundaries() -> None:
