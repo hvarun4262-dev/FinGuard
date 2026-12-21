@@ -29,6 +29,7 @@ include = ["app*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+addopts = "--strict-markers"
 markers = [
     "postgres: integration tests that require a live PostgreSQL instance",
 ]

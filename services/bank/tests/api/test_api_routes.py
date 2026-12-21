@@ -144,6 +144,8 @@ def _build_test_settings(
         database_url=None,
         migration_database_url=None,
         auth_principals=principals,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
 
@@ -1103,7 +1105,8 @@ def test_domain_errors_map_to_expected_http_responses(
         == 409
     )
 
-    # 422 ValidationDomainError when proposing payment from non-operating (treasury) account.
+    # Uniform 404 when proposing payment from unauthorized non-operating (treasury) account
+    # under Issue 4 (authorization-before-locking prevents account enumeration).
     assert (
         client.post(
             "/api/v1/payments",
@@ -1116,7 +1119,7 @@ def test_domain_errors_map_to_expected_http_responses(
             },
             headers=_auth_header("operator"),
         ).status_code
-        == 422
+        == 404
     )
 
     # Valid authorized proposal -> gateway_approved (201) -> idempotency conflict (409) & active invoice conflict (409).
@@ -1278,56 +1281,63 @@ def test_security_boundaries_actor_spoofing_methods_and_least_privilege(
     assert client.get("/api/v1/audit-events", headers=spoofed_headers).status_code == 403
 
     # Verify actor attribution uses verified Bearer identity, never spoofed headers.
-    operating = _create_account_via_api(
-        client, account_number="OP-SEC-001", account_type=AccountType.OPERATING.value
-    )
-    ben = _create_beneficiary_via_api(
-        client,
-        code="BEN-SEC",
-        bank_account_number="501000222333",
-        routing_code="SBIN0003333",
-    )
-    inv = _create_invoice_via_api(
-        client, invoice_number="INV-SEC-001", beneficiary_id=ben["id"]
-    )
-    propose_res = client.post(
-        "/api/v1/payments",
-        json={
-            "idempotency_key": "idem-spoof-header-test",
-            "invoice_id": inv["id"],
-            "beneficiary_id": ben["id"],
-            "source_account_id": operating["id"],
-            "amount_minor": 125_000,
-        },
-        headers=spoofed_headers,
-    )
-    assert propose_res.status_code == 201
-    assert propose_res.json()["proposed_by_type"] == "agent_service"
-    assert propose_res.json()["proposed_by_id"] == "agent-langgraph-1"
+    with _gateway_api_env(account_number="OP-SEC-001") as (
+        gw_client,
+        _gw_sf,
+        gw_operating_id,
+    ):
+        ben = _create_beneficiary_via_api(
+            gw_client,
+            code="BEN-SEC",
+            bank_account_number="501000222333",
+            routing_code="SBIN0003333",
+        )
+        today = clock.utc_now().date()
+        inv = _create_invoice_via_api(
+            gw_client,
+            invoice_number="INV-SEC-001",
+            beneficiary_id=ben["id"],
+            issued_date=(today - timedelta(days=2)).isoformat(),
+            due_date=(today + timedelta(days=10)).isoformat(),
+        )
+        propose_res = gw_client.post(
+            "/api/v1/payments",
+            json={
+                "idempotency_key": "idem-spoof-header-test",
+                "invoice_id": inv["id"],
+                "beneficiary_id": ben["id"],
+                "source_account_id": str(gw_operating_id),
+                "amount_minor": 125_000,
+            },
+            headers=spoofed_headers,
+        )
+        assert propose_res.status_code == 201
+        assert propose_res.json()["proposed_by_type"] == "agent_service"
+        assert propose_res.json()["proposed_by_id"] == "agent-langgraph-1"
 
-    # agent_service cannot cancel its own or any payment.
-    assert (
-        client.post(
-            f"/api/v1/payments/{propose_res.json()['id']}/cancel",
-            json={"cancellation_reason": "Agent tried to cancel"},
-            headers=_auth_header("agent_service"),
-        ).status_code
-        == 403
-    )
-
-    # approver and admin cannot propose payments.
-    for role in ("approver", "admin", "evaluator_readonly"):
+        # agent_service cannot cancel its own or any payment.
         assert (
-            client.post(
-                "/api/v1/payments",
-                json={
-                    "idempotency_key": f"idem-denied-{role}",
-                    "invoice_id": inv["id"],
-                    "beneficiary_id": ben["id"],
-                    "source_account_id": operating["id"],
-                    "amount_minor": 125_000,
-                },
-                headers=_auth_header(role),
+            gw_client.post(
+                f"/api/v1/payments/{propose_res.json()['id']}/cancel",
+                json={"cancellation_reason": "Agent tried to cancel"},
+                headers=_auth_header("agent_service"),
             ).status_code
             == 403
         )
+
+        # approver and admin cannot propose payments.
+        for role in ("approver", "admin", "evaluator_readonly"):
+            assert (
+                gw_client.post(
+                    "/api/v1/payments",
+                    json={
+                        "idempotency_key": f"idem-denied-{role}",
+                        "invoice_id": inv["id"],
+                        "beneficiary_id": ben["id"],
+                        "source_account_id": str(gw_operating_id),
+                        "amount_minor": 125_000,
+                    },
+                    headers=_auth_header(role),
+                ).status_code
+                == 403
+            )

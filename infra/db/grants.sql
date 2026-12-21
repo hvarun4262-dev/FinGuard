@@ -70,6 +70,10 @@ BEGIN
         EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.payment_reservations FROM finguard_bank_runtime';
         EXECUTE 'GRANT UPDATE (status, released_at) ON TABLE public.payment_reservations TO finguard_bank_runtime';
     END IF;
+    IF to_regclass('public.proposal_attempt_windows') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.proposal_attempt_windows FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (window_started_at, current_count, previous_count, last_rate_limit_audit_at, updated_at) ON TABLE public.proposal_attempt_windows TO finguard_bank_runtime';
+    END IF;
     IF to_regclass('public.ledger_entries') IS NOT NULL THEN
         EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries FROM finguard_bank_runtime';
     END IF;
