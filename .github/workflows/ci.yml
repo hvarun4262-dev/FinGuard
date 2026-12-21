@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  bank-tests:
+    name: Bank Service Tests (Unit + PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          # Ephemeral CI-only bootstrap credentials; never real or shared secrets.
+          POSTGRES_DB: postgres
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_only_admin_password
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d postgres -h 127.0.0.1 -p 5432"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: services/bank/pyproject.toml
+
+      - name: Install Bank Service and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./services/bank[dev]"
+
+      - name: Run unit and non-PostgreSQL tests
+        working-directory: services/bank
+        env:
+          FINGUARD_BANK_ENVIRONMENT: test
+        run: python -m pytest -v -m "not postgres" --strict-markers
+
+      - name: Initialize CI PostgreSQL roles and isolated test database
+        env:
+          # Scoped strictly to role/database initialization for finguard_bank_test.
+          FINGUARD_DB_NAME: finguard_bank_test
+          FINGUARD_DB_HOST: 127.0.0.1
+          FINGUARD_DB_PORT: "5432"
+          FINGUARD_DB_ADMIN_USER: postgres
+          FINGUARD_DB_ADMIN_PASSWORD: ci_only_admin_password
+          FINGUARD_MIGRATOR_PASSWORD: ci_only_migrator_password
+          FINGUARD_BANK_RUNTIME_PASSWORD: ci_only_runtime_password
+        run: |
+          command -v psql >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client)
+          bash infra/db/init_roles.sh
+
+      - name: Run live PostgreSQL integration and security tests
+        env:
+          # Keep FINGUARD_DB_NAME pointed at the dev DB name so tests/postgres_guard.py
+          # continues enforcing strict separation from finguard_bank.
+          FINGUARD_DB_NAME: finguard_bank
+          FINGUARD_BANK_TEST_POSTGRES_URL: postgresql+psycopg://postgres:ci_only_admin_password@127.0.0.1:5432/finguard_bank_test
+          FINGUARD_BANK_TEST_MIGRATOR_URL: postgresql+psycopg://finguard_migrator:ci_only_migrator_password@127.0.0.1:5432/finguard_bank_test
+          FINGUARD_BANK_TEST_RUNTIME_URL: postgresql+psycopg://finguard_bank_runtime:ci_only_runtime_password@127.0.0.1:5432/finguard_bank_test
+        run: make test-bank-postgres PYTHON=python
+
+      - name: Upload PostgreSQL test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: postgres-test-report
+          path: postgres-test-report.txt
+          if-no-files-found: warn
