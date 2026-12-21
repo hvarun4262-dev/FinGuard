@@ -126,6 +126,10 @@ class Settings(BaseSettings):
     db_echo: bool = False
     # Configured HTTP principals and SHA-256 token digests (no plaintext tokens).
     auth_principals: tuple[AuthPrincipalConfig, ...] = ()
+    # Optional explicit per-principal proposal-attempt volume limits (fail-closed
+    # when unset; no silently invented production thresholds — see POLICY_RULES.md).
+    proposal_attempt_limit: int | None = Field(default=None, ge=1)
+    proposal_attempt_window_seconds: int | None = Field(default=None, ge=1)
 
     # Prefixing env vars isolates Bank Service settings from OS vars and
     # future services (such as the Agent Service).

@@ -85,6 +85,8 @@ def _pg_auth_settings(
         database_url=SecretStr(runtime_url),
         migration_database_url=None,
         auth_principals=configs,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
 

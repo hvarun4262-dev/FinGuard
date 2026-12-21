@@ -107,6 +107,8 @@ def _auth_settings(
         database_url=None,
         migration_database_url=None,
         auth_principals=configs,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
 
@@ -949,6 +951,7 @@ def test_negative_domain_and_state_transition_workflows() -> None:
             ).status_code
             == 404
         )
+        # Unauthorized treasury source account returns uniform 404 before locking (Issue 4).
         assert (
             client.post(
                 "/api/v1/payments",
@@ -961,7 +964,7 @@ def test_negative_domain_and_state_transition_workflows() -> None:
                     "amount_minor": 10_000,
                 },
             ).status_code
-            == 422
+            == 404
         )
 
         # Valid authorized proposal reaches gateway_approved -> active invoice lock holds.
