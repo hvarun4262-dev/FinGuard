@@ -31,6 +31,7 @@ from app.models.invoice import Invoice
 from app.models.ledger_entry import LedgerEntry
 from app.models.payment import Payment
 from app.models.payment_reservation import PaymentReservation
+from app.models.proposal_attempt_window import ProposalAttemptWindow
 from app.models.transaction import Transaction
 
 __all__ = [
@@ -54,6 +55,7 @@ __all__ = [
     "PaymentReservation",
     "PaymentReservationStatus",
     "PaymentStatus",
+    "ProposalAttemptWindow",
     "Transaction",
     "TransactionStatus",
     "TransactionType",

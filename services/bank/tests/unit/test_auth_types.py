@@ -357,7 +357,7 @@ def test_security_invariants_agent_evaluator_and_separation_of_duties() -> None:
 
 
 def test_auth_types_do_not_add_orm_tables_to_base_metadata() -> None:
-    """Authorization types remain configuration-backed with only the 8 domain tables."""
+    """Authorization types remain configuration-backed with only the 9 domain tables."""
     import app.models  # noqa: F401 - load all mapped domain tables
 
     assert set(Base.metadata.tables.keys()) == {
@@ -366,6 +366,7 @@ def test_auth_types_do_not_add_orm_tables_to_base_metadata() -> None:
         "invoices",
         "payments",
         "payment_reservations",
+        "proposal_attempt_windows",
         "transactions",
         "ledger_entries",
         "audit_events",

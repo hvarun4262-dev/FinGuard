@@ -36,6 +36,7 @@ from app.db_security import DatabasePrivilegeError
 from app.main import create_app
 from app.models import AuditEvent, Beneficiary, Invoice, Payment
 from app.models.enums import AccountType, AuditOutcome, TransactionType
+from app.services.gateway_context_service import SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
 from app.policy.configuration import PolicyConfiguration
 from app.policy.models import PolicyVerdict
 from app.schemas.account import AccountCreate
@@ -282,6 +283,8 @@ def _build_auth_settings(
         database_url=None,
         migration_database_url=None,
         auth_principals=configs,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
 
@@ -732,8 +735,9 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         assert inv_resp.status_code == 201
         invoice_id = inv_resp.json()["id"]
 
-        # Agent proposes payment with spoofed headers under unconfigured policy:
-        # proposal fails closed via Security Gateway ERROR while recorded actor stays agent_service.
+        # Agent proposes payment with spoofed headers and empty account scope:
+        # rejected pre-lock with uniform 404 (no resource lock, no fake Payment),
+        # while recorded pre-gateway audit keeps authenticated actor attribution.
         pay_resp = client.post(
             "/api/v1/payments",
             headers={**spoof_headers, "X-Authorized-Accounts": account_id},
@@ -747,17 +751,8 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
                 "purpose": "Vendor payout",
             },
         )
-        assert pay_resp.status_code == 201
-        pay_data = pay_resp.json()
-        assert pay_data["status"] == "rejected"
-        assert pay_data["rejection_reason"] is not None
-        assert len(pay_data["rejection_reason"]) <= 255
-        assert pay_data["rejection_reason"].startswith(
-            "Rejected fail-closed by security gateway:"
-        )
-        assert pay_data["gateway_decision_audit_id"] is not None
-        assert pay_data["proposed_by_type"] == "agent_service"
-        assert pay_data["proposed_by_id"] == "agent-langgraph-1"
+        assert pay_resp.status_code == 404
+        assert pay_resp.json() == {"detail": SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE}
 
         # Client-supplied actor/status/authorization fields in JSON body are strictly rejected (422).
         tampered_resp = client.post(
@@ -795,36 +790,30 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
     with session_factory() as session:
         beneficiary = session.get(Beneficiary, uuid.UUID(beneficiary_id))
         invoice = session.get(Invoice, uuid.UUID(invoice_id))
-        payment = session.get(Payment, uuid.UUID(pay_data["id"]))
         assert beneficiary is not None and beneficiary.created_by == "admin-root"
         assert invoice is not None and invoice.created_by == "admin-root"
-        assert payment is not None
-        assert payment.status == "rejected"
-        assert payment.proposed_by_type == "agent_service"
-        assert payment.proposed_by_id == "agent-langgraph-1"
-        assert payment.gateway_decision_audit_id is not None
+        assert session.scalars(select(Payment)).all() == []
 
-        payment_events = list(
+        pre_gateway_events = list(
             session.scalars(
                 select(AuditEvent)
-                .where(AuditEvent.payment_id == payment.id)
+                .where(AuditEvent.event_type == "payment.proposal.rejected")
                 .order_by(AuditEvent.seq.asc())
             ).all()
         )
-        assert [
-            (ev.event_type, ev.actor_type, ev.actor_id) for ev in payment_events
-        ] == [
-            ("payment.proposed", "agent_service", "agent-langgraph-1"),
-            ("gateway.payment.failed_closed", "system", "bank-gateway"),
-        ]
-        assert payment_events[1].id == payment.gateway_decision_audit_id
+        assert len(pre_gateway_events) == 1
+        assert pre_gateway_events[0].outcome == AuditOutcome.DENIED.value
+        assert pre_gateway_events[0].actor_type == "agent_service"
+        assert pre_gateway_events[0].actor_id == "agent-langgraph-1"
+        assert pre_gateway_events[0].account_id is None
+        assert pre_gateway_events[0].payment_id is None
         assert (
-            "POLICY_CONFIGURATION_MISSING"
-            in payment_events[1].details["reason_codes"]
+            pre_gateway_events[0].details["reason_code"]
+            == "SOURCE_ACCOUNT_NOT_ACCESSIBLE"
         )
         assert (
-            "ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL"
-            in payment_events[1].details["reason_codes"]
+            pre_gateway_events[0].details["failure_category"]
+            == "source_account_unauthorized"
         )
 
         # Fund OP-SPOOF-001 and an unauthorized operating account via LedgerService,
@@ -940,17 +929,58 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
                 "purpose": "Spoofed unauthorized account attempt",
             },
         )
-        assert denied_spoof_resp.status_code == 201
-        denied_spoof_data = denied_spoof_resp.json()
-        assert denied_spoof_data["status"] == "rejected"
-        assert denied_spoof_data["rejection_reason"] is not None
-        assert (
-            "ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL"
-            in denied_spoof_data["rejection_reason"]
+        assert denied_spoof_resp.status_code == 404
+        assert denied_spoof_resp.json() == {"detail": SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE}
+
+    with session_factory() as session:
+        unauth_payment = session.scalar(
+            select(Payment).where(Payment.idempotency_key == "idem-spoof-denied-001")
         )
-        assert denied_spoof_data["proposed_by_type"] == "agent_service"
-        assert denied_spoof_data["proposed_by_id"] == "agent-langgraph-1"
-        assert denied_spoof_data["gateway_decision_audit_id"] is not None
+        assert unauth_payment is None
+        unauth_audit = list(
+            session.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.event_type == "payment.proposal.rejected",
+                    AuditEvent.actor_id == "agent-langgraph-1",
+                )
+            ).all()
+        )
+        assert len(unauth_audit) == 2
+        assert any(
+            ev.details.get("idempotency_key") == "idem-spoof-denied-001"
+            and ev.details.get("reason_code") == "SOURCE_ACCOUNT_NOT_ACCESSIBLE"
+            for ev in unauth_audit
+        )
+
+    # Authorized account under missing policy config still reaches Gateway and fails closed.
+    missing_policy_app = create_app(
+        settings=_build_auth_settings(
+            {PrincipalType.AGENT_SERVICE: (uuid.UUID(account_id),)}
+        ),
+        policy_config=None,
+    )
+    missing_policy_app.dependency_overrides[get_db] = _override_configured_get_db
+    with TestClient(missing_policy_app) as missing_policy_client:
+        missing_pol_resp = missing_policy_client.post(
+            "/api/v1/payments",
+            headers=_auth_headers(PrincipalType.AGENT_SERVICE),
+            json={
+                "idempotency_key": "idem-auth-missing-pol-001",
+                "invoice_id": invoice2_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "purpose": "Authorized account missing policy",
+            },
+        )
+        assert missing_pol_resp.status_code == 201
+        missing_pol_data = missing_pol_resp.json()
+        assert missing_pol_data["status"] == "rejected"
+        assert missing_pol_data["gateway_decision_audit_id"] is not None
+        assert "POLICY_CONFIGURATION_MISSING" in (
+            missing_pol_data["rejection_reason"] or ""
+        )
 
 
 def test_pre_reload_create_app_continues_working_after_reload(
