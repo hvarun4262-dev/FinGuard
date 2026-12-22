@@ -44,3 +44,20 @@ class AuditIntegrityError(FinGuardDomainError):
 
 class PersistenceError(FinGuardDomainError):
     """Raised when database persistence fails unexpectedly without leaking SQL."""
+
+
+class RateLimitExceededError(FinGuardDomainError):
+    """Raised when a principal exceeds the configured proposal-attempt limit."""
+
+    def __init__(
+        self,
+        message: str = "Proposal attempt limit exceeded. Retry later.",
+        *,
+        retry_after_seconds: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+
+
+class ProposalRateLimitUnavailableError(FinGuardDomainError):
+    """Raised fail-closed when proposal-attempt limiting is unconfigured or unavailable."""

@@ -26,6 +26,7 @@ APPROVED_DOMAIN_INSERT_TABLES: frozenset[str] = frozenset(
         "invoices",
         "payments",
         "payment_reservations",
+        "proposal_attempt_windows",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -53,6 +54,15 @@ APPROVED_MUTABLE_UPDATE_COLUMNS: Mapping[str, frozenset[str]] = MappingProxyType
             }
         ),
         "payment_reservations": frozenset({"status", "released_at"}),
+        "proposal_attempt_windows": frozenset(
+            {
+                "window_started_at",
+                "current_count",
+                "previous_count",
+                "last_rate_limit_audit_at",
+                "updated_at",
+            }
+        ),
     }
 )
 
