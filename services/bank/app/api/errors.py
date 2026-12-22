@@ -13,6 +13,8 @@ from app.exceptions import (
     LedgerIntegrityError,
     NotFoundError,
     PersistenceError,
+    ProposalRateLimitUnavailableError,
+    RateLimitExceededError,
     ValidationDomainError,
 )
 
@@ -41,6 +43,10 @@ def _status_code_for_domain_error(exc: FinGuardDomainError) -> int:
         return status.HTTP_409_CONFLICT
     if isinstance(exc, ValidationDomainError):
         return status.HTTP_422_UNPROCESSABLE_ENTITY
+    if isinstance(exc, RateLimitExceededError):
+        return status.HTTP_429_TOO_MANY_REQUESTS
+    if isinstance(exc, ProposalRateLimitUnavailableError):
+        return status.HTTP_503_SERVICE_UNAVAILABLE
     if isinstance(exc, PersistenceError):
         return status.HTTP_500_INTERNAL_SERVER_ERROR
     return status.HTTP_400_BAD_REQUEST
@@ -57,7 +63,10 @@ async def handle_domain_error(
         if isinstance(exc, PersistenceError)
         else str(exc)
     )
-    return _error_response(status_code, detail)
+    response = _error_response(status_code, detail)
+    if isinstance(exc, RateLimitExceededError):
+        response.headers["Retry-After"] = str(exc.retry_after_seconds)
+    return response
 
 
 def register_exception_handlers(application: FastAPI) -> None:

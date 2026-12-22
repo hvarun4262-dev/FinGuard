@@ -23,7 +23,9 @@ from app.exceptions import (
     ConflictError,
     IdempotencyConflictError,
     InvalidStateTransitionError,
+    NotFoundError,
     PersistenceError,
+    RateLimitExceededError,
 )
 from app.main import create_app
 from app.models import (
@@ -52,9 +54,13 @@ from app.schemas.transaction import InternalTransactionCreate
 from app.services.account_service import AccountService
 from app.services.audit_service import AuditService
 from app.services.beneficiary_service import BeneficiaryService
+from app.services.gateway_context_service import SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
 from app.services.ledger_service import LedgerService
 from app.services.payment_service import PaymentService
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 from app.services.reservation_service import ReservationService
+
+_TEST_PG_RATE_LIMIT = ProposalRateLimitConfig(max_attempts=100, window_seconds=60)
 from tests.conftest import PostgresDbTestHarness
 from tests.postgres_guard import (
     TEST_MIGRATOR_URL_ENV,
@@ -246,6 +252,8 @@ def test_pg_api_allow_review_deny_error_triggers_and_audit_chain(
     settings = Settings(
         environment="test",
         database_url=SecretStr(clean_head_postgres.runtime_url),
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
         auth_principals=(
             AuthPrincipalConfig(
@@ -426,6 +434,7 @@ def test_pg_concurrent_proposals_prevent_capacity_and_spend_overcommitment(
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -496,6 +505,7 @@ def test_pg_concurrent_proposals_enforce_velocity_limit(
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -556,6 +566,7 @@ def test_pg_concurrent_idempotency_same_and_conflicting_and_active_invoice_race(
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -616,6 +627,7 @@ def test_pg_concurrent_idempotency_same_and_conflicting_and_active_invoice_race(
                     principal,
                     policy_config=policy_config,
                     policy_config_status="configured",
+                    rate_limit_config=_TEST_PG_RATE_LIMIT,
                 )
                 return "ok", pay
             except IdempotencyConflictError as exc:
@@ -664,6 +676,7 @@ def test_pg_concurrent_idempotency_same_and_conflicting_and_active_invoice_race(
                     principal,
                     policy_config=policy_config,
                     policy_config_status="configured",
+                    rate_limit_config=_TEST_PG_RATE_LIMIT,
                 )
                 return "ok"
             except ConflictError:
@@ -742,6 +755,7 @@ def test_pg_account_freeze_and_beneficiary_deallowlist_races_use_fresh_locked_st
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -784,6 +798,7 @@ def test_pg_account_freeze_and_beneficiary_deallowlist_races_use_fresh_locked_st
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -854,6 +869,7 @@ def test_pg_rollback_concurrent_cancellation_and_pol004_consistency(
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
     monkeypatch.setattr(payment_service_mod.AuditService, "append_event", orig_append)
 
@@ -886,6 +902,7 @@ def test_pg_rollback_concurrent_cancellation_and_pol004_consistency(
                 principal,
                 policy_config=policy_config,
                 policy_config_status="configured",
+                rate_limit_config=_TEST_PG_RATE_LIMIT,
             )
     monkeypatch.setattr(
         payment_service_mod.ReservationService, "create_reservation", orig_create_res
@@ -912,6 +929,7 @@ def test_pg_rollback_concurrent_cancellation_and_pol004_consistency(
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_PG_RATE_LIMIT,
         )
         approved_id = approved_pay.id
 
@@ -958,6 +976,7 @@ def test_pg_rollback_concurrent_cancellation_and_pol004_consistency(
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_PG_RATE_LIMIT,
         )
         now = clock.utc_now()
         summary = ReservationService.get_account_usage_summary(
@@ -971,3 +990,121 @@ def test_pg_rollback_concurrent_cancellation_and_pol004_consistency(
         assert summary.executed_minor == 0
         assert summary.total_usage_minor == 3_000_00
         assert AuditService.verify_chain(session).is_valid is True
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(_skip_unless_pg_configured(), reason=_PG_REASONS)
+def test_pg_unauthorized_proposal_does_not_wait_on_account_lock_and_rate_limit_is_concurrent_safe(
+    clean_head_postgres: IsolatedPostgresTestUrls,
+    pg_harness: PostgresDbTestHarness,
+) -> None:
+    """Verify Issue 4 zero-lock unauthorized path and Issue 5 PG advisory-lock rate limiting."""
+    assert clean_head_postgres.runtime_url is not None
+    sf = create_session_factory(pg_harness.runtime_engine)
+    with sf() as session:
+        account, beneficiary, invoices = _create_pg_domain_fixtures(
+            session,
+            balance_minor=50_000_00,
+            invoice_amounts=(2_000_00,),
+        )
+        acct_id, ben_id, inv_id = account.id, beneficiary.id, invoices[0].id
+
+    # 1. Hold Account FOR UPDATE on a separate connection; an unauthorized principal
+    #    must be rejected immediately with uniform NotFoundError without waiting on the lock.
+    unauthorized_principal = _make_agent_principal((), principal_id="pg-unauth-agent")
+    policy_config = _make_pg_policy_config()
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+
+    def _hold_account_lock() -> None:
+        with sf() as lock_session:
+            locked = lock_session.scalar(
+                select(Account).where(Account.id == acct_id).with_for_update()
+            )
+            assert locked is not None
+            lock_acquired.set()
+            assert release_lock.wait(timeout=5.0)
+            lock_session.rollback()
+
+    with ThreadPoolExecutor(max_workers=1) as lock_pool:
+        lock_future = lock_pool.submit(_hold_account_lock)
+        assert lock_acquired.wait(timeout=5.0)
+        try:
+            started = time.monotonic()
+            with sf() as unauth_session:
+                with pytest.raises(NotFoundError) as exc_info:
+                    PaymentService.propose_payment(
+                        unauth_session,
+                        PaymentPropose(
+                            idempotency_key="pg-unauth-no-lock-1",
+                            invoice_id=inv_id,
+                            beneficiary_id=ben_id,
+                            source_account_id=acct_id,
+                            amount_minor=2_000_00,
+                            currency="INR",
+                        ),
+                        unauthorized_principal,
+                        policy_config=policy_config,
+                        policy_config_status="configured",
+                        rate_limit_config=_TEST_PG_RATE_LIMIT,
+                    )
+            elapsed = time.monotonic() - started
+            assert str(exc_info.value) == SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
+            assert elapsed < 2.0
+        finally:
+            release_lock.set()
+            lock_future.result()
+
+    # 2. Five concurrent rejected proposals under max_attempts=2, window_seconds=60:
+    #    exactly 2 pass the limiter (hitting NotFoundError), 3 get RateLimitExceededError,
+    #    and at most 1 payment.proposal.rate_limited audit event is persisted.
+    tight_limit = ProposalRateLimitConfig(max_attempts=2, window_seconds=60)
+    limited_principal = _make_agent_principal((), principal_id="pg-rate-limited-agent")
+    barrier = threading.Barrier(5)
+
+    def _burst_attempt(idx: int) -> str:
+        with sf() as burst_session:
+            barrier.wait(timeout=10.0)
+            try:
+                PaymentService.propose_payment(
+                    burst_session,
+                    PaymentPropose(
+                        idempotency_key=f"pg-rl-burst-{idx}",
+                        invoice_id=inv_id,
+                        beneficiary_id=ben_id,
+                        source_account_id=acct_id,
+                        amount_minor=2_000_00,
+                        currency="INR",
+                    ),
+                    limited_principal,
+                    policy_config=policy_config,
+                    policy_config_status="configured",
+                    rate_limit_config=tight_limit,
+                )
+                return "unexpected_ok"
+            except NotFoundError:
+                return "not_found"
+            except RateLimitExceededError:
+                return "rate_limited"
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        outcomes = sorted(
+            f.result() for f in [pool.submit(_burst_attempt, i) for i in range(5)]
+        )
+    assert outcomes == [
+        "not_found",
+        "not_found",
+        "rate_limited",
+        "rate_limited",
+        "rate_limited",
+    ]
+
+    with sf() as session:
+        rl_audits = session.scalar(
+            select(func.count(AuditEvent.id)).where(
+                AuditEvent.event_type == "payment.proposal.rate_limited",
+                AuditEvent.actor_id == "pg-rate-limited-agent",
+            )
+        )
+        assert rl_audits == 1
+        assert AuditService.verify_chain(session, batch_size=3).is_valid is True

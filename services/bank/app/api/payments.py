@@ -11,6 +11,7 @@ from app.api.dependencies import (
     get_correlation_id,
     get_policy_configuration,
     get_policy_configuration_status,
+    get_proposal_rate_limit_config,
 )
 from app.auth import (
     Permission,
@@ -28,6 +29,7 @@ from app.schemas.payment import (
     PaymentRead,
 )
 from app.services.payment_service import PaymentService
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
 router = APIRouter(
     prefix="/api/v1/payments",
@@ -100,6 +102,9 @@ def propose_payment(
     principal: Principal = Depends(get_current_principal),
     policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
     policy_config_status: str = Depends(get_policy_configuration_status),
+    rate_limit_config: ProposalRateLimitConfig | None = Depends(
+        get_proposal_rate_limit_config
+    ),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> PaymentRead:
     """Submit a payment proposal, enforce the Security Gateway, and persist atomically."""
@@ -109,6 +114,7 @@ def propose_payment(
         principal,
         policy_config=policy_config,
         policy_config_status=policy_config_status,
+        rate_limit_config=rate_limit_config,
         correlation_id=correlation_id,
     )
 
