@@ -9,6 +9,7 @@ from pydantic import BaseModel, ValidationError
 from app.auth import Principal
 from app.policy.configuration import PolicyConfiguration
 from app.schemas.common import ActorContext
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
 TFilter = TypeVar("TFilter", bound=BaseModel)
 
@@ -54,6 +55,16 @@ def get_policy_configuration_status(request: Request) -> str:
         if isinstance(getattr(request.app.state, "policy_config", None), PolicyConfiguration)
         else "missing"
     )
+
+
+def get_proposal_rate_limit_config(
+    request: Request,
+) -> ProposalRateLimitConfig | None:
+    """Retrieve server-loaded per-principal proposal-attempt limit config."""
+    cfg = getattr(request.app.state, "proposal_rate_limit_config", None)
+    if isinstance(cfg, ProposalRateLimitConfig):
+        return cfg
+    return None
 
 
 def build_filter_model(

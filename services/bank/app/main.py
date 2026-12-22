@@ -22,6 +22,7 @@ from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory
 from app.db_security import verify_runtime_database_privileges
 from app.policy.configuration import PolicyConfiguration, load_policy_configuration_from_env
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,9 @@ def create_app(
     application.state.settings = active_settings
     application.state.policy_config = resolved_policy_config
     application.state.policy_config_status = policy_config_status
+    application.state.proposal_rate_limit_config = (
+        ProposalRateLimitConfig.from_settings(active_settings)
+    )
     register_exception_handlers(application)
     application.include_router(health_router)
     application.include_router(accounts_router)

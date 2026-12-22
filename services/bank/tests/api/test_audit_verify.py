@@ -272,6 +272,9 @@ def test_audit_verify_database_failure_never_reports_success(
     application = client.app
 
     class _BrokenSession:
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise OperationalError("SELECT 1", {}, Exception("secret-pg-conn-failure"))
+
         def scalars(self, *_args: Any, **_kwargs: Any) -> Any:
             raise OperationalError("SELECT 1", {}, Exception("secret-pg-conn-failure"))
 
