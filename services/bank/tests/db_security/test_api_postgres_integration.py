@@ -107,6 +107,8 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         environment="test",
         database_url=SecretStr(clean_head_postgres.runtime_url),
         auth_principals=principals,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
     runtime_engine = pg_harness.runtime_engine
@@ -193,6 +195,8 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         environment="test",
         database_url=SecretStr(clean_head_postgres.runtime_url),
         auth_principals=payment_principals,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
     payment_app = create_app(

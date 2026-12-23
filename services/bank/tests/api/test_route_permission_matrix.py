@@ -256,6 +256,8 @@ def _build_matrix_settings() -> Settings:
         database_url=None,
         migration_database_url=None,
         auth_principals=principals,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
     )
 

@@ -18,6 +18,7 @@ from app.schemas.audit import (
 from app.services._db_utils import commit_session, flush_session, map_sqlalchemy_error
 
 _AUDIT_CHAIN_LOCK_KEY = "finguard.audit_events.hash_chain"
+DEFAULT_VERIFY_BATCH_SIZE = 500
 
 
 class AuditService:
@@ -143,101 +144,140 @@ class AuditService:
         return list(session.scalars(stmt).all())
 
     @staticmethod
-    def verify_chain(session: Session) -> AuditChainVerificationResult:
-        """Verify full hash-chain sequence continuity and SHA-256 digests."""
-        try:
-            events = list(
-                session.scalars(select(AuditEvent).order_by(AuditEvent.seq.asc())).all()
-            )
-        except SQLAlchemyError as exc:
-            raise map_sqlalchemy_error(exc) from None
-        if not events:
-            return AuditChainVerificationResult(
-                is_valid=True,
-                checked_events=0,
-                latest_seq=None,
-                latest_event_hash=None,
-                error_message=None,
-            )
+    def verify_chain(
+        session: Session,
+        *,
+        batch_size: int = DEFAULT_VERIFY_BATCH_SIZE,
+    ) -> AuditChainVerificationResult:
+        """Verify full hash-chain sequence continuity and SHA-256 digests in bounded memory.
+
+        Uses keyset pagination (``WHERE seq > :last_seq ORDER BY seq ASC LIMIT
+        :batch_size``) selecting scalar columns only so peak memory is strictly
+        O(``batch_size``) without populating the ORM identity map or detaching
+        caller-owned session objects.
+        """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer.")
 
         expected_seq = 1
         expected_prev_hash = GENESIS_AUDIT_PREV_HASH
         checked = 0
+        last_seen_seq: int | None = None
+        last_verified_seq: int | None = None
+        last_verified_hash: str | None = None
 
-        for event in events:
-            if event.seq != expected_seq:
-                return AuditChainVerificationResult(
-                    is_valid=False,
-                    checked_events=checked,
-                    latest_seq=expected_seq - 1 if expected_seq > 1 else None,
-                    latest_event_hash=expected_prev_hash if expected_seq > 1 else None,
-                    error_message=(
-                        f"Sequence gap or invalid start: expected seq {expected_seq}, "
-                        f"found {event.seq}."
-                    ),
-                )
-            if event.prev_hash != expected_prev_hash:
-                return AuditChainVerificationResult(
-                    is_valid=False,
-                    checked_events=checked,
-                    latest_seq=expected_seq - 1 if expected_seq > 1 else None,
-                    latest_event_hash=expected_prev_hash if expected_seq > 1 else None,
-                    error_message=(
-                        f"Hash-chain linkage mismatch at seq {event.seq}."
-                    ),
-                )
-
-            created_at = event.created_at
-            if created_at.tzinfo is None:
-                # SQLite strips tzinfo on round-trip; canonical UTC matches storage.
-                created_at = created_at.replace(tzinfo=timezone.utc)
-
-            details = event.details if isinstance(event.details, dict) else {}
+        while True:
+            batch_stmt = select(
+                AuditEvent.seq,
+                AuditEvent.prev_hash,
+                AuditEvent.event_hash,
+                AuditEvent.event_type,
+                AuditEvent.outcome,
+                AuditEvent.actor_type,
+                AuditEvent.actor_id,
+                AuditEvent.correlation_id,
+                AuditEvent.account_id,
+                AuditEvent.transaction_id,
+                AuditEvent.payment_id,
+                AuditEvent.attempt_id,
+                AuditEvent.details,
+                AuditEvent.created_at,
+            )
+            if last_seen_seq is not None:
+                batch_stmt = batch_stmt.where(AuditEvent.seq > last_seen_seq)
+            batch_stmt = batch_stmt.order_by(AuditEvent.seq.asc()).limit(batch_size)
             try:
-                expected_hash = compute_audit_event_hash(
-                    seq=event.seq,
-                    prev_hash=event.prev_hash,
-                    event_type=event.event_type,
-                    outcome=event.outcome,
-                    actor_type=event.actor_type,
-                    actor_id=event.actor_id,
-                    correlation_id=event.correlation_id,
-                    account_id=event.account_id,
-                    transaction_id=event.transaction_id,
-                    payment_id=event.payment_id,
-                    attempt_id=event.attempt_id,
-                    details=details,
-                    created_at=created_at,
-                )
-            except (ValueError, TypeError):
-                return AuditChainVerificationResult(
-                    is_valid=False,
-                    checked_events=checked,
-                    latest_seq=expected_seq - 1 if expected_seq > 1 else None,
-                    latest_event_hash=expected_prev_hash if expected_seq > 1 else None,
-                    error_message=(
-                        f"Audit event integrity error at seq {event.seq}."
-                    ),
-                )
-            if event.event_hash != expected_hash:
-                return AuditChainVerificationResult(
-                    is_valid=False,
-                    checked_events=checked,
-                    latest_seq=expected_seq - 1 if expected_seq > 1 else None,
-                    latest_event_hash=expected_prev_hash if expected_seq > 1 else None,
-                    error_message=(
-                        f"Event digest mismatch at seq {event.seq}."
-                    ),
-                )
+                rows = session.execute(batch_stmt).all()
+            except SQLAlchemyError as exc:
+                raise map_sqlalchemy_error(exc) from None
 
-            checked += 1
-            expected_seq += 1
-            expected_prev_hash = event.event_hash
+            if not rows:
+                break
+
+            for row in rows:
+                seq = int(row.seq)
+                prev_hash = row.prev_hash
+                event_hash = row.event_hash
+
+                if seq != expected_seq:
+                    return AuditChainVerificationResult(
+                        is_valid=False,
+                        checked_events=checked,
+                        latest_seq=last_verified_seq,
+                        latest_event_hash=last_verified_hash,
+                        error_message=(
+                            f"Sequence gap or invalid start: expected seq {expected_seq}, "
+                            f"found {seq}."
+                        ),
+                    )
+                if prev_hash != expected_prev_hash:
+                    return AuditChainVerificationResult(
+                        is_valid=False,
+                        checked_events=checked,
+                        latest_seq=last_verified_seq,
+                        latest_event_hash=last_verified_hash,
+                        error_message=(
+                            f"Hash-chain linkage mismatch at seq {seq}."
+                        ),
+                    )
+
+                created_at = row.created_at
+                if created_at.tzinfo is None:
+                    # SQLite strips tzinfo on round-trip; canonical UTC matches storage.
+                    created_at = created_at.replace(tzinfo=timezone.utc)
+
+                details = row.details if isinstance(row.details, dict) else {}
+                try:
+                    expected_hash = compute_audit_event_hash(
+                        seq=seq,
+                        prev_hash=prev_hash,
+                        event_type=row.event_type,
+                        outcome=row.outcome,
+                        actor_type=row.actor_type,
+                        actor_id=row.actor_id,
+                        correlation_id=row.correlation_id,
+                        account_id=row.account_id,
+                        transaction_id=row.transaction_id,
+                        payment_id=row.payment_id,
+                        attempt_id=row.attempt_id,
+                        details=details,
+                        created_at=created_at,
+                    )
+                except (ValueError, TypeError):
+                    return AuditChainVerificationResult(
+                        is_valid=False,
+                        checked_events=checked,
+                        latest_seq=last_verified_seq,
+                        latest_event_hash=last_verified_hash,
+                        error_message=(
+                            f"Audit event integrity error at seq {seq}."
+                        ),
+                    )
+                if event_hash != expected_hash:
+                    return AuditChainVerificationResult(
+                        is_valid=False,
+                        checked_events=checked,
+                        latest_seq=last_verified_seq,
+                        latest_event_hash=last_verified_hash,
+                        error_message=(
+                            f"Event digest mismatch at seq {seq}."
+                        ),
+                    )
+
+                checked += 1
+                last_seen_seq = seq
+                last_verified_seq = seq
+                last_verified_hash = str(event_hash)
+                expected_seq += 1
+                expected_prev_hash = str(event_hash)
+
+            if len(rows) < batch_size:
+                break
 
         return AuditChainVerificationResult(
             is_valid=True,
             checked_events=checked,
-            latest_seq=events[-1].seq,
-            latest_event_hash=events[-1].event_hash,
+            latest_seq=last_verified_seq,
+            latest_event_hash=last_verified_hash,
             error_message=None,
         )
