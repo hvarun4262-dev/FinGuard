@@ -47,6 +47,7 @@ from app.models.enums import (
     TransactionType,
 )
 from app.policy import PolicyConfiguration, PolicyVerdict
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 from app.schemas import (
     AccountCreate,
     AccountFilter,
@@ -691,6 +692,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
         duplicate_heuristic_window_seconds=None,
     )
 
+    rate_limit_config = ProposalRateLimitConfig(max_attempts=100, window_seconds=60)
     agent_principal = Principal(
         principal_id="agent-langgraph-1",
         principal_type=PrincipalType.AGENT_SERVICE,
@@ -699,7 +701,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
     operator_principal = Principal(
         principal_id="op-alice",
         principal_type=PrincipalType.OPERATOR,
-        authorized_account_ids=frozenset({operating.id}),
+        authorized_account_ids=frozenset({operating.id, treasury.id}),
     )
     approver_principal = Principal(
         principal_id="appr-bob",
@@ -738,6 +740,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
                 ),
                 unauthorized,  # type: ignore[arg-type]
                 policy_config=policy_config,
+                rate_limit_config=rate_limit_config,
             )
 
     # Non-operating source account rejected.
@@ -753,6 +756,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             ),
             operator_principal,
             policy_config=policy_config,
+            rate_limit_config=rate_limit_config,
         )
 
     # Valid proposal by agent_service passes SecurityGateway ALLOW -> gateway_approved + active hold.
@@ -769,6 +773,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
         agent_principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=rate_limit_config,
     )
     assert proposal.status == PaymentStatus.GATEWAY_APPROVED.value
     assert proposal.proposed_by_type == PrincipalType.AGENT_SERVICE.value
@@ -795,6 +800,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
         agent_principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=rate_limit_config,
     )
     assert replay.id == proposal.id
 
@@ -813,6 +819,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             agent_principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=rate_limit_config,
         )
 
     # Different idempotency key on same active invoice raises ConflictError.
@@ -829,6 +836,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
             operator_principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=rate_limit_config,
         )
 
     # agent_service, approver, evaluator cannot cancel.
@@ -876,6 +884,7 @@ def test_payment_service_stage2_propose_cancel_idempotency_and_audit(
         operator_principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=rate_limit_config,
     )
     assert second_proposal.id != proposal.id
     assert second_proposal.status == PaymentStatus.GATEWAY_APPROVED.value

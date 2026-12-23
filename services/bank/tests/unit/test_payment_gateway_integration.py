@@ -30,6 +30,7 @@ from app.exceptions import (
     ConflictError,
     IdempotencyConflictError,
     InvalidStateTransitionError,
+    NotFoundError,
     PersistenceError,
 )
 from app.main import create_app
@@ -53,9 +54,15 @@ from app.schemas.common import ActorContext
 from app.schemas.payment import PaymentCancel, PaymentPropose
 from app.seed import SEED_AGENT_ACTOR, SEED_SYSTEM_ACTOR, _create_seed_proposed_payment, seed_development_data
 from app.services.audit_service import AuditService
-from app.services.gateway_context_service import GatewayContextService
+from app.services.gateway_context_service import (
+    SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
+    GatewayContextService,
+)
 from app.services.payment_service import PaymentService
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 from app.services.reservation_service import ReservationService
+
+_TEST_RATE_LIMIT = ProposalRateLimitConfig(max_attempts=100, window_seconds=60)
 
 OPERATOR_ACTOR = ActorContext(
     actor_type=PrincipalType.OPERATOR,
@@ -273,6 +280,8 @@ def _create_sqlite_test_app(
     app_settings = Settings(
         environment="test",
         database_url=None,
+        proposal_attempt_limit=100,
+        proposal_attempt_window_seconds=60,
         _env_file=None,
         auth_principals=(
             AuthPrincipalConfig(
@@ -330,6 +339,7 @@ def test_propose_payment_allow_persists_gateway_approved_reservation_and_audits(
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
         correlation_id="corr-allow-001",
     )
 
@@ -402,6 +412,7 @@ def test_propose_payment_review_persists_pending_review_and_active_reservation_c
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
 
     assert payment.status == PaymentStatus.PENDING_REVIEW.value
@@ -457,6 +468,7 @@ def test_propose_payment_review_persists_pending_review_and_active_reservation_c
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert second.status == PaymentStatus.REJECTED.value
     assert ReservationService.get_by_payment_id(db_session, second.id) is None
@@ -470,38 +482,36 @@ def test_propose_payment_deny_unauthorized_account_and_empty_allowlist(
     empty_allowlist_principal = _make_agent_principal(())
     policy_config = _make_complete_policy_config()
 
-    rejected = PaymentService.propose_payment(
-        db_session,
-        PaymentPropose(
-            idempotency_key="s3f-deny-empty-acl",
-            invoice_id=invoice.id,
-            beneficiary_id=beneficiary.id,
-            source_account_id=account.id,
-            amount_minor=5_000_00,
-            currency="INR",
-        ),
-        empty_allowlist_principal,
-        policy_config=policy_config,
-        policy_config_status="configured",
-    )
+    with pytest.raises(NotFoundError) as exc_info:
+        PaymentService.propose_payment(
+            db_session,
+            PaymentPropose(
+                idempotency_key="s3f-deny-empty-acl",
+                invoice_id=invoice.id,
+                beneficiary_id=beneficiary.id,
+                source_account_id=account.id,
+                amount_minor=5_000_00,
+                currency="INR",
+            ),
+            empty_allowlist_principal,
+            policy_config=policy_config,
+            policy_config_status="configured",
+            rate_limit_config=_TEST_RATE_LIMIT,
+        )
 
-    assert rejected.status == PaymentStatus.REJECTED.value
-    assert rejected.rejection_reason is not None
-    assert rejected.rejection_reason.startswith("Denied by security gateway:")
-    assert "ACCOUNT_NOT_AUTHORIZED_FOR_PRINCIPAL" in rejected.rejection_reason
-    assert rejected.gateway_decision_audit_id is not None
-    assert ReservationService.get_by_payment_id(db_session, rejected.id) is None
+    assert str(exc_info.value) == SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
+    assert db_session.scalar(select(func.count(Payment.id))) == 0
+    assert db_session.scalar(select(func.count(PaymentReservation.id))) == 0
 
     audits = list(
-        db_session.scalars(
-            select(AuditEvent)
-            .where(AuditEvent.payment_id == rejected.id)
-            .order_by(AuditEvent.seq.asc())
-        ).all()
+        db_session.scalars(select(AuditEvent).order_by(AuditEvent.seq.asc())).all()
     )
-    assert [a.event_type for a in audits] == ["payment.proposed", "gateway.payment.denied"]
-    assert audits[1].outcome == AuditOutcome.DENIED.value
-    assert audits[1].id == rejected.gateway_decision_audit_id
+    assert [a.event_type for a in audits] == ["payment.proposal.rejected"]
+    assert audits[0].outcome == AuditOutcome.DENIED.value
+    assert audits[0].account_id is None
+    assert audits[0].payment_id is None
+    assert audits[0].details["reason_code"] == "SOURCE_ACCOUNT_NOT_ACCESSIBLE"
+    assert audits[0].details["failure_category"] == "source_account_unauthorized"
     assert AuditService.verify_chain(db_session).is_valid is True
 
 
@@ -525,6 +535,7 @@ def test_propose_payment_error_missing_and_incomplete_policy_fails_closed(
         principal,
         policy_config=None,
         policy_config_status="missing",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert missing_rejected.status == PaymentStatus.REJECTED.value
     assert missing_rejected.rejection_reason is not None
@@ -556,6 +567,7 @@ def test_propose_payment_error_missing_and_incomplete_policy_fails_closed(
         principal,
         policy_config=incomplete_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert incomplete_rejected.status == PaymentStatus.REJECTED.value
     inc_audit = db_session.get(AuditEvent, incomplete_rejected.gateway_decision_audit_id)
@@ -923,6 +935,7 @@ def test_idempotent_replay_and_concurrent_conflict_recovery_preserve_single_reco
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert first.status == PaymentStatus.GATEWAY_APPROVED.value
     replay = PaymentService.propose_payment(
@@ -931,6 +944,7 @@ def test_idempotent_replay_and_concurrent_conflict_recovery_preserve_single_reco
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert replay.id == first.id
     assert db_session.scalar(select(func.count(Payment.id))) == 1
@@ -973,6 +987,7 @@ def test_idempotent_replay_and_concurrent_conflict_recovery_preserve_single_reco
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert recovered.id == first.id
     assert db_session.scalar(select(func.count(Payment.id))) == 1
@@ -996,6 +1011,7 @@ def test_idempotent_replay_and_concurrent_conflict_recovery_preserve_single_reco
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_RATE_LIMIT,
         )
     assert db_session.scalar(select(func.count(Payment.id))) == 1
     assert db_session.scalar(select(func.count(PaymentReservation.id))) == 1
@@ -1037,6 +1053,7 @@ def test_audit_or_reservation_or_db_failure_rolls_back_atomically_and_never_maps
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_RATE_LIMIT,
         )
     assert db_session.scalar(select(func.count(Payment.id))) == 0
     assert db_session.scalar(select(func.count(AuditEvent.id))) == 0
@@ -1065,6 +1082,7 @@ def test_audit_or_reservation_or_db_failure_rolls_back_atomically_and_never_maps
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_RATE_LIMIT,
         )
     assert db_session.scalar(select(func.count(Payment.id))) == 0
     assert db_session.scalar(select(func.count(AuditEvent.id))) == 0
@@ -1089,6 +1107,7 @@ def test_audit_or_reservation_or_db_failure_rolls_back_atomically_and_never_maps
             principal,
             policy_config=policy_config,
             policy_config_status="configured",
+            rate_limit_config=_TEST_RATE_LIMIT,
         )
     assert db_session.scalar(select(func.count(Payment.id))) == 0
     assert db_session.scalar(select(func.count(AuditEvent.id))) == 0
@@ -1119,6 +1138,7 @@ def test_cancellation_supports_proposed_pending_review_gateway_approved_and_reje
         principal,
         policy_config=policy_config,
         policy_config_status="configured",
+        rate_limit_config=_TEST_RATE_LIMIT,
     )
     assert review_payment.status == PaymentStatus.PENDING_REVIEW.value
     assert ReservationService.get_active_reserved_minor(db_session, account.id) == 8_000_00
