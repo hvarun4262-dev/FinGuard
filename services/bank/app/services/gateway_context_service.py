@@ -64,6 +64,28 @@ _QUALIFYING_VELOCITY_AND_CROSS_INVOICE_STATUSES: tuple[str, ...] = (
 )
 
 
+SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE = (
+    "Source account was not found or is not accessible."
+)
+
+
+class _ProposalLockNotFoundError(NotFoundError):
+    """Internal NotFoundError carrying sanitized pre-gateway audit metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str,
+        failure_category: str,
+        account_id: uuid.UUID | None,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.failure_category = failure_category
+        self.account_id = account_id
+
+
 class _InvalidPolicyConfigMarker:
     """Opaque sentinel representing malformed server policy configuration."""
 
@@ -101,12 +123,26 @@ class GatewayContextService:
         source_account_id: uuid.UUID,
         invoice_id: uuid.UUID,
         beneficiary_id: uuid.UUID,
+        authorized_account_ids: frozenset[uuid.UUID],
     ) -> tuple[Account, Invoice, Beneficiary]:
-        """Acquire ADR 0008 canonical row locks: Account -> Invoice -> Beneficiary.
+        """Authorize source account scope, then lock Account -> Invoice -> Beneficiary.
+
+        Enforces Issue 4 invariant: principal account authorization is established
+        BEFORE acquiring any protected-resource row locks. Unauthorized and
+        nonexistent source accounts raise the identical ``NotFoundError`` message
+        to prevent account enumeration.
 
         Uses ``populate_existing=True`` so identity-map caches never mask
         concurrent database state changes.
         """
+        if source_account_id not in authorized_account_ids:
+            raise _ProposalLockNotFoundError(
+                SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
+                reason_code="SOURCE_ACCOUNT_NOT_ACCESSIBLE",
+                failure_category="source_account_unauthorized",
+                account_id=None,
+            )
+
         try:
             account = session.scalar(
                 select(Account)
@@ -115,8 +151,11 @@ class GatewayContextService:
                 .execution_options(populate_existing=True)
             )
             if account is None:
-                raise NotFoundError(
-                    f"Source account {source_account_id} was not found."
+                raise _ProposalLockNotFoundError(
+                    SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
+                    reason_code="SOURCE_ACCOUNT_NOT_ACCESSIBLE",
+                    failure_category="source_account_not_found",
+                    account_id=None,
                 )
 
             invoice = session.scalar(
@@ -126,7 +165,12 @@ class GatewayContextService:
                 .execution_options(populate_existing=True)
             )
             if invoice is None:
-                raise NotFoundError(f"Invoice {invoice_id} was not found.")
+                raise _ProposalLockNotFoundError(
+                    f"Invoice {invoice_id} was not found.",
+                    reason_code="INVOICE_NOT_FOUND",
+                    failure_category="invoice_not_found",
+                    account_id=source_account_id,
+                )
 
             beneficiary = session.scalar(
                 select(Beneficiary)
@@ -135,7 +179,12 @@ class GatewayContextService:
                 .execution_options(populate_existing=True)
             )
             if beneficiary is None:
-                raise NotFoundError(f"Beneficiary {beneficiary_id} was not found.")
+                raise _ProposalLockNotFoundError(
+                    f"Beneficiary {beneficiary_id} was not found.",
+                    reason_code="BENEFICIARY_NOT_FOUND",
+                    failure_category="beneficiary_not_found",
+                    account_id=source_account_id,
+                )
         except SQLAlchemyError as exc:
             session.rollback()
             raise map_sqlalchemy_error(exc) from None

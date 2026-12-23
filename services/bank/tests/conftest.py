@@ -386,6 +386,7 @@ class PostgresDbTestHarness:
                         "OR EXISTS (SELECT 1 FROM public.ledger_entries) "
                         "OR EXISTS (SELECT 1 FROM public.payments) "
                         "OR EXISTS (SELECT 1 FROM public.payment_reservations) "
+                        "OR EXISTS (SELECT 1 FROM public.proposal_attempt_windows) "
                         "OR EXISTS (SELECT 1 FROM public.audit_events)"
                     )
                 ).scalar_one()

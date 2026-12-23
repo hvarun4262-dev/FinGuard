@@ -103,6 +103,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         "invoices",
         "payments",
         "payment_reservations",
+        "proposal_attempt_windows",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -113,7 +114,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         revision = conn.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        assert revision == "0011_payment_reservations"
+        assert revision == "0012_proposal_attempt_windows"
 
         inspector = inspect(conn)
         public_tables = set(inspector.get_table_names(schema="public"))

@@ -66,6 +66,7 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
     assert "GRANT UPDATE (status, updated_at) ON TABLE public.invoices TO finguard_bank_runtime" in grants_sql
     assert "ON TABLE public.payments TO finguard_bank_runtime" in grants_sql
     assert "GRANT UPDATE (status, released_at) ON TABLE public.payment_reservations TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (window_started_at, current_count, previous_count, last_rate_limit_audit_at, updated_at) ON TABLE public.proposal_attempt_windows TO finguard_bank_runtime" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_events" in grants_sql
     assert "GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime" in defaults_sql
@@ -376,6 +377,13 @@ def test_live_postgres_column_level_update_grants_at_head(
             "reversed_at",
         },
         "payment_reservations": {"status", "released_at"},
+        "proposal_attempt_windows": {
+            "window_started_at",
+            "current_count",
+            "previous_count",
+            "last_rate_limit_audit_at",
+            "updated_at",
+        },
     }
 
     # Updating an immutable column as runtime must fail with InsufficientPrivilege.
@@ -387,6 +395,7 @@ def test_live_postgres_column_level_update_grants_at_head(
             "UPDATE public.invoices SET amount_minor = 1",
             "UPDATE public.payments SET amount_minor = 1",
             "UPDATE public.payment_reservations SET amount_minor = 1",
+            "UPDATE public.proposal_attempt_windows SET principal_id = 'spoof'",
         ):
             with pytest.raises(ProgrammingError) as exc_info:
                 with conn.begin_nested():
