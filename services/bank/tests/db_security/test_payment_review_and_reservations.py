@@ -2057,4 +2057,4 @@ def test_postgres_reset_test_database_clears_pending_review_preserves_privileges
 
     # 4. Upgrade empty reset DB back to head cleanly.
     pg_harness.upgrade("head")
-    assert pg_harness.current_revision() == "0011_payment_reservations"
+    assert pg_harness.current_revision() == "0012_proposal_attempt_windows"

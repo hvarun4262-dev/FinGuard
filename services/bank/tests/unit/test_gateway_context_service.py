@@ -30,6 +30,7 @@ from app.schemas.common import ActorContext
 from app.security import GatewayDecisionStatus, SecurityGateway
 from app.services.gateway_context_service import (
     INVALID_POLICY_CONFIG_MARKER,
+    SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
     GatewayContextService,
 )
 from app.services.reservation_service import ReservationService
@@ -209,6 +210,7 @@ def test_build_proposal_evaluation_inputs_populates_trusted_context_and_excludes
         source_account_id=account.id,
         invoice_id=inv_target.id,
         beneficiary_id=beneficiary.id,
+        authorized_account_ids=principal.authorized_account_ids,
     )
     inputs = GatewayContextService.build_proposal_evaluation_inputs(
         db_session,
@@ -319,14 +321,46 @@ def test_context_service_missing_invalid_policy_and_db_failure_classification(
         authorized_account_ids=frozenset({account.id}),
     )
 
-    # Missing entity on lock -> NotFoundError
-    with pytest.raises(NotFoundError):
+    # Missing entity (when authorized) and unauthorized entity both raise uniform NotFoundError.
+    missing_acct_id = uuid.uuid4()
+    with pytest.raises(NotFoundError) as missing_exc:
         GatewayContextService.lock_proposal_entities(
             db_session,
-            source_account_id=uuid.uuid4(),
+            source_account_id=missing_acct_id,
             invoice_id=invoice.id,
             beneficiary_id=beneficiary.id,
+            authorized_account_ids=frozenset({missing_acct_id}),
         )
+    assert str(missing_exc.value) == SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
+
+    # Unauthorized account fails BEFORE any DB SELECT/FOR UPDATE executes.
+    executed_sql: list[str] = []
+
+    def _capture_sql(
+        _conn: Any,
+        _cursor: Any,
+        statement: str,
+        _params: Any,
+        _ctx: Any,
+        _many: Any,
+    ) -> None:
+        executed_sql.append(statement)
+
+    bind = db_session.get_bind()
+    event.listen(bind, "before_cursor_execute", _capture_sql)
+    try:
+        with pytest.raises(NotFoundError) as unauth_exc:
+            GatewayContextService.lock_proposal_entities(
+                db_session,
+                source_account_id=account.id,
+                invoice_id=uuid.uuid4(),
+                beneficiary_id=uuid.uuid4(),
+                authorized_account_ids=frozenset(),
+            )
+    finally:
+        event.remove(bind, "before_cursor_execute", _capture_sql)
+    assert str(unauth_exc.value) == SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE
+    assert executed_sql == []
 
     # Invalid policy status -> Gateway ERROR without invented defaults
     invalid_inputs = GatewayContextService.build_proposal_evaluation_inputs(

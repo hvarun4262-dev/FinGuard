@@ -37,6 +37,7 @@ from app.models.enums import (
     TransactionType,
 )
 from app.policy import PolicyConfiguration, PolicyVerdict
+from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 from app.schemas import (
     AccountCreate,
     AccountStatusUpdate,
@@ -295,6 +296,9 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
             )
 
             policy_config = _make_pg_policy_config()
+            rate_limit_config = ProposalRateLimitConfig(
+                max_attempts=100, window_seconds=60
+            )
             with pytest.raises(AuthorizationRequiredError):
                 PaymentService.propose_payment(
                     session,
@@ -308,6 +312,7 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                     ),
                     OPERATOR_ACTOR,  # type: ignore[arg-type]
                     policy_config=policy_config,
+                    rate_limit_config=rate_limit_config,
                 )
 
             operator_principal = Principal(
@@ -329,6 +334,7 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                 ),
                 operator_principal,
                 policy_config=policy_config,
+                rate_limit_config=rate_limit_config,
             )
             assert payment.status == PaymentStatus.GATEWAY_APPROVED.value
             assert payment.gateway_decision_audit_id is not None

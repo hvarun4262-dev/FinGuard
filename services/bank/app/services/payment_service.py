@@ -1,11 +1,12 @@
 """Domain service for simulated payment proposals and lifecycle (``payments``)."""
 
 from datetime import timedelta
+import logging
 import uuid
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app import clock
 from app.auth import Permission, Principal, PrincipalType
@@ -15,6 +16,7 @@ from app.exceptions import (
     IdempotencyConflictError,
     InvalidStateTransitionError,
     NotFoundError,
+    PersistenceError,
     ValidationDomainError,
 )
 from app.models import Account, Payment
@@ -36,8 +38,18 @@ from app.security import (
 )
 from app.services._db_utils import commit_session, flush_session, map_sqlalchemy_error
 from app.services.audit_service import AuditService
-from app.services.gateway_context_service import GatewayContextService
+from app.services.gateway_context_service import (
+    SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
+    GatewayContextService,
+    _ProposalLockNotFoundError,
+)
+from app.services.proposal_rate_limit_service import (
+    ProposalRateLimitConfig,
+    ProposalRateLimitService,
+)
 from app.services.reservation_service import ReservationService
+
+logger = logging.getLogger(__name__)
 
 _PROPOSE_ACTORS: frozenset[PrincipalType] = frozenset(
     {PrincipalType.AGENT_SERVICE, PrincipalType.OPERATOR}
@@ -103,6 +115,84 @@ def _build_sanitized_rejection_reason(decision: SecurityDecision) -> str:
     return f"{raw[:252]}..."
 
 
+def _record_pre_gateway_rejection(
+    session: Session,
+    *,
+    data: PaymentPropose,
+    actor: ActorContext,
+    reason_code: str,
+    failure_category: str,
+    account_id: uuid.UUID | None,
+    extra_details: dict[str, object] | None = None,
+) -> None:
+    """Persist a pre-gateway proposal rejection in a separate atomic transaction.
+
+    Distinct from ``gateway.payment.denied`` / ``gateway.payment.failed_closed``
+    because validation failed before Security Gateway evaluation and created no
+    ``Payment`` row. Audit-write failures are logged (sanitized) and propagated
+    explicitly rather than silently ignored.
+    """
+    if session.in_transaction():
+        session.rollback()
+
+    bind = session.get_bind()
+    if bind is None:
+        logger.error(
+            "Pre-gateway rejection audit persistence unavailable: missing DB bind.",
+            extra={
+                "reason_code": reason_code,
+                "correlation_id": actor.correlation_id,
+            },
+        )
+        raise PersistenceError(
+            "Unable to persist pre-gateway proposal rejection audit event."
+        )
+
+    details: dict[str, object] = {
+        "stage": "pre_gateway",
+        "reason_code": reason_code,
+        "failure_category": failure_category,
+        "idempotency_key": data.idempotency_key,
+        "attempted_source_account_id": data.source_account_id,
+        "attempted_invoice_id": data.invoice_id,
+        "attempted_beneficiary_id": data.beneficiary_id,
+        "amount_minor": data.amount_minor,
+        "currency": data.currency,
+    }
+    if extra_details:
+        details.update(extra_details)
+
+    event_in = AuditEventCreate(
+        event_type="payment.proposal.rejected",
+        outcome=AuditOutcome.DENIED,
+        actor_type=actor.actor_type.value,
+        actor_id=actor.actor_id,
+        correlation_id=actor.correlation_id,
+        account_id=account_id,
+        payment_id=None,
+        details=details,
+    )
+
+    audit_factory = sessionmaker(
+        bind=bind,
+        autoflush=False,
+        expire_on_commit=False,
+    )
+    try:
+        with audit_factory() as audit_session:
+            AuditService.record_event(audit_session, event_in)
+    except Exception as exc:
+        logger.error(
+            "Failed to persist pre-gateway proposal rejection audit event.",
+            extra={
+                "reason_code": reason_code,
+                "correlation_id": actor.correlation_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+        raise
+
+
 def _gateway_outcome_mapping(
     decision: SecurityDecision,
 ) -> tuple[PaymentStatus, str, AuditOutcome, str | None]:
@@ -149,6 +239,7 @@ class PaymentService:
         *,
         policy_config: PolicyConfiguration | None = None,
         policy_config_status: str = "configured",
+        rate_limit_config: ProposalRateLimitConfig | None = None,
         correlation_id: str | None = None,
         gateway: SecurityGateway | None = None,
     ) -> Payment:
@@ -174,20 +265,55 @@ class PaymentService:
             correlation_id=resolved_correlation_id,
         )
 
+        # Issue 5: Enforce per-principal proposal-attempt volume limit in a
+        # separate committed transaction BEFORE account-scope auditing, locks,
+        # or Payment creation so rejected/unauthorized bursts cannot bypass it.
+        ProposalRateLimitService.consume_attempt(
+            session,
+            actor=actor,
+            config=rate_limit_config,
+        )
+
+        # Issue 4: Establish principal source-account scope BEFORE idempotency
+        # lookups or any protected-resource row locks. Unauthorized and
+        # nonexistent accounts emit the identical NotFoundError message.
+        if data.source_account_id not in principal.authorized_account_ids:
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code="SOURCE_ACCOUNT_NOT_ACCESSIBLE",
+                failure_category="source_account_unauthorized",
+                account_id=None,
+            )
+            raise NotFoundError(SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE)
+
         existing_by_key = session.scalar(
             select(Payment).where(Payment.idempotency_key == data.idempotency_key)
         )
         if existing_by_key is not None:
             return _resolve_idempotent_payment(existing_by_key, data, actor)
 
-        source_account, invoice, beneficiary = (
-            GatewayContextService.lock_proposal_entities(
-                session,
-                source_account_id=data.source_account_id,
-                invoice_id=data.invoice_id,
-                beneficiary_id=data.beneficiary_id,
+        try:
+            source_account, invoice, beneficiary = (
+                GatewayContextService.lock_proposal_entities(
+                    session,
+                    source_account_id=data.source_account_id,
+                    invoice_id=data.invoice_id,
+                    beneficiary_id=data.beneficiary_id,
+                    authorized_account_ids=principal.authorized_account_ids,
+                )
             )
-        )
+        except _ProposalLockNotFoundError as exc:
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code=exc.reason_code,
+                failure_category=exc.failure_category,
+                account_id=exc.account_id,
+            )
+            raise
 
         existing_after_lock = session.scalar(
             select(Payment).where(Payment.idempotency_key == data.idempotency_key)
@@ -196,12 +322,28 @@ class PaymentService:
             return _resolve_idempotent_payment(existing_after_lock, data, actor)
 
         if source_account.account_type != AccountType.OPERATING.value:
-            session.rollback()
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code="SOURCE_ACCOUNT_NOT_OPERATING",
+                failure_category="source_account_not_operating",
+                account_id=data.source_account_id,
+                extra_details={"account_type": source_account.account_type},
+            )
             raise ValidationDomainError(
                 "Payment source account must have account_type 'operating'."
             )
         if source_account.currency != data.currency:
-            session.rollback()
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code="CURRENCY_MISMATCH",
+                failure_category="currency_mismatch",
+                account_id=data.source_account_id,
+                extra_details={"account_currency": source_account.currency},
+            )
             raise ValidationDomainError(
                 "Payment currency must match source account currency."
             )
@@ -213,7 +355,15 @@ class PaymentService:
             )
         )
         if active_for_invoice is not None:
-            session.rollback()
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code="DUPLICATE_ACTIVE_INVOICE_PAYMENT",
+                failure_category="duplicate_active_invoice_payment",
+                account_id=data.source_account_id,
+                extra_details={"conflicting_payment_id": active_for_invoice},
+            )
             raise ConflictError(
                 f"An active or executed payment already exists for invoice {data.invoice_id}."
             )
@@ -247,6 +397,14 @@ class PaymentService:
             )
             if concurrent_by_key is not None:
                 return _resolve_idempotent_payment(concurrent_by_key, data, actor)
+            _record_pre_gateway_rejection(
+                session,
+                data=data,
+                actor=actor,
+                reason_code="DUPLICATE_ACTIVE_INVOICE_PAYMENT",
+                failure_category="concurrent_duplicate_active_invoice_payment",
+                account_id=data.source_account_id,
+            )
             raise
 
         try:
