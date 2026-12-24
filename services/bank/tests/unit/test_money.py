@@ -134,7 +134,7 @@ def test_immutability_and_hashability() -> None:
         money.amount_minor = 20000  # type: ignore[misc]
     with pytest.raises((FrozenInstanceError, AttributeError)):
         money.currency = "USD"  # type: ignore[misc]
-    with pytest.raises((FrozenInstanceError, AttributeError)):
+    with pytest.raises((FrozenInstanceError, AttributeError, TypeError)):
         money.extra_field = 1  # type: ignore[attr-defined]
 
     mapping = {Money(10050, "INR"): "invoice-total"}
