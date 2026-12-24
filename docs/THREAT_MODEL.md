@@ -1,8 +1,8 @@
-# FinGuard Stage 3 Security Threat Model
+# FinGuard Security Threat Model (Stages 3 & 4)
 
-> **Document Status:** Stage 3 Security Specification (Documentation & Architecture Review)  
-> **Scope:** Security threats, trust boundaries, existing Stage 1/2 protections, required Stage 3 Deterministic Security Gateway protections, PostgreSQL integrity boundaries, and Stage 4+ scope boundaries.  
-> **Authoritative References:** [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md), [DATABASE_SECURITY.md](DATABASE_SECURITY.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [ADR 0001](adr/0001-two-service-trust-boundary.md)–[ADR 0006](adr/0006-principal-authorization.md).
+> **Document Status:** Stage 3 Security Specification (Implemented); Stage 4 Phase 4A Finalized Design — Owner Decisions Incorporated (Pending Final Architecture Review; No Code/Migrations Implemented)  
+> **Scope:** Security threats, trust boundaries, existing Stage 1/2 protections, Stage 3 Deterministic Security Gateway protections, Stage 4 Approvals/Review/Execution/Recovery/Reversal protections (§5), PostgreSQL integrity boundaries, and Stage 5+ scope boundaries.  
+> **Authoritative References:** [AGENTS.md](../AGENTS.md), [ARCHITECTURE.md](ARCHITECTURE.md), [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md), [DATABASE_SECURITY.md](DATABASE_SECURITY.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [APPROVAL_MODEL.md](APPROVAL_MODEL.md), [EXECUTION_AND_RECOVERY.md](EXECUTION_AND_RECOVERY.md), [ADR 0001](adr/0001-two-service-trust-boundary.md)–[ADR 0013](adr/0013-execution-recovery-model.md).
 
 ---
 
@@ -289,11 +289,168 @@ Every threat in this model is mapped to its primary and supporting control layer
 
 ---
 
-## 4. Threats Explicitly Outside Stage 3 Scope
+## 4. Threats Explicitly Outside Stages 3 & 4 Scope
 
-To maintain strict stage boundaries ([README.md](../README.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md)), the following threats are **acknowledged but deferred** to their designated stages:
-1. **Human Approval Forgery, Replay, Expiry, & Separation of Duties (`approver_id == proposed_by_id`):** Handled in **Stage 4** (Cryptographic Approvals & Execution). Stage 3 stops at `gateway_approved` / `rejected`.
-2. **Execution-Time Settlement Failures, Uncertain Commits, & Reversal Abuse:** Handled in **Stage 4** (`approved -> executed | failed` and `executed -> reversed`).
-3. **LLM Prompt-Injection Resistance in Agent Reasoning, Budget/Rate Limits, & Tool Sandboxing:** Handled in **Stage 5** (Agent Service). Stage 3 assumes the Agent Service is already compromised/untrusted.
-4. **Three-Arm Evaluation Metrics & Adversarial Benchmark Harness:** Handled in **Stage 7** (Evaluation). Stage 3 lays the groundwork by logging distinct `AuditEvent` outcomes for unsafe attempts.
-5. **Policy RAG (`policy_search` over PostgreSQL FTS):** Handled in **Stage 8**. RAG is strictly informational for the Agent Service and never authorizes transactions.
+To maintain strict stage boundaries ([README.md](../README.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md)), Stage 4 threats (previously deferred from Stage 3) are now specified in **§5 below**. The following threats remain deferred to later stages:
+1. **LLM Prompt-Injection Resistance in Agent Reasoning, Budget/Rate Limits, & Tool Sandboxing:** Handled in **Stage 5** (Agent Service). Stages 3 and 4 assume the Agent Service is already compromised/untrusted.
+2. **Three-Arm Evaluation Metrics & Adversarial Benchmark Harness:** Handled in **Stage 7** (Evaluation). Stages 3 and 4 provide distinct `AuditEvent` outcomes separating unsafe attempts from executed postings.
+3. **Policy RAG (`policy_search` over PostgreSQL FTS):** Handled in **Stage 8**. RAG is strictly informational for the Agent Service and never authorizes transactions.
+4. **Out-of-Band Enterprise IAM / MFA / Anti-Sybil Human Identity Proofing:** Outside zero-budget scope; distinct human identities rely on separately configured high-entropy bearer tokens.
+5. **External WORM / SIEM Audit Checkpoint Anchoring:** Outside zero-budget scope; database-only hash-chain limitations remain documented in Threat 16 and Threat 34.
+
+---
+
+## 5. Stage 4 Threat Model: Approvals, Review, Execution, Recovery & Reversal
+
+Stage 4 extends the trust boundary beyond `gateway_approved` to human approval signing, independent review clearance (Gate A & Gate B), atomic execution, crash recovery, and compensating reversal ([APPROVAL_MODEL.md](APPROVAL_MODEL.md), [EXECUTION_AND_RECOVERY.md](EXECUTION_AND_RECOVERY.md), [ADR 0010](adr/0010-signed-payload-bound-approvals.md)–[ADR 0013](adr/0013-execution-recovery-model.md)). None of Threats 1–18 are duplicated here; Stage 4 reuses Stage 3 Gateway controls and the single Stage 2 `audit_events` hash chain.
+
+### 5.1 Stage 4 Control Summary
+
+| # | Threat | Crypto Approval & Fingerprint | SoD & RBAC | PostgreSQL Locks / Constraints / Triggers | Recovery Protocol (`Tx0`–`Tx2`) | Audit & Hash Chain |
+|---|---|---|---|---|---|---|
+| 19 | Approval payload tampering | **Primary** (`finguard.approval.v1`, SHA-256 + HMAC) | Supporting | **Primary** (immutable columns + grants) | Supporting | Supporting |
+| 20 | Forged approval | **Primary** (`HMAC-SHA256`, trusted keyring) | **Primary** (`approver`-only, server-side signing) | Supporting (`approvals` FK, triggers) | — | Supporting |
+| 21 | Approval replay | Supporting (`payload_hash`, `approval_id`) | — | **Primary** (`active -> consumed`, unique indexes, `FOR UPDATE`) | Supporting | Supporting |
+| 22 | Expired approval | Supporting (`expires_at` inside signed payload) | — | Supporting (`expires_at > issued_at`, status trigger) | **Primary** (execution-time check in `Tx1`) | Supporting |
+| 23 | Revoked approval | Supporting | Supporting (revoke authz) | **Primary** (`status == 'revoked'` terminal trigger + `Tx1` lock) | Supporting | Supporting |
+| 24 | Signing key compromise | **Primary** (`key_id` rotation, `retired_untrusted` fail-closed) | Supporting (env-only secret access) | Supporting (zero secrets in DB) | Supporting | Supporting |
+| 25 | Separation of Duties bypass | Supporting (`approver_id`/`proposed_by_id` bound) | **Primary** (RBAC + `principal_id` checks) | **Primary** (`BEFORE INSERT/UPDATE` SoD triggers) | — | Supporting |
+| 26 | Reviewer collusion or self-review | Supporting (Gate B bound to `approval.payload_hash`) | **Primary** (`reviewer_id != proposer, != approver`) | **Primary** (SoD trigger + terminal rejection) | — | Supporting |
+| 27 | Execution replay | **Primary** (`execution_fingerprint`) | — | **Primary** (partial unique indexes on key & fingerprint) | **Primary** (idempotent `succeeded` replay) | Supporting |
+| 28 | Double execution | **Primary** (`execution_fingerprint`) | — | **Primary** (`payments.transaction_id` UNIQUE, `uq_payments_active_invoice`, `uq_payment_executions_active_*`) | **Primary** (`Tx1` atomic commit) | Supporting |
+| 29 | Concurrent execution | Supporting | — | **Primary** (canonical `SELECT ... FOR UPDATE`, single `Tx1`) | **Primary** (serialized recovery) | Supporting |
+| 30 | Payment modification after approval | **Primary** (live recomputed `payload_hash` + `exec_fp`) | Supporting (no edit endpoints) | **Primary** (column grants + immutability triggers) | Supporting | Supporting |
+| 31 | Crash during execution | Supporting (persistent `execution_fingerprint`) | — | **Primary** (WAL atomicity of `Tx1`) | **Primary** (`Tx0`/`Tx1`/`Tx2` classification) | Supporting |
+| 32 | Uncertain database commit | **Primary** (persistent execution identity & fingerprint) | — | **Primary** (lock wait reveals final committed state) | **Primary** (reconcile-first; fail closed `uncertain`) | Supporting |
+| 33 | Duplicate reversal | **Primary** (`reversal_fingerprint`) | Supporting (`admin`-only + SoD) | **Primary** (`uq_transactions_active_reversal`, `uq_transactions_request_fingerprint_active`) | Supporting | Supporting |
+| 34 | Audit manipulation (Stage 4 events) | Supporting (reuses `AuditService` + `payment_id`/`attempt_id`) | Supporting (`agent_service` `403` on audit routes) | **Primary** (append-only grants/triggers + `0007_audit_hash_chain`) | Supporting | **Primary** |
+
+### 5.2 Detailed Stage 4 Threat Analysis
+
+#### Threat 19: Approval Payload Tampering
+- **Threat Description:** A caller, buggy code path, or privileged DB mutation alters a payment's payee, amount, currency, invoice, beneficiary coordinates, or purpose after human approval without obtaining a new approval.
+- **Potential Impact:** Redirection of funds to an attacker account, overpayment, or settlement of an unintended invoice under a legitimate approver's record.
+- **High-Level Attack Scenario:** An approval is issued for ₹15,000 to `BEN-LOGISTICS-002`; before execution, an attacker attempts to modify `payments.amount_minor`, `payments.beneficiary_id`, or `beneficiaries.bank_account_number`, or splice `approvals.canonical_payload_json` while keeping the original `signature`.
+- **Preventive Controls:** Canonical versioned payload (`finguard.approval.v1`) binds all financial, invoice, source-account, proposer, gateway-audit, policy-hash, approver, expiry, and `beneficiary_bank_coordinates_hash` fields; Gate B review and Execution `Tx1` reconstruct the payload from live locked DB rows and verify `payload_hash` and `HMAC-SHA256` signature; PostgreSQL column-level grants and `BEFORE UPDATE` triggers freeze payment, invoice, beneficiary-coordinate, and approval payload columns.
+- **Detection & Audit Controls:** Mismatch aborts fail closed and appends hash-chained `AuditEvent(event_type='payment.approval.verification_failed', outcome='denied')` linked to `payment_id` and `approval_id`.
+- **Residual Risk:** Low against application/runtime attacks; a PostgreSQL superuser who also extracts the Bank Service HMAC key from the host environment could re-sign tampered records (mitigated operationally via host isolation and future Ed25519 upgrade path).
+
+#### Threat 20: Forged Approval
+- **Threat Description:** An unauthorized actor (`agent_service`, `operator`, `admin`, or rogue client) fabricates an approval record or supplies forged `signature`/`key_id`/`approver_id` fields to skip human authorization.
+- **Potential Impact:** Unapproved automated or insider fund disbursement.
+- **High-Level Attack Scenario:** A compromised `agent_service` calls `POST /api/v1/payments/{id}/approve`, passes fake `signature` JSON fields, or buggy runtime SQL inserts a synthetic row into `approvals` with a made-up hex signature.
+- **Preventive Controls:** `POST /approve` enforces `require_permission(Permission.PAYMENTS_APPROVE)` (`approver` ONLY; `403` for all others) and uses `StrictInputModel` (`extra="forbid"`, rejecting client-supplied `approver_id`, `signature`, `key_id`, `payload_hash`); signing secrets reside strictly in server env (`SecretStr`) — never in PostgreSQL or source control; `HMAC-SHA256` signature is recomputed and verified with `hmac.compare_digest` in Gate B review and `Tx1` (unknown `key_id` fails closed); PostgreSQL triggers enforce `approver_type = 'approver'`.
+- **Detection & Audit Controls:** Denied `/approve` calls emit `auth.authorization.denied` (`403`); forged rows fail verification and emit `payment.approval.verification_failed` (`denied`/`error`).
+- **Residual Risk:** `HMAC-SHA256` provides authenticity and integrity within the trusted Bank Service boundary, **not** individual human cryptographic non-repudiation (the Bank Service possesses the shared secret). A compromised Bank Service host/process holding the signing secret could mint valid signatures; the append-only hash-chained `audit_events` trail records which authenticated human `Principal` requested each issuance (documented in [ADR 0010](adr/0010-signed-payload-bound-approvals.md); schema agility supports a future owner-approved Ed25519 upgrade).
+
+#### Threat 21: Approval Replay
+- **Threat Description:** A genuine, previously used approval is re-submitted or re-referenced to execute the same payment a second time or to execute a different payment.
+- **Potential Impact:** Duplicate payout or unauthorized authorization of an unrelated payment.
+- **High-Level Attack Scenario:** An attacker captures a valid `approval_id` from an executed payment and references it on a second execution call or attempts to copy it onto another `Payment` row.
+- **Preventive Controls:** Single-use `approvals.status` lifecycle (`active -> consumed` terminal, enforced by `BEFORE UPDATE` trigger); `payload_hash` binds `payment_id`, `payment_reference`, and `payment_idempotency_key`; `payments.approval_id` `UNIQUE` FK (`ON DELETE RESTRICT`) and `uq_approvals_active_or_consumed_payment` block reuse; `Tx1` locks `approvals` `FOR UPDATE` and flips `active -> consumed` atomically with ledger posting.
+- **Detection & Audit Controls:** Replay attempts fail closed (`409 Conflict`) and record `payment.approval.replay_denied` or idempotent replay confirmation (zero second posting).
+- **Residual Risk:** Negligible within PostgreSQL's ACID boundary.
+
+#### Threat 22: Expired Approval
+- **Threat Description:** An approval (or Gate B review clearance) validly issued earlier is executed after its TTL window has elapsed (e.g., after market, account, or vendor circumstances changed).
+- **Potential Impact:** Execution of stale financial authorizations beyond governance validity windows.
+- **High-Level Attack Scenario:** An approval is issued with `FINGUARD_BANK_APPROVAL_TTL_SECONDS = 900` (15 minutes; `expires_at = T + 900s`), or a Gate B clearance with `FINGUARD_BANK_REVIEW_TTL_SECONDS = 900`; execution is delayed beyond `expires_at` and then triggered.
+- **Preventive Controls:** `expires_at` is cryptographically bound inside `finguard.approval.v1`; both TTL settings (`900`s defaults) are validated exact positive integers (reject `0`/negative/malformed); Gate B review clearance cannot outlive `approval.expires_at`; Execution `Tx1` enforces both `evaluated_at < approval.expires_at` and `evaluated_at < review_clearance.expires_at` using `app.clock.utc_now()` under lock (strict `<`), blocking expired execution and creating audited lifecycle events on expiry/reissuance.
+- **Detection & Audit Controls:** Blocked attempt emits `payment.approval.expired` or `payment.review.expired` (`outcome='denied'`, linked to `payment_id` and `approval_id`/`review_clearance_id`).
+- **Residual Risk:** Relies on accurate host UTC clock synchronization (NTP); clock skew/regression fails closed where detectable (negative elapsed deltas rejected).
+
+#### Threat 23: Revoked Approval
+- **Threat Description:** An approval explicitly revoked by an authorized human (issuing `approver`, peer `approver`, or emergency `admin` revocation) or invalidated by payment cancellation or Gate B review rejection is later submitted for execution.
+- **Potential Impact:** Settlement of a payment that a controller intentionally stopped.
+- **High-Level Attack Scenario:** An `approver` revokes an `active` approval, an `admin` performs emergency revocation, or an `operator` cancels an `approved` payment, while a concurrent or delayed `/execute` request tries to use the cached approval.
+- **Preventive Controls:** Revocation locks the canonical entity hierarchy, sets `approvals.status = 'revoked'` + `revoked_at` (terminal via DB trigger; `consumed` approvals cannot be revoked; signed payload bytes and historical signature are never altered), invalidates Gate B review clearance, releases `payment_reservations`, and cancels the payment atomically; `Tx1` requires `approvals.status == 'active'` and `revoked_at IS NULL` under `FOR UPDATE` lock.
+- **Detection & Audit Controls:** Emits `payment.approval.revoked` (`info`, with `revocation_kind`) or distinguishable `payment.approval.emergency_revoked` (`info`, `revocation_kind = 'admin_emergency'`) on revocation, and `payment.approval.revoked_execution_denied` (`denied`) if execution is attempted afterward.
+- **Residual Risk:** Low; if `/execute` wins the `Tx1` row lock *before* revocation starts, the payment has already legitimately executed (revocation then returns `409` and reversal must be used instead).
+
+#### Threat 24: Signing Key Compromise
+- **Threat Description:** An active or historical HMAC-SHA256 signing secret is leaked from host environment variables, logs, backups, or developer machines.
+- **Potential Impact:** Attacker could forge approvals or pass verification for tampered payloads until the key is untrusted.
+- **High-Level Attack Scenario:** Secret `appr-k2026-12-a` is accidentally exposed; attacker attempts to forge approval rows referencing `key_id = "appr-k2026-12-a"`.
+- **Preventive Controls:** Multi-key keyring with explicit `key_id` and status (`active_signing | verify_only | retired_untrusted`); zero secrets in DB/source control/logs (`SecretStr`, `_SENSITIVE_AUDIT_KEYS` + redaction tests); >= 32 random bytes per key; immediate demotion to `retired_untrusted` (or removal) causes **all** unexecuted approvals bearing that `key_id` to fail closed immediately; rotation to a fresh `active_signing` key preserves verifiability of uncompromised historical `verify_only` keys.
+- **Detection & Audit Controls:** Unknown/untrusted `key_id` verification failures emit `payment.approval.key_untrusted` (`outcome='error'`); incident queries filter `approvals` by `key_id` and inspect `audit_events` for affected payments.
+- **Residual Risk:** Compromised-key forgery prior to discovery cannot be prevented cryptographically under symmetric HMAC (mitigated by strict host/secret hygiene, monitoring, and future Ed25519 asymmetric upgrade).
+
+#### Threat 25: Separation of Duties Bypass
+- **Threat Description:** A single actor attempts to hold or exercise incompatible duties (proposing and approving, approving and executing, executing and reversing, or `agent_service` assuming any human duty).
+- **Potential Impact:** Unchecked insider fraud or compromised-agent end-to-end payout.
+- **High-Level Attack Scenario:** An `operator` invokes `/approve` or `/reverse`; an `approver` attempts to approve their own proposal or execute their own approval; an `admin` executes a payout and then invokes `/reverse` on the same payment; or `agent_service` attempts any post-proposal endpoint.
+- **Preventive Controls:** Three-layer enforcement ([ADR 0011](adr/0011-separation-of-duties.md)): (1) FastAPI `require_permission(...)` RBAC (`payments:review` added as 17th permission on `approver` ONLY per [ADR 0006](adr/0006-principal-authorization.md) Amendment; `agent_service` permanently `403` on all post-proposal routes); (2) domain-service `principal_id` inequality checks derived strictly from verified Bearer-token `Principal` (**`P != A`, `A != R`, `E != P`, `E != A`, `E != R`**, plus `P != GA`, `E != GA`, `R != P`, `Rev != E/A/R/GA/P`); (3) PostgreSQL `BEFORE INSERT` / `BEFORE UPDATE` SoD triggers (`0015_payment_execution_transitions`) enforcing `approver`-only types on `approvals`/`review_clearances` (non-`agent_service` on `payment_executions`) and `principal_id` inequalities.
+- **Detection & Audit Controls:** Every SoD violation emits `payment.sod.denied` (`outcome='denied'`) with violated rule code, `payment_id`, and verified `actor_id`.
+- **Residual Risk:** FinGuard's config-backed bearer tokens cannot detect a single human who possesses credentials for two *different* configured `principal_id`s (out-of-band IAM/SSO identity proofing & MFA are outside zero-budget scope).
+
+#### Threat 26: Reviewer Collusion or Self-Review
+- **Threat Description:** An approver reviews and clears their own approval (Gate B), a proposer clears their own `pending_review` payment (Gate A), Gate A is substituted for mandatory Gate B, or a rejected payment is repeatedly resubmitted to "shop" for a lenient reviewer.
+- **Potential Impact:** Loss of dual-control oversight enabling careless or fraudulent approvals to execute.
+- **High-Level Attack Scenario:** `appr-bob` approves a payment and calls Gate B review clearance with the same token; or after `appr-dave` rejects a payment, the requester re-invokes review on the same `Payment` row hoping another reviewer approves it.
+- **Preventive Controls:** Gate B is mandatory for **every** `approved` payment (zero exceptions); `payments:review` is separate from `payments:approve`; `P != GA` (Gate A) and `R != P` / **`A != R`** (Gate B) enforced in Python and PostgreSQL triggers; Gate A clearance never substitutes for Gate B; Gate B requires echoing `expected_payload_hash` and non-empty `decision_reason`; Gate B rejection transitions `Payment` **`approved -> rejected`** (NOT `failed`), revoking the approval and releasing the reservation terminally (no re-review on the same `Payment` row).
+- **Detection & Audit Controls:** Self-review attempts emit `payment.sod.denied`; Gate A/B clearances and rejections emit hash-chained `gateway.payment.review_*` / `payment.review.*` events recording `reviewer_id`, `approver_id`, `review_phase`, and `bound_payload_hash`.
+- **Residual Risk:** Explicit two-person *collusion* between two genuinely distinct humans (separate `approver` and reviewer credentials) cannot be prevented technically; mitigated via immutable multi-actor audit trails and Stage 3 deterministic Gateway checks.
+
+#### Threat 27: Execution Replay
+- **Threat Description:** A previously completed execution request is replayed (identical or modified `execution_idempotency_key`, or replayed HTTP request) attempting to trigger a second settlement.
+- **Potential Impact:** Duplicate debit of operating account and overpayment of vendor invoice.
+- **High-Level Attack Scenario:** Network retry middleware replays a `POST /api/v1/payments/{id}/execute` request after settlement, or an attacker re-sends the request with a brand-new `execution_idempotency_key`.
+- **Preventive Controls:** Persistent `payment_executions` + `execution_fingerprint` (`finguard.exec_fp.v1`) + `transactions.request_fingerprint`; `UNIQUE (execution_idempotency_key, attempt_number)` plus partial unique indexes on `execution_fingerprint`, `payment_id`, and `transactions.request_fingerprint`; identical replay returns committed `succeeded` state idempotently (`200 OK`); mismatched key reuse returns `409 IdempotencyConflictError`.
+- **Detection & Audit Controls:** Key conflicts emit `payment.execution.idempotency_conflict` (`denied`); committed execution link (`transaction_id`, `execution_fingerprint`) verifies single posting.
+- **Residual Risk:** Negligible within PostgreSQL ACID constraints.
+
+#### Threat 28: Double Execution
+- **Threat Description:** Two separate requests (potentially with different idempotency keys, executors, or forged `Payment`/`Transaction` references) attempt to execute the same approved payment or invoice twice.
+- **Potential Impact:** Financial loss (double disbursement) and ledger/invoice inconsistency.
+- **High-Level Attack Scenario:** `op-carol` and `admin-ops` both trigger `/execute` on the same `payment_id` with different `execution_idempotency_key`s, or a second `Payment` tries to settle the same already-paid invoice.
+- **Preventive Controls:** Defense-in-depth PostgreSQL uniqueness: `uq_payments_active_invoice`, `payments.transaction_id` `UNIQUE`, `payments.approval_id` `UNIQUE`, `uq_approvals_active_or_consumed_payment`, `uq_payment_executions_active_payment`, `uq_payment_executions_active_fingerprint`, `uq_transactions_request_fingerprint_active`, plus `Invoice.status == 'paid'` check inside `Tx1`.
+- **Detection & Audit Controls:** Rejected second execution returns `409 Conflict` and emits `payment.execution.denied` (`denied`); deferred `0006` / `0015` triggers abort any duplicate posting commit.
+- **Residual Risk:** Negligible.
+
+#### Threat 29: Concurrent Execution
+- **Threat Description:** Multiple parallel HTTP requests or Bank Service worker threads race to execute the same payment or draw down the same operating/clearing account balance simultaneously.
+- **Potential Impact:** TOCTOU double-spend, negative balances, deadlocks, or double approval consumption.
+- **High-Level Attack Scenario:** 10 concurrent `/execute` requests hit an `approved` payment (or two different `approved` payments race for the final ₹50,000 in `OP-ACME-001` or `CL-SETTLE-001`).
+- **Preventive Controls:** Strict global canonical `SELECT ... FOR UPDATE` lock order (`Account` ascending UUID → `Invoice` → `Beneficiary` → `Payment` → `PaymentReservation` → `Approval` → `ReviewClearance` → `Transaction` → `PaymentExecution` → audit advisory lock last) with `populate_existing=True`; single atomic `Tx1` commit; `ck_accounts_balance_non_negative` + `0006` dual-path deferred balance reconciliation triggers.
+- **Detection & Audit Controls:** Losing concurrent attempt receives `409` (or idempotent `200` if same key & fingerprint); deadlock/serialization errors classify cleanly as `failed_retryable` (`Tx2`) with zero ledger mutation.
+- **Residual Risk:** Per-account serialization limits maximum write throughput (acceptable for FinGuard's simulated scale).
+
+#### Threat 30: Payment Modification After Approval
+- **Threat Description:** Payment terms, invoice obligations, beneficiary details, or policy context are modified between Gateway clearance, human approval, Gate B review, and Execution `Tx1`.
+- **Potential Impact:** Execution diverges from what the Gateway checked, approver signed, and reviewer cleared.
+- **High-Level Attack Scenario:** After approval, `invoices.status` becomes `disputed`, `beneficiaries.is_allowlisted` becomes `False`, `accounts.status` becomes `frozen`, or a direct DB session tries altering `payments.amount_minor` or `beneficiaries.bank_account_number`.
+- **Preventive Controls:** Column-level `GRANT UPDATE` and `BEFORE UPDATE` immutability triggers block modifying immutable payment, invoice, and beneficiary-coordinate columns; `Tx1` live-rechecks Gateway invariants (`POL-001`–`POL-003`, `POL-005`, `POL-007` excluding self) + reconstructs `finguard.approval.v1` and `beneficiary_bank_coordinates_hash` + verifies `finguard.exec_fp.v1`. Any drift aborts `Tx1` and moves `Payment` to terminal `failed` (in `Tx2`), releasing reservation and revoking approval.
+- **Detection & Audit Controls:** Emits `payment.execution_failed` (`outcome='error'`) citing the sanitized drift/invariant reason code.
+- **Residual Risk:** Low.
+
+#### Threat 31: Crash During Execution
+- **Threat Description:** The Bank Service process crashes, restarts, or loses its database connection midway through `Tx0` or `Tx1`.
+- **Potential Impact:** Orphaned `in_progress` execution records, stuck reservations, or operator confusion triggering unsafe manual double-payment.
+- **High-Level Attack Scenario:** Worker commits `Tx0` (`in_progress`), begins `Tx1`, writes `LedgerEntry #1`, and dies via `SIGKILL` before `COMMIT`.
+- **Preventive Controls:** PostgreSQL WAL atomically rolls back uncommitted `Tx1` (zero partial `LedgerEntry` rows, zero balance drift, `Approval` stays `active`, `Payment` stays `approved`); `Tx0` intentionally performs zero financial mutations; recovery (`Tx2`) locks canonical hierarchy and resolves stale `in_progress` safely into `failed_retryable` or `failed_terminal` ([ADR 0013](adr/0013-execution-recovery-model.md)).
+- **Detection & Audit Controls:** `payment.execution.started`, `payment.execution.interrupted`, and `payment.execution.reconciled` events link via `attempt_id` and `payment_id` in the audit hash chain.
+- **Residual Risk:** Without a background sweeper (excluded per minimal-infrastructure constraint), a stale `in_progress` row persists until retried or explicitly reconciled via `POST /api/v1/payments/{id}/reconcile`.
+
+#### Threat 32: Uncertain Database Commit
+- **Threat Description:** A TCP reset, proxy drop, or client timeout occurs during `Tx1`'s `COMMIT`, leaving the caller uncertain whether PostgreSQL committed or rolled back the transfer.
+- **Potential Impact:** Naive retry or blindly marking `Payment = failed` could cause double payment or split-brain financial records.
+- **High-Level Attack Scenario:** `Tx1` sends `COMMIT` to PostgreSQL; PostgreSQL commits, then the network drops before returning the `OK` packet to FastAPI.
+- **Preventive Controls:** Reconcile-first rule ([ADR 0013](adr/0013-execution-recovery-model.md)): caller/recovery acquires canonical `SELECT ... FOR UPDATE` locks (waiting for any in-flight `Tx1` to release), then queries committed `Payment.status`, `Transaction.status` + `request_fingerprint`, `LedgerEntry` count, and `Approval.status`. Committed `Tx1` returns `succeeded` idempotently; unconfirmed DB unavailability or contradictory state fails closed into `uncertain` (`503`), **blocking retries** until resolved.
+- **Detection & Audit Controls:** Emits `payment.execution.uncertain` / `payment.execution.reconciled` events linked by `attempt_id` and `execution_fingerprint`.
+- **Residual Risk:** Contradictory states resulting from severe manual DB corruption or storage failure require manual `admin` forensic reconciliation before resuming.
+
+#### Threat 33: Duplicate Reversal
+- **Threat Description:** An authorized `admin` (or retry loop) attempts to reverse an already-reversed or currently-reversing `executed` transaction, or reverse an ineligible transaction (`opening_balance`, `reversal`, non-`executed`).
+- **Potential Impact:** Double credit back to operating account, broken ledger economics, or unauthorized reversal of bootstrap capital.
+- **High-Level Attack Scenario:** Two concurrent `POST /api/v1/payments/{id}/reverse` requests arrive with different `idempotency_key`s, or a caller attempts to reverse a `reversal` transaction to "un-reverse" it.
+- **Preventive Controls:** Reversal is a compensating `Transaction(transaction_type='reversal', reverses_transaction_id=orig.id)` (original rows untouched); `uq_transactions_active_reversal` + `uq_transactions_request_fingerprint_active` (`finguard.rev_fp.v1`) + `transactions.idempotency_key` `UNIQUE` + row lock on `original_tx` & `Payment`; `0006` trigger blocks reversing `reversal`, `opening_balance`, or non-`executed` tx and verifies exact mirrored accounts/amount/currency; `admin`-only `payments:reverse` + SoD (`Rev != E/A/R/GA/P`); reversed payments stay counted in `POL-004` spend usage to block reversal-churn limit bypass.
+- **Detection & Audit Controls:** Duplicate/ineligible attempts return `409 Conflict` and emit `payment.reversal.denied` (`denied`); successful reversals emit `payment.reversed` (`allowed`) with `original_transaction_id`, `reversal_transaction_id`, `reversal_fingerprint`, and `reversal_reason`.
+- **Residual Risk:** High-value reversals require independent second-person approval under an owner-configurable policy whose monetary threshold and workflow are **not yet configured or implemented** (no threshold invented; unconfigured threshold must fail closed rather than silently bypassing dual control — see [EXECUTION_AND_RECOVERY.md](EXECUTION_AND_RECOVERY.md) §6.2).
+
+#### Threat 34: Audit Manipulation (Stage 4 Events)
+- **Threat Description:** An attacker attempts to alter, delete, truncate, reorder, or suppress Stage 4 approval, review, execution, recovery, or reversal audit records, or inject secrets/bank coordinates into `AuditEvent.details`.
+- **Potential Impact:** Loss of accountability across SoD actors, hidden forged-approval probes, or leaked signing secrets in the audit log.
+- **High-Level Attack Scenario:** Runtime code attempts `UPDATE`/`DELETE`/`TRUNCATE` on `audit_events`, omits `payment_id`/`attempt_id`, creates a second unchained log table, or logs `signing_secret` in `AuditEvent.details`.
+- **Preventive Controls:** Reuses existing `AuditService.append_event()` + `0007_audit_hash_chain` (`pg_advisory_xact_lock`, monotonic `seq`, `prev_hash`, canonical SHA-256 `event_hash` including `payment_id`, `transaction_id`, and `attempt_id`); append-only `REVOKE` + row/statement triggers; `_SENSITIVE_AUDIT_KEYS` + allowlisted serialization exclude signing keys, bearer tokens, and raw bank coordinates; `agent_service` remains `403`-denied on `GET /api/v1/audit-events` and `/verify`.
+- **Detection & Audit Controls:** `GET /api/v1/audit-events/verify` (`AuditService.verify_chain()`) detects sequence gaps, broken links, and tampered payloads across bounded batches.
+- **Residual Risk:** Same database-only hash-chain trust-boundary limitation documented in Threat 16 — cannot independently defeat a PostgreSQL superuser/table owner rewriting the chain from `seq = 1` without external WORM/SIEM checkpoint anchoring (outside zero-budget scope).
