@@ -1,6 +1,6 @@
 # ADR 0006: Principal Categories and Route-Level Authorization
 
-- **Status:** Accepted — Stage 2
+- **Status:** Accepted — Stage 2 *(Amended 2026-12-24 by Stage 4 Phase 4A Owner Decision adding `payments:review` — see Amendment section below; pending final Phase 4A review before Phase 4B implementation)*
 - **Date:** 2026-12-09
 
 ## Context
@@ -60,3 +60,33 @@ FinGuard adopts a **5-principal, permission-based RBAC model** enforced fail-clo
 - [PAYMENT_STATE_MACHINE.md](../PAYMENT_STATE_MACHINE.md)
 - [ADR 0001: Two-Service Trust Boundary](0001-two-service-trust-boundary.md)
 - [ADR 0002: Agent Service Has No Bank Database Credentials](0002-agent-has-no-bank-db-credentials.md)
+- [ADR 0010: Signed, Payload-Bound Human Approvals](0010-signed-payload-bound-approvals.md)
+- [ADR 0011: Separation of Duties](0011-separation-of-duties.md)
+
+---
+
+## Amendment (2026-12-24 — Stage 4 Phase 4A Owner Decision: Dedicated `payments:review` Permission)
+
+- **Amendment Status:** Owner Decision Incorporated — Phase 4A Documentation Finalization (Pending Final Architecture Review; Not Yet Implemented in `services/bank/app/auth.py`)
+- **Why Amended:** Stage 4 distinguishes payment approval (`payments:approve`), Stage 3 exception review (Gate A), and Stage 4 mandatory pre-execution review clearance (Gate B) as separate security decisions ([ADR 0011](0011-separation-of-duties.md)). Reusing `payments:approve` for review routes would conflate approval and review authorization capabilities.
+
+### Amended Decision
+
+1. **New 17th Permission — `payments:review`:**
+   - Adds `payments:review` to the canonical permission catalogue (`16` Stage 2/3 permissions -> `17` permissions total).
+   - **No new HTTP principal category is introduced.** FinGuard preserves all five HTTP principal categories (`agent_service`, `operator`, `approver`, `admin`, `evaluator_readonly`) plus internal-only `system`.
+2. **Exact Principal Assignment:**
+   - `approver` receives **`payments:review`** in addition to `payments:approve` (distinct permissions, separately enforced at routes).
+   - `agent_service`, `operator`, `admin`, and `evaluator_readonly` do **not** receive `payments:review` (`403 Forbidden` on all review endpoints).
+   - Resolves Stage 3 `U1` (`pending_review` human review role): **Gate A** (`pending_review -> gateway_approved | rejected`) and **Gate B** (`approved` clearance / `approved -> rejected`) both require an authenticated `approver` holding `payments:review`.
+3. **Non-Substitution & Independence Guarantees:**
+   - Gate A and Gate B review routes (including `GET /api/v1/payments/{payment_id}/review-package` and `POST /api/v1/payments/{payment_id}/review`) require `Permission.PAYMENTS_REVIEW` exclusively.
+   - Approval issuance/rejection and approver revocation routes require `Permission.PAYMENTS_APPROVE` exclusively.
+   - `payments:review` **never** grants approval, execution, cancellation, or reversal privileges, and `payments:approve` **never** grants review, execution, cancellation, or reversal privileges.
+   - A Gate A clearance **never** substitutes for Gate B clearance.
+   - Identity-level Separation of Duties ([ADR 0011](0011-separation-of-duties.md)) still enforces `P != GA`, `P != A`, `P != R`, `GA != A`, `GA != R`, and `A != R` (three distinct `approver` `principal_id`s for payments requiring Gate A — using the existing `approver` principal type and dedicated `payments:review` permission), plus `E != P`, `E != A`, `E != R`, and `E != GA` using server-verified `principal_id` values.
+4. **Preserved Stage 2 Decisions:**
+   - All other Stage 2 decisions remain unchanged: opaque hashed bearer tokens, `hmac.compare_digest`, multi-digest rotation, zero JWT dependencies, `admin`-only entity writes, `agent_service` denied ledger/audit reads, single `services/bank/app/auth.py` module, `require_permission(...)` dependency pattern, and mandatory `test_route_permission_matrix.py` introspection.
+5. **Phase 4B Implementation Impact (Not Performed in Phase 4A):**
+   - Add `Permission.PAYMENTS_REVIEW = "payments:review"` to `services/bank/app/auth.py` (updating its docstring from 16 to 17 permissions and granting it solely to `PrincipalType.APPROVER`).
+   - Update unit/API tests (`test_auth` and `test_route_permission_matrix.py`) to cover the 17th permission and all new review routes.
