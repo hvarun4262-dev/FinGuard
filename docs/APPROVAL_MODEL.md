@@ -22,13 +22,13 @@ Payment Proposal (agent_service or operator)
     - Never authorizes execution (authorizes_execution = False)
   │
   ▼
-[2] Stage 4 Signed Human Approval (approver ONLY, payments:approve, P != A)
+[2] Stage 4 Signed Human Approval (approver ONLY, payments:approve, P != A; GA != A if Gate A ran)
     - Cryptographically signs canonical payment payload (HMAC-SHA256, TTL = 900s default)
     - Payment.status = 'approved' (links immutable approval_id)
     - Does NOT constitute review clearance or execute funds
   │
   ▼
-[3] Stage 4 Gate B Independent Pre-Execution Review (approver ONLY, payments:review, R != P, A != R)
+[3] Stage 4 Gate B Independent Pre-Execution Review (approver ONLY, payments:review, P != R, A != R; GA != R if Gate A ran)
     - MANDATORY for EVERY approved payment (zero amount/risk/category exceptions)
     - Independently inspects evidence + signed approval + gateway audit
     - Issues time-bounded review clearance (TTL = 900s default) bound to exact payload_hash
@@ -136,7 +136,7 @@ Domain separation (`"finguard:approval:v1\n"`) ensures an approval MAC can never
 **Issuance (`POST /api/v1/payments/{id}/approve`):**
 1. Authenticate `Principal` (`get_current_principal`) and require `Permission.PAYMENTS_APPROVE` (`approver` ONLY; `403` for all others).
 2. Acquire canonical row locks: `Account` (ascending UUID) → `Invoice` → `Beneficiary` → `Payment` → `PaymentReservation`.
-3. Verify `Payment.status == 'gateway_approved'`, `gateway_decision_audit_id IS NOT NULL` (pointing to a `gateway.payment.allowed` event for this `payment_id`), `payment_reservations.status == 'active'`, `approver_id != proposed_by_id` (SoD), and Stage 3 banking invariants still hold (invoice `open` & matching, beneficiary `active` & allowlisted & cooling-off satisfied, account `active`).
+3. Verify `Payment.status == 'gateway_approved'`, `gateway_decision_audit_id IS NOT NULL` (pointing to a `gateway.payment.allowed` event for this `payment_id`), `payment_reservations.status == 'active'`, `approver_id != proposed_by_id` (`P != A`) and `approver_id != Gate A reviewer_id` (`GA != A`) when Gate A ran (SoD), and Stage 3 banking invariants still hold (invoice `open` & matching, beneficiary `active` & allowlisted & cooling-off satisfied, account `active`).
 4. Load the single `active_signing` key from server-side keyring configuration. Fail closed (`503`) if keyring is missing/invalid/no active key.
 5. Construct canonical payload (`finguard.approval.v1`) from **live locked DB records** (never from HTTP request body!). Compute `payload_hash`, `signing_input`, and `HMAC-SHA256` `signature`.
 6. Persist immutable `approvals` row (`status = 'active'`), transition `Payment.status` `gateway_approved -> approved` (`approval_id = approval.id`), append hash-chained `AuditEvent(event_type='payment.approved', outcome='allowed', payment_id=...)` (storing `approval_id`, `payload_hash`, `key_id`, `signing_algorithm`, `expires_at` — **never** the signing secret or raw bank coordinates), and commit atomically.
@@ -153,7 +153,7 @@ Domain separation (`"finguard:approval:v1\n"`) ensures an approval MAC can never
 8. **Reconstruct** the canonical payload from live locked PostgreSQL records (`Payment`, `Invoice`, `Account`, `Beneficiary`, linked Gateway `AuditEvent`) and verify all bound fields match `approval.canonical_payload_json`.
 9. Recompute `recomputed_payload_hash` and verify `hmac.compare_digest(recomputed_payload_hash, approval.payload_hash)`.
 10. Recompute `HMAC-SHA256` signature over `signing_input` using the key resolved by `approval.key_id` and verify `hmac.compare_digest(recomputed_signature, approval.signature)`.
-11. Verify `approval.approver_type == 'approver'` and `approval.approver_id != payment.proposed_by_id` (SoD).
+11. Verify `approval.approver_type == 'approver'`, `approval.approver_id != payment.proposed_by_id` (`P != A`), and `approval.approver_id != Gate A reviewer_id` (`GA != A`) when Gate A ran (SoD).
 
 Any single failed check aborts immediately (never executes).
 
@@ -224,7 +224,7 @@ stateDiagram-v2
 - **Who may revoke an `active` approval:**
   1. **Issuing `approver`** (`approver_id == approval.approver_id`) via `POST /api/v1/approvals/{approval_id}/revoke` (`payments:approve`; `revocation_kind = 'issuing_approver'`).
   2. **Peer authorized `approver`** (`approver_id != approval.approver_id`) via `POST /api/v1/approvals/{approval_id}/revoke` (`payments:approve`; `revocation_kind = 'peer_approver'`).
-  3. **Administrator (`admin`) emergency revocation** with **mandatory reason** and **distinguishable audit attribution** (`event_type = 'payment.approval.emergency_revoked'`, `revocation_kind = 'admin_emergency'`) — routed via `POST /api/v1/payments/{payment_id}/cancel` (`payments:cancel`) when invoked by `admin` on an `approved` payment (preserving `test_route_permission_matrix.py` 1:1 permission mapping without granting `admin` `payments:approve`; optional standalone `approvals:emergency_revoke` route flagged for Phase 4B confirmation).
+  3. **Administrator (`admin`) emergency revocation** — retained on existing **`POST /api/v1/payments/{payment_id}/cancel`** with existing **`payments:cancel`** permission (no 18th permission and no separate emergency-revocation endpoint; preserves the exact 17-permission catalogue and route-permission matrix). Requires authenticated `admin` identity, a **mandatory non-empty reason**, and emits distinguishable audit event **`payment.approval.emergency_revoked`** with **`revocation_kind = 'admin_emergency'`**.
   - **`agent_service` is permanently forbidden (`403 Forbidden`).** `operator` cannot call `/approvals/{approval_id}/revoke` (`403`); an `operator` cancelling an `approved` payment via `POST /api/v1/payments/{payment_id}/cancel` (`payments:cancel`) atomically cancels the payment and voids the unused approval (`revocation_kind = 'payment_cancelled'`).
 - **Mandatory invariants:**
   - Authenticated authorization required; mandatory non-empty `revocation_reason`.
@@ -273,7 +273,7 @@ FinGuard distinguishes **two separate review gates** so Stage 3's existing `pend
 | **Expiry TTL** | `reviewed_at + FINGUARD_BANK_REVIEW_TTL_SECONDS` (`900`s default) | `min(reviewed_at + FINGUARD_BANK_REVIEW_TTL_SECONDS, approval.expires_at)` (`900`s default) |
 | **Cleared outcome** | `Payment`: `pending_review -> gateway_approved` (never substitutes for Approval or Gate B!) | `Payment`: stays `approved`; `ReviewClearance.status = 'cleared'` (prerequisite only — never authorizes execution alone!) |
 | **Rejected outcome** | `Payment`: `pending_review -> rejected`; reservation `active -> released` | `review_clearances.status = 'rejected'`; **`approvals.status = 'revoked'`**; **`Payment`: `approved -> rejected`** (NOT `failed`! `0015` trigger extension); reservation `active -> released` |
-| **SoD rules (`principal_id`)** | `reviewer_type == 'approver'`; **`P != GA`** (and `E != GA`) | `reviewer_type == 'approver'`; **`R != P`**; **`A != R`** (and `E != R`) |
+| **SoD rules (`principal_id`)** | `reviewer_type == 'approver'`; **`P != GA`**, **`GA != A`**, **`GA != R`** (and `E != GA`) | `reviewer_type == 'approver'`; **`P != R`**, **`A != R`**, and **`GA != R`** when Gate A ran (and `E != R`) |
 | **Audit events** | `gateway.payment.review_cleared` (`allowed`) / `gateway.payment.review_rejected` (`denied`) | `payment.review.cleared` (`allowed`) / `payment.review.rejected` (`denied`) + `payment.approval.revoked` (`info`) |
 
 **Absolute non-substitution:** A Gate A clearance **never** substitutes for Gate B clearance or authorizes execution. A Gate B clearance **never** substitutes for human approval (`payments:approve`) or authorizes execution independently.
@@ -287,7 +287,7 @@ The reviewer API read view (`GET /api/v1/payments/{id}/review-package`, requirin
 4. **Source Account context:** `account_number`, `account_type`, `status`, live `balance_minor`, active reserved total, available balance.
 5. **Stage 3 Gateway Decision:** `gateway_decision_audit_id`, `policy_config_version`, `policy_config_hash`, per-rule verdicts (`POL-001`–`POL-007`), `reason_codes`, `reservation_id` & status.
 6. **Signed Approval Summary (Gate B only):** `approval_id`, `approver_type`, `approver_id`, `canonical_version`, `signing_algorithm`, `key_id`, `payload_hash`, server-verified HMAC signature check result (`valid` / `invalid`), `issued_at`, `expires_at`, `status`.
-7. **SoD Eligibility Notice:** Server-computed confirmation whether the requesting reviewer satisfies all independence rules (`P != GA` for Gate A; `R != P` and `A != R` for Gate B).
+7. **SoD Eligibility Notice:** Server-computed confirmation whether the requesting reviewer satisfies all independence rules (`P != GA` for Gate A; `P != R`, `A != R`, and `GA != R` when Gate A ran for Gate B).
 
 **Ten mandatory Gate B independent verifications (before issuing clearance):**
 1. Original payment payload (reconstructed from live locked DB rows).
@@ -298,7 +298,7 @@ The reviewer API read view (`GET /api/v1/payments/{id}/review-package`, requirin
 6. Approval expiry (`evaluated_at < approval.expires_at`).
 7. Approval revocation status (`status == 'active'`, `revoked_at IS NULL`).
 8. Approver identity (`approver_type == 'approver'`, non-empty `approver_id`).
-9. Reviewer independence (`R != P`, `A != R`).
+9. Reviewer independence (`P != R`, `A != R`, and `GA != R` when Gate A ran).
 10. Current payment eligibility (`Payment.status == 'approved'`, source `Account` `active`, active `payment_reservations` row).
 
 Submitting clearance requires echoing the exact `expected_payload_hash` and a non-empty `decision_reason` (preventing blind "rubber-stamp" clicks on stale UI state). Execution (`Tx1`) repeats all required checks against live trusted DB state.
@@ -318,7 +318,7 @@ Submitting clearance requires echoing the exact `expected_payload_hash` and a no
    - *Schema delta note vs. `0005_payment_state_transitions.py`:* Currently `0005` allows `approved -> executed | failed | cancelled` and forbids `approval_id IS NOT NULL` when `status = 'rejected'`. Planned migration `0015_payment_execution_transitions.py` extends `fn_payments_enforce_state_transition()` to permit `approved -> rejected` (retaining `approval_id` and `gateway_decision_audit_id` strictly when `OLD.status = 'approved'`, while keeping `approval_id IS NULL` for rejections from `proposed`, `pending_review`, or `gateway_approved`).
 2. **Expiration:** Gate B clearance expires at `min(reviewed_at + FINGUARD_BANK_REVIEW_TTL_SECONDS, approval.expires_at)` (`900`s default). Execution `Tx1` checks both `evaluated_at < approval.expires_at` and `evaluated_at < review_clearance.expires_at`.
 3. **Invalidation on changes:** Because `bound_payload_hash` commits to the full canonical payment payload (including `beneficiary_bank_coordinates_hash` and `gateway_policy_config_hash`), **any** change to payment terms, invoice, beneficiary coordinates, or approval immediately causes `bound_payload_hash` verification to fail closed. DB immutability triggers additionally prohibit post-insert mutation of payment terms.
-4. **Independence enforcement:** Checked at **three layers**: FastAPI RBAC (`require_permission(Permission.PAYMENTS_REVIEW)`), domain service (`reviewer.principal_id` compared against `payment.proposed_by_id` and `approval.approver_id`), and PostgreSQL trigger on `review_clearances` (`BEFORE INSERT`).
+4. **Independence enforcement:** Checked at **three layers**: FastAPI RBAC (`require_permission(Permission.PAYMENTS_REVIEW)`), domain service (`reviewer.principal_id` compared against `payment.proposed_by_id`, `approval.approver_id`, and any Gate A `reviewer_id`), and PostgreSQL triggers on `approvals` (`P != A`, `GA != A` when Gate A exists) and `review_clearances` (`BEFORE INSERT`: `P != GA`, `P != R`, `A != R`, and `GA != R` when Gate A exists).
 5. **Audit attribution:** Every clearance, rejection, denial (including SoD violations), expiry, invalidation, and consumption appends a hash-chained `AuditEvent` with `payment_id`, `actor_type`, `actor_id`, `correlation_id`, `review_clearance_id`, `approval_id`, `review_phase`, `bound_payload_hash`, and `decision_reason`.
 
 ---
@@ -339,15 +339,13 @@ Submitting clearance requires echoing the exact `expected_payload_hash` and a no
 - **TTL defaults:** `FINGUARD_BANK_APPROVAL_TTL_SECONDS = 900` and `FINGUARD_BANK_REVIEW_TTL_SECONDS = 900` (independently configurable exact positive integers).
 - **Review permission & `U1`:** Dedicated 17th permission `payments:review` granted solely to existing `approver` principal type (no new HTTP principal type; [ADR 0006](adr/0006-principal-authorization.md) amended).
 - **Gate B scope:** Mandatory for **every** `approved` payment — zero exceptions.
-- **Strict SoD:** `P != A`, `A != R`, `E != P`, `E != A`, `E != R` (plus `P != GA`, `E != GA`, `R != P`, `Rev != E/A/R/GA/P`).
-- **Approval revocation:** Issuing `approver`, peer `approver`, and `admin` emergency revocation (mandatory reason + distinguishable `payment.approval.emergency_revoked` audit event).
+- **Strict SoD (all 6 Gate A rules finalized):** `P != GA`, `P != A`, `P != R`, `GA != A`, `GA != R`, `A != R` (requiring 3 distinct `approver` `principal_id`s for Gate A payments, using existing `approver` principal type + `payments:review`), plus `E != P`, `E != A`, `E != R`, `E != GA`, and `Rev != E/A/R/GA/P`.
+- **Approval revocation & admin emergency revocation:** Issuing `approver` or peer `approver` (`POST /api/v1/approvals/{approval_id}/revoke`, `payments:approve`); `admin` emergency revocation **retained on `POST /api/v1/payments/{payment_id}/cancel`** (`payments:cancel`, mandatory non-empty reason, `payment.approval.emergency_revoked`, `revocation_kind = 'admin_emergency'`; no 18th permission and no separate endpoint).
 - **Gate B rejection:** `approved -> rejected` (NOT `approved -> failed`), implemented in planned migration `0015_payment_execution_transitions.py`.
 
 **Remaining Clarifications Before Implementing Specific Phase 4B+ Features:**
-1. **`GA != A` and `GA != R` (3-approver rule for `pending_review` payments):** Confirm whether a Gate A reviewer (`GA`) may later serve as `A` or `R` on the same payment (allowing 2 configured `approver` principals) or must be distinct from both (requiring 3 configured `approver` principals for `pending_review` payments).
-2. **Standalone `admin` emergency-revocation endpoint permission:** Confirm routing `admin` emergency revocation through existing `POST /api/v1/payments/{id}/cancel` (`payments:cancel`) vs. adding an 18th `admin`-only permission for a standalone `POST /api/v1/approvals/{approval_id}/emergency-revoke` endpoint.
-3. **High-value reversal dual-control threshold & workflow:** See [EXECUTION_AND_RECOVERY.md](EXECUTION_AND_RECOVERY.md) §6.2 — no threshold is invented; unconfigured threshold must fail closed before high-value reversal is enabled.
-4. **Future Ed25519 upgrade:** Remains optional future work requiring separate owner approval for the `cryptography` dependency and external key-custody design.
+1. **High-value reversal dual-control threshold & workflow:** See [EXECUTION_AND_RECOVERY.md](EXECUTION_AND_RECOVERY.md) §6.2 — no threshold is invented; unconfigured threshold must fail closed before high-value reversal is enabled.
+2. **Future Ed25519 upgrade:** Remains optional future work requiring separate owner approval for the `cryptography` dependency and external key-custody design.
 
 ---
 
