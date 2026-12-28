@@ -1,4 +1,4 @@
-"""Pydantic schemas for Stage 4C approvals and Gate A exception reviews."""
+"""Pydantic schemas for Stage 4C/4D approvals, Gate A exception reviews, and Gate B reviews."""
 
 from datetime import date, datetime
 from typing import Literal
@@ -50,10 +50,11 @@ class ApprovalRevokeRequest(StrictInputModel):
 
 
 class PaymentReviewRequest(StrictInputModel):
-    """Input schema for submitting a Gate A exception review decision.
+    """Input schema for submitting a Gate A or Gate B independent review decision.
 
-    Reviewer identity (``reviewer_id``, ``reviewer_type``) and ``review_phase``
-    are strictly derived server-side and forbidden on caller input.
+    Reviewer identity (``reviewer_id``, ``reviewer_type``), ``review_phase``,
+    timestamps, expiry, and trusted payment/approval fields are strictly derived
+    server-side and forbidden on caller input.
     """
 
     decision: Literal["cleared", "rejected"]
@@ -152,6 +153,20 @@ class GateAReviewResponse(ReadModel):
     reservation_released: bool
 
 
+class GateBReviewResponse(ReadModel):
+    """Response returned after persisting a Gate B pre-execution review decision."""
+
+    payment_id: uuid.UUID
+    payment_reference: str
+    payment_status: PaymentStatus
+    review_clearance: ReviewClearanceRead
+    approval_id: uuid.UUID
+    approval_status: ApprovalStatus
+    approval_revoked: bool
+    reservation_released: bool
+    expired_review_clearance_ids: tuple[uuid.UUID, ...] = ()
+
+
 class ReviewPackagePaymentSummary(ReadModel):
     """Payment proposal fields displayed in the Gate A review package."""
 
@@ -231,7 +246,7 @@ class ReviewPackageSodSummary(ReadModel):
 
 
 class ReviewPackageRead(ReadModel):
-    """Read-only Gate A exception review evidence package (APPROVAL_MODEL.md §6.2)."""
+    """Read-only Gate A or Gate B review evidence package (APPROVAL_MODEL.md §6.2)."""
 
     review_phase: ReviewPhase
     bound_payload_hash: Sha256HexStr
@@ -241,3 +256,6 @@ class ReviewPackageRead(ReadModel):
     source_account: ReviewPackageAccountSummary
     gateway_decision: ReviewPackageGatewaySummary
     sod_eligibility: ReviewPackageSodSummary
+    approval: ApprovalRead | None = None
+    gate_a_clearance: ReviewClearanceRead | None = None
+    active_review_clearance: ReviewClearanceRead | None = None

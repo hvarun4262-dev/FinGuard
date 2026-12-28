@@ -11,6 +11,7 @@ from app.schemas.approval import (
     ApprovalRevokeRequest,
     ApprovalRevokeResponse,
     GateAReviewResponse,
+    GateBReviewResponse,
     PaymentApprovalResponse,
     PaymentApproveRequest,
     PaymentRejectRequest,
@@ -38,6 +39,11 @@ from app.schemas.beneficiary import (
     BeneficiaryUpdate,
 )
 from app.schemas.common import ActorContext, PaginationFilter
+from app.schemas.execution import (
+    PaymentExecuteRequest,
+    PaymentExecuteResponse,
+    PaymentExecutionRead,
+)
 from app.schemas.invoice import (
     InvoiceCreate,
     InvoiceFilter,
@@ -88,6 +94,7 @@ __all__ = [
     "BeneficiarySummaryRead",
     "BeneficiaryUpdate",
     "GateAReviewResponse",
+    "GateBReviewResponse",
     "InternalTransactionCreate",
     "InvoiceCreate",
     "InvoiceFilter",
@@ -100,6 +107,9 @@ __all__ = [
     "PaymentApprovalResponse",
     "PaymentApproveRequest",
     "PaymentCancel",
+    "PaymentExecuteRequest",
+    "PaymentExecuteResponse",
+    "PaymentExecutionRead",
     "PaymentFilter",
     "PaymentPropose",
     "PaymentRead",
