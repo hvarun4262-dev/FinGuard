@@ -61,3 +61,27 @@ class RateLimitExceededError(FinGuardDomainError):
 
 class ProposalRateLimitUnavailableError(FinGuardDomainError):
     """Raised fail-closed when proposal-attempt limiting is unconfigured or unavailable."""
+
+
+class ApprovalCryptoError(FinGuardDomainError):
+    """Base error for approval canonicalization, keyring, signing, or verification failures."""
+
+
+class ApprovalKeyUnavailableError(ApprovalCryptoError):
+    """Raised fail-closed when signing keyring configuration or key_id is unavailable/untrusted."""
+
+
+class ApprovalSignatureError(ApprovalCryptoError):
+    """Raised when an approval canonical version, algorithm, hash, or signature fails verification."""
+
+
+class ApprovalExpiredError(ApprovalCryptoError):
+    """Raised when an approval or review clearance is expired at evaluation time."""
+
+
+class SeparationOfDutiesError(AuthorizationRequiredError):
+    """Raised when an actor violates Stage 4 Separation of Duties identity rules."""
+
+    def __init__(self, message: str, *, rule_code: str) -> None:
+        super().__init__(message)
+        self.rule_code = rule_code

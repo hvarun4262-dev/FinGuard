@@ -6,7 +6,8 @@ and ``docs/adr/0006-principal-authorization.md``:
 - ``PrincipalType``: the five HTTP principal categories (``agent_service``,
   ``operator``, ``approver``, ``admin``, ``evaluator_readonly``) plus the
   strictly non-HTTP internal audit actor ``system``.
-- ``Permission``: the 16 explicit route/capability permission strings.
+- ``Permission``: the 17 explicit route/capability permission strings
+  (16 Stage 2/3 permissions plus ``payments:review`` per ADR 0006 Amendment).
 - ``PRINCIPAL_TYPE_PERMISSIONS``: immutable mapping from each HTTP
   ``PrincipalType`` to its approved ``frozenset[Permission]``.
 - ``Principal``: immutable runtime identity object whose ``permissions`` are
@@ -56,7 +57,7 @@ class ForbiddenHttpPrincipalTypeError(AuthorizationTypeError):
 
 
 class UnknownPermissionError(AuthorizationTypeError):
-    """Raised when a permission string is not in the approved 16-item catalogue."""
+    """Raised when a permission string is not in the approved 17-item catalogue."""
 
 
 class AuthenticationConfigError(AuthorizationTypeError):
@@ -124,6 +125,7 @@ class Permission(str, Enum):
     PAYMENTS_PROPOSE = "payments:propose"
     PAYMENTS_CANCEL = "payments:cancel"
     PAYMENTS_APPROVE = "payments:approve"
+    PAYMENTS_REVIEW = "payments:review"
     PAYMENTS_EXECUTE = "payments:execute"
     PAYMENTS_REVERSE = "payments:reverse"
     TRANSACTIONS_READ = "transactions:read"
@@ -166,6 +168,7 @@ PRINCIPAL_TYPE_PERMISSIONS: Mapping[PrincipalType, frozenset[Permission]] = (
                     Permission.INVOICES_READ,
                     Permission.PAYMENTS_READ,
                     Permission.PAYMENTS_APPROVE,
+                    Permission.PAYMENTS_REVIEW,
                     Permission.TRANSACTIONS_READ,
                     Permission.LEDGER_READ,
                     Permission.AUDIT_READ,

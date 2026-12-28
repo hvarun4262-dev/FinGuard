@@ -22,11 +22,14 @@ _MIGRATION_METADATA_TABLE = "alembic_version"
 APPROVED_DOMAIN_INSERT_TABLES: frozenset[str] = frozenset(
     {
         "accounts",
+        "approvals",
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_executions",
         "payment_reservations",
         "proposal_attempt_windows",
+        "review_clearances",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -61,6 +64,37 @@ APPROVED_MUTABLE_UPDATE_COLUMNS: Mapping[str, frozenset[str]] = MappingProxyType
                 "previous_count",
                 "last_rate_limit_audit_at",
                 "updated_at",
+            }
+        ),
+        "approvals": frozenset(
+            {
+                "status",
+                "consumed_at",
+                "revoked_at",
+                "revocation_reason",
+                "updated_at",
+            }
+        ),
+        "review_clearances": frozenset(
+            {
+                "status",
+                "invalidated_at",
+                "invalidation_reason",
+                "consumed_at",
+                "updated_at",
+            }
+        ),
+        "payment_executions": frozenset(
+            {
+                "status",
+                "transaction_id",
+                "failure_code",
+                "failure_reason",
+                "updated_at",
+                "completed_at",
+                "reconciled_at",
+                "reconciled_by",
+                "audit_event_id",
             }
         ),
     }

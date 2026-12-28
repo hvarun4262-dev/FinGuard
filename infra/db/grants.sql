@@ -74,6 +74,18 @@ BEGIN
         EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.proposal_attempt_windows FROM finguard_bank_runtime';
         EXECUTE 'GRANT UPDATE (window_started_at, current_count, previous_count, last_rate_limit_audit_at, updated_at) ON TABLE public.proposal_attempt_windows TO finguard_bank_runtime';
     END IF;
+    IF to_regclass('public.approvals') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.approvals FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, consumed_at, revoked_at, revocation_reason, updated_at) ON TABLE public.approvals TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.review_clearances') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.review_clearances FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, invalidated_at, invalidation_reason, consumed_at, updated_at) ON TABLE public.review_clearances TO finguard_bank_runtime';
+    END IF;
+    IF to_regclass('public.payment_executions') IS NOT NULL THEN
+        EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.payment_executions FROM finguard_bank_runtime';
+        EXECUTE 'GRANT UPDATE (status, transaction_id, failure_code, failure_reason, updated_at, completed_at, reconciled_at, reconciled_by, audit_event_id) ON TABLE public.payment_executions TO finguard_bank_runtime';
+    END IF;
     IF to_regclass('public.ledger_entries') IS NOT NULL THEN
         EXECUTE 'REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries FROM finguard_bank_runtime';
     END IF;
