@@ -79,11 +79,22 @@ EXPECTED_STAGE4E_ROUTES: set[tuple[str, str]] = {
     ("POST", "/api/v1/payments/{payment_id}/execute"),
 }
 
+EXPECTED_STAGE4F_PHASE2_ROUTES: set[tuple[str, str]] = {
+    ("POST", "/api/v1/payments/{payment_id}/reconcile"),
+}
+
+EXPECTED_STAGE4F_PHASE3_ROUTES: set[tuple[str, str]] = {
+    ("POST", "/api/v1/payments/{payment_id}/reverse"),
+    ("POST", "/api/v1/transactions/{transaction_id}/reverse"),
+}
+
 EXPECTED_STAGE4C_ROUTES: set[tuple[str, str]] = (
     set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys())
     - EXPECTED_STAGE2_ROUTES
     - EXPECTED_STAGE3_ROUTES
     - EXPECTED_STAGE4E_ROUTES
+    - EXPECTED_STAGE4F_PHASE2_ROUTES
+    - EXPECTED_STAGE4F_PHASE3_ROUTES
 )
 
 EXPECTED_EXPOSED_PROTECTED_ROUTES: set[tuple[str, str]] = (
@@ -91,6 +102,8 @@ EXPECTED_EXPOSED_PROTECTED_ROUTES: set[tuple[str, str]] = (
     | EXPECTED_STAGE3_ROUTES
     | EXPECTED_STAGE4C_ROUTES
     | EXPECTED_STAGE4E_ROUTES
+    | EXPECTED_STAGE4F_PHASE2_ROUTES
+    | EXPECTED_STAGE4F_PHASE3_ROUTES
 )
 
 
@@ -432,20 +445,18 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
     assert len(EXPECTED_STAGE3_ROUTES) == 1
     assert len(EXPECTED_STAGE4C_ROUTES) == 6
     assert len(EXPECTED_STAGE4E_ROUTES) == 1
+    assert len(EXPECTED_STAGE4F_PHASE2_ROUTES) == 1
+    assert len(EXPECTED_STAGE4F_PHASE3_ROUTES) == 2
     assert ("GET", "/health") in schema_routes
     assert schema_routes - {("GET", "/health")} == EXPECTED_EXPOSED_PROTECTED_ROUTES
 
-    # Verify /health separately and ensure deferred Stage 4F routes remain unexposed.
-    sample_id = str(uuid.uuid4())
+    # Verify /health separately and ensure deferred internal-transfer route remains unexposed.
     with TestClient(application) as client:
         health_res = client.get("/health")
         assert health_res.status_code == 200
         assert health_res.json()["status"] == "ok"
         for method, path in (
-            ("POST", f"/api/v1/payments/{sample_id}/reconcile"),
-            ("POST", f"/api/v1/payments/{sample_id}/reverse"),
             ("POST", "/api/v1/transactions/internal-transfers"),
-            ("POST", f"/api/v1/transactions/{sample_id}/reverse"),
         ):
             assert path not in paths
             res = client.request(method, path, headers=_auth_header("admin"))

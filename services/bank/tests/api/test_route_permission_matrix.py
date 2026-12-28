@@ -67,8 +67,11 @@ ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("GET", "/api/v1/payments/{payment_id}/review-package"): Permission.PAYMENTS_REVIEW,
     ("POST", "/api/v1/payments/{payment_id}/review"): Permission.PAYMENTS_REVIEW,
     ("POST", "/api/v1/payments/{payment_id}/execute"): Permission.PAYMENTS_EXECUTE,
+    ("POST", "/api/v1/payments/{payment_id}/reconcile"): Permission.PAYMENTS_EXECUTE,
+    ("POST", "/api/v1/payments/{payment_id}/reverse"): Permission.PAYMENTS_REVERSE,
     ("GET", "/api/v1/transactions"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/transactions/{transaction_id}"): Permission.TRANSACTIONS_READ,
+    ("POST", "/api/v1/transactions/{transaction_id}/reverse"): Permission.PAYMENTS_REVERSE,
     ("GET", "/api/v1/ledger-entries"): Permission.LEDGER_READ,
     ("GET", "/api/v1/audit-events"): Permission.AUDIT_READ,
     ("GET", "/api/v1/audit-events/verify"): Permission.AUDIT_READ,
@@ -119,8 +122,17 @@ _EXPECTED_ALLOWED_PRINCIPALS: dict[tuple[str, str], frozenset[PrincipalType]] = 
     ("POST", "/api/v1/payments/{payment_id}/execute"): frozenset(
         {PrincipalType.OPERATOR, PrincipalType.ADMIN}
     ),
+    ("POST", "/api/v1/payments/{payment_id}/reconcile"): frozenset(
+        {PrincipalType.OPERATOR, PrincipalType.ADMIN}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/reverse"): frozenset(
+        {PrincipalType.ADMIN}
+    ),
     ("GET", "/api/v1/transactions"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("GET", "/api/v1/transactions/{transaction_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
+    ("POST", "/api/v1/transactions/{transaction_id}/reverse"): frozenset(
+        {PrincipalType.ADMIN}
+    ),
     ("GET", "/api/v1/ledger-entries"): frozenset(
         {
             PrincipalType.OPERATOR,
@@ -391,6 +403,18 @@ def _concrete_path_and_payload(method: str, path: str) -> tuple[str, dict[str, A
     if method == "POST" and path == "/api/v1/payments/{payment_id}/execute":
         return concrete_path, {
             "execution_idempotency_key": f"exec-mat-{uuid.uuid4().hex[:10]}",
+        }
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/reconcile":
+        return concrete_path, {}
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/reverse":
+        return concrete_path, {
+            "idempotency_key": f"rev-pay-mat-{uuid.uuid4().hex[:10]}",
+            "reversal_reason": "Matrix payment reversal check",
+        }
+    if method == "POST" and path == "/api/v1/transactions/{transaction_id}/reverse":
+        return concrete_path, {
+            "idempotency_key": f"rev-tx-mat-{uuid.uuid4().hex[:10]}",
+            "reversal_reason": "Matrix transaction reversal check",
         }
     if method == "POST" and path == "/api/v1/approvals/{approval_id}/revoke":
         return concrete_path, {"revocation_reason": "Matrix revocation check"}
