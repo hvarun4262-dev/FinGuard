@@ -2,17 +2,21 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
     build_actor_context,
     build_filter_model,
+    get_approval_keyring,
+    get_approval_ttl_seconds,
     get_correlation_id,
     get_policy_configuration,
     get_policy_configuration_status,
     get_proposal_rate_limit_config,
+    get_review_ttl_seconds,
 )
+from app.approvals import ApprovalKeyring
 from app.auth import (
     Permission,
     Principal,
@@ -22,12 +26,21 @@ from app.auth import (
 from app.db import get_db
 from app.models.enums import PaymentStatus
 from app.policy.configuration import PolicyConfiguration
+from app.schemas.approval import (
+    GateAReviewResponse,
+    PaymentApprovalResponse,
+    PaymentApproveRequest,
+    PaymentRejectRequest,
+    PaymentReviewRequest,
+    ReviewPackageRead,
+)
 from app.schemas.payment import (
     PaymentCancel,
     PaymentFilter,
     PaymentPropose,
     PaymentRead,
 )
+from app.services.approval_service import ApprovalService
 from app.services.payment_service import PaymentService
 from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
@@ -131,6 +144,97 @@ def cancel_payment(
     principal: Principal = Depends(get_current_principal),
     correlation_id: str | None = Depends(get_correlation_id),
 ) -> PaymentRead:
-    """Cancel an unexecuted payment (proposed, pending_review, or gateway_approved -> cancelled)."""
+    """Cancel an unexecuted payment (proposed, pending_review, gateway_approved, or approved -> cancelled)."""
     actor = build_actor_context(principal, correlation_id=correlation_id)
     return PaymentService.cancel_payment(session, payment_id, data, actor)  # type: ignore[return-value]
+
+
+@router.post(
+    "/{payment_id}/approve",
+    response_model=PaymentApprovalResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_APPROVE))],
+)
+def approve_payment(
+    payment_id: uuid.UUID,
+    data: PaymentApproveRequest | None = Body(default=None),
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    approval_keyring: ApprovalKeyring | None = Depends(get_approval_keyring),
+    approval_ttl_seconds: int = Depends(get_approval_ttl_seconds),
+    policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> PaymentApprovalResponse:
+    """Issue a server-signed HMAC-SHA256 approval for a ``gateway_approved`` payment."""
+    request_data = data if data is not None else PaymentApproveRequest()
+    return ApprovalService.approve_payment(
+        session,
+        payment_id,
+        request_data,
+        principal,
+        approval_keyring=approval_keyring,
+        approval_ttl_seconds=approval_ttl_seconds,
+        policy_config=policy_config,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/{payment_id}/reject",
+    response_model=PaymentRead,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_APPROVE))],
+)
+def reject_payment(
+    payment_id: uuid.UUID,
+    data: PaymentRejectRequest,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> PaymentRead:
+    """Reject a ``gateway_approved`` payment and release its active reservation."""
+    return ApprovalService.reject_payment(  # type: ignore[return-value]
+        session,
+        payment_id,
+        data,
+        principal,
+        correlation_id=correlation_id,
+    )
+
+
+@router.get(
+    "/{payment_id}/review-package",
+    response_model=ReviewPackageRead,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_REVIEW))],
+)
+def get_review_package(
+    payment_id: uuid.UUID,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+) -> ReviewPackageRead:
+    """Retrieve the masked Gate A exception review evidence package for a ``pending_review`` payment."""
+    return ApprovalService.get_gate_a_review_package(session, payment_id, principal)
+
+
+@router.post(
+    "/{payment_id}/review",
+    response_model=GateAReviewResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_REVIEW))],
+)
+def submit_review(
+    payment_id: uuid.UUID,
+    data: PaymentReviewRequest,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    review_ttl_seconds: int = Depends(get_review_ttl_seconds),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> GateAReviewResponse:
+    """Submit a Gate A exception review decision (``pending_review -> gateway_approved | rejected``)."""
+    return ApprovalService.submit_gate_a_review(
+        session,
+        payment_id,
+        data,
+        principal,
+        review_ttl_seconds=review_ttl_seconds,
+        correlation_id=correlation_id,
+    )

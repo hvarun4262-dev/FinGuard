@@ -6,6 +6,11 @@ from fastapi import Header, Request
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ValidationError
 
+from app.approvals import (
+    DEFAULT_APPROVAL_TTL_SECONDS,
+    DEFAULT_REVIEW_TTL_SECONDS,
+    ApprovalKeyring,
+)
 from app.auth import Principal
 from app.policy.configuration import PolicyConfiguration
 from app.schemas.common import ActorContext
@@ -65,6 +70,32 @@ def get_proposal_rate_limit_config(
     if isinstance(cfg, ProposalRateLimitConfig):
         return cfg
     return None
+
+
+def get_approval_keyring(request: Request) -> ApprovalKeyring | None:
+    """Retrieve server-loaded ApprovalKeyring from application state (never from request)."""
+    keyring = getattr(request.app.state, "approval_keyring", None)
+    if isinstance(keyring, ApprovalKeyring):
+        return keyring
+    return None
+
+
+def get_approval_ttl_seconds(request: Request) -> int:
+    """Retrieve server-configured approval TTL in seconds from application settings."""
+    settings = getattr(request.app.state, "settings", None)
+    ttl = getattr(settings, "approval_ttl_seconds", None)
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0:
+        return ttl
+    return DEFAULT_APPROVAL_TTL_SECONDS
+
+
+def get_review_ttl_seconds(request: Request) -> int:
+    """Retrieve server-configured review TTL in seconds from application settings."""
+    settings = getattr(request.app.state, "settings", None)
+    ttl = getattr(settings, "review_ttl_seconds", None)
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0:
+        return ttl
+    return DEFAULT_REVIEW_TTL_SECONDS
 
 
 def build_filter_model(

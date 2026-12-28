@@ -4,6 +4,9 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
 from app.exceptions import (
+    ApprovalExpiredError,
+    ApprovalKeyUnavailableError,
+    ApprovalSignatureError,
     AuditIntegrityError,
     AuthorizationRequiredError,
     ConflictError,
@@ -38,6 +41,8 @@ def _status_code_for_domain_error(exc: FinGuardDomainError) -> int:
             ConflictError,
             LedgerIntegrityError,
             AuditIntegrityError,
+            ApprovalSignatureError,
+            ApprovalExpiredError,
         ),
     ):
         return status.HTTP_409_CONFLICT
@@ -45,7 +50,7 @@ def _status_code_for_domain_error(exc: FinGuardDomainError) -> int:
         return status.HTTP_422_UNPROCESSABLE_ENTITY
     if isinstance(exc, RateLimitExceededError):
         return status.HTTP_429_TOO_MANY_REQUESTS
-    if isinstance(exc, ProposalRateLimitUnavailableError):
+    if isinstance(exc, (ProposalRateLimitUnavailableError, ApprovalKeyUnavailableError)):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     if isinstance(exc, PersistenceError):
         return status.HTTP_500_INTERNAL_SERVER_ERROR
