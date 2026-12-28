@@ -67,6 +67,7 @@ from app.exceptions import (
     LedgerIntegrityError,
     NotFoundError,
     PersistenceError,
+    PolicyConfigurationUnavailableError,
     SeparationOfDutiesError,
     ValidationDomainError,
 )
@@ -742,9 +743,14 @@ class ExecutionService:
         payment = graph.payment
         approval = graph.approval
 
-        if policy_config_status == "invalid":
-            raise ConflictError(
-                "Policy configuration is invalid; payment execution fails closed."
+        if (
+            policy_config_status != "configured"
+            or not isinstance(policy_config, PolicyConfiguration)
+            or not policy_config.is_complete
+        ):
+            raise PolicyConfigurationUnavailableError(
+                f"Policy configuration is unavailable ({policy_config_status!r}); "
+                "payment execution fails closed."
             )
 
         if payment.status != PaymentStatus.APPROVED.value:
@@ -875,46 +881,76 @@ class ExecutionService:
                 "Another active or executed payment already exists for this invoice."
             )
 
+        # Stage 4 H1 (Finding 2): Material execution-policy change protection.
+        # Compare execution-relevant policy fields (never unrelated proposal-only
+        # heuristics or config_version label) against the Gateway decision audit.
+        # Historical pre-H1 audit rows lacking execution_policy_hash fall back to
+        # comparing the full policy_config_hash fail-closed.
+        gateway_details = (
+            gateway_audit.details if isinstance(gateway_audit.details, dict) else {}
+        )
+        stored_exec_policy_hash = gateway_details.get("execution_policy_hash")
+        if stored_exec_policy_hash is not None:
+            current_exec_policy_hash = policy_config.compute_execution_policy_hash()
+            if not _sha256_equal(stored_exec_policy_hash, current_exec_policy_hash):
+                raise ConflictError(
+                    "Execution-relevant policy configuration changed since gateway approval; "
+                    "a fresh payment proposal and approval are required."
+                )
+        else:
+            stored_full_policy_hash = gateway_details.get("policy_config_hash")
+            if not _sha256_equal(stored_full_policy_hash, policy_config.compute_hash()):
+                raise ConflictError(
+                    "Policy configuration changed since gateway approval; "
+                    "a fresh payment proposal and approval are required."
+                )
+
         # Policy limit rechecks excluding self's own active reservation (no double-counting!).
-        if isinstance(policy_config, PolicyConfiguration):
-            if (
-                policy_config.min_account_balance_minor is not None
-                and graph.source_account.account_type == AccountType.OPERATING.value
-            ):
-                active_reserved = ReservationService.get_active_reserved_minor(
-                    session, graph.source_account.id
+        if (
+            policy_config.single_payment_limit_minor is not None
+            and payment.amount_minor > policy_config.single_payment_limit_minor
+        ):
+            raise ConflictError(
+                "Payment exceeds configured single-payment limit at execution time."
+            )
+        if (
+            policy_config.min_account_balance_minor is not None
+            and graph.source_account.account_type == AccountType.OPERATING.value
+        ):
+            active_reserved = ReservationService.get_active_reserved_minor(
+                session, graph.source_account.id
+            )
+            other_reserved = active_reserved - payment.amount_minor
+            if other_reserved < 0:
+                raise ConflictError(
+                    "Account reservation total is inconsistent with this payment's active hold."
                 )
-                other_reserved = active_reserved - payment.amount_minor
-                if other_reserved < 0:
-                    raise ConflictError(
-                        "Account reservation total is inconsistent with this payment's active hold."
-                    )
-                if (
-                    graph.source_account.balance_minor
-                    - other_reserved
-                    - payment.amount_minor
-                ) < policy_config.min_account_balance_minor:
-                    raise ConflictError(
-                        "Source account balance net of reservations would fall below minimum reserve."
-                    )
             if (
-                policy_config.period_spend_limit_minor is not None
-                and policy_config.spend_window_seconds is not None
-            ):
-                usage_summary = ReservationService.get_account_usage_summary(
-                    session,
-                    graph.source_account.id,
-                    window_start=evaluated_at
-                    - timedelta(seconds=policy_config.spend_window_seconds),
-                    window_end=evaluated_at,
+                graph.source_account.balance_minor
+                - other_reserved
+                - payment.amount_minor
+            ) < policy_config.min_account_balance_minor:
+                raise ConflictError(
+                    "Source account balance net of reservations would fall below minimum reserve."
                 )
-                other_usage = usage_summary.total_usage_minor - payment.amount_minor
-                if other_usage < 0:
-                    other_usage = 0
-                if (other_usage + payment.amount_minor) > policy_config.period_spend_limit_minor:
-                    raise ConflictError(
-                        "Payment exceeds configured period spend limit at execution time."
-                    )
+        if (
+            policy_config.period_spend_limit_minor is not None
+            and policy_config.spend_window_seconds is not None
+        ):
+            usage_summary = ReservationService.get_account_usage_summary(
+                session,
+                graph.source_account.id,
+                window_start=evaluated_at
+                - timedelta(seconds=policy_config.spend_window_seconds),
+                window_end=evaluated_at,
+            )
+            other_usage = usage_summary.total_usage_minor - payment.amount_minor
+            if other_usage < 0:
+                other_usage = 0
+            if (other_usage + payment.amount_minor) > policy_config.period_spend_limit_minor:
+                raise ConflictError(
+                    "Payment exceeds configured period spend limit at execution time."
+                )
 
         fingerprint = compute_execution_fingerprint(
             payment_id=payment.id,
@@ -960,8 +996,12 @@ class ExecutionService:
                 "approval_id": approval_id,
                 "review_clearance_id": review_clearance_id,
             }
-        elif isinstance(exc, ApprovalKeyUnavailableError):
-            event_type = "payment.approval.key_untrusted"
+        elif isinstance(exc, (ApprovalKeyUnavailableError, PolicyConfigurationUnavailableError)):
+            event_type = (
+                "payment.approval.key_untrusted"
+                if isinstance(exc, ApprovalKeyUnavailableError)
+                else "payment.execution.denied"
+            )
             outcome = AuditOutcome.ERROR
             details = {
                 "operation": "execute_payment",
@@ -1301,6 +1341,36 @@ class ExecutionService:
                     "Payment execution previously failed terminally; a new payment proposal is required."
                 )
             # For in_progress or uncertain, fall through to canonical lock and reconcile first (ADR 0013).
+        else:
+            # Stage 4 H1 (Finding 4): Reject collisions against existing ledger
+            # transactions BEFORE creating a PaymentExecution intent or touching
+            # payment, approval, Gate B review, or reservation lifecycle state.
+            colliding_tx_id = session.scalar(
+                select(Transaction.id).where(
+                    Transaction.idempotency_key == data.execution_idempotency_key
+                )
+            )
+            if colliding_tx_id is not None:
+                _record_separate_audit_event(
+                    session,
+                    AuditEventCreate(
+                        event_type="payment.execution.idempotency_conflict",
+                        outcome=AuditOutcome.DENIED,
+                        actor_type=executor.principal_type.value,
+                        actor_id=executor.principal_id,
+                        correlation_id=resolved_corr,
+                        account_id=payment_snapshot.source_account_id,
+                        payment_id=payment_id,
+                        details={
+                            "operation": "execute_payment",
+                            "execution_idempotency_key": data.execution_idempotency_key,
+                            "reason_code": "IDEMPOTENCY_KEY_COLLIDES_WITH_EXISTING_TRANSACTION",
+                        },
+                    ),
+                )
+                raise IdempotencyConflictError(
+                    "execution_idempotency_key has already been used by an existing transaction."
+                )
 
         # Hold a non-blocking PostgreSQL session advisory lock across Tx0 -> Tx1
         # so concurrent /execute or /reconcile requests cannot misclassify a live
@@ -1430,6 +1500,37 @@ class ExecutionService:
             if latest_key_row.status == PaymentExecutionStatus.FAILED_TERMINAL.value:
                 raise ConflictError(
                     "Payment execution previously failed terminally; a new payment proposal is required."
+                )
+
+        # Stage 4 H1 (Finding 4): Non-locking check against immutable
+        # transactions.idempotency_key before Tx0 intent insertion (preserves
+        # canonical lock order and protects valid approvals/reservations).
+        if not same_key_rows or same_key_rows[-1].status == PaymentExecutionStatus.FAILED_RETRYABLE.value:
+            colliding_tx_id = session.scalar(
+                select(Transaction.id).where(
+                    Transaction.idempotency_key == data.execution_idempotency_key
+                )
+            )
+            if colliding_tx_id is not None:
+                _record_separate_audit_event(
+                    session,
+                    AuditEventCreate(
+                        event_type="payment.execution.idempotency_conflict",
+                        outcome=AuditOutcome.DENIED,
+                        actor_type=executor.principal_type.value,
+                        actor_id=executor.principal_id,
+                        correlation_id=resolved_corr,
+                        account_id=graph.payment.source_account_id,
+                        payment_id=graph.payment.id,
+                        details={
+                            "operation": "execute_payment",
+                            "execution_idempotency_key": data.execution_idempotency_key,
+                            "reason_code": "IDEMPOTENCY_KEY_COLLIDES_WITH_EXISTING_TRANSACTION",
+                        },
+                    ),
+                )
+                raise IdempotencyConflictError(
+                    "execution_idempotency_key has already been used by an existing transaction."
                 )
 
         # Check conflicting executions on the same payment with a DIFFERENT idempotency key.
@@ -1801,6 +1902,28 @@ class ExecutionService:
                     return reconciled
                 raise mapped from None
 
+            if isinstance(mapped, ConflictError):
+                colliding_tx = session.scalar(
+                    select(Transaction).where(
+                        Transaction.idempotency_key == data.execution_idempotency_key
+                    )
+                )
+                if colliding_tx is not None and colliding_tx.current_attempt_id != exec_id:
+                    cls._record_tx2_outcome(
+                        session,
+                        payment_id=payment_id,
+                        execution_id=exec_id,
+                        clearing_account_number=clearing_account_number,
+                        executor=executor,
+                        correlation_id=resolved_corr,
+                        classification="failed_retryable",
+                        failure_code="IDEMPOTENCY_KEY_COLLISION",
+                        failure_reason="execution_idempotency_key collided with an existing transaction.",
+                    )
+                    raise IdempotencyConflictError(
+                        "execution_idempotency_key has already been used by an existing transaction."
+                    ) from None
+
             cls._record_tx2_outcome(
                 session,
                 payment_id=payment_id,
@@ -1813,7 +1936,11 @@ class ExecutionService:
                 failure_reason=str(mapped),
             )
             raise mapped from None
-        except ApprovalKeyUnavailableError as exc:
+        except (
+            ApprovalKeyUnavailableError,
+            PolicyConfigurationUnavailableError,
+            IdempotencyConflictError,
+        ) as exc:
             session.rollback()
             cls._record_tx2_outcome(
                 session,
@@ -2484,6 +2611,13 @@ class ExecutionService:
                     reason_code="APPROVAL_KEY_UNAVAILABLE",
                     message="Non-posting observed, but signing key is unavailable to verify approval integrity.",
                     failure_code="APPROVAL_KEY_UNAVAILABLE",
+                )
+            except PolicyConfigurationUnavailableError:
+                return _ReconciliationClassification(
+                    outcome=PaymentExecutionStatus.UNCERTAIN,
+                    reason_code="POLICY_CONFIG_UNAVAILABLE",
+                    message="Non-posting observed, but policy configuration is unavailable to verify execution eligibility.",
+                    failure_code="POLICY_CONFIG_UNAVAILABLE",
                 )
             except ApprovalExpiredError as exc:
                 return _ReconciliationClassification(

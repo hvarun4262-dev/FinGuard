@@ -458,6 +458,11 @@ class PaymentService:
                 actor_id=_GATEWAY_ACTOR_ID,
                 correlation_id=resolved_correlation_id,
             )
+            gateway_audit_details = dict(decision.to_audit_details())
+            if isinstance(inputs.policy_config, PolicyConfiguration):
+                gateway_audit_details["execution_policy_hash"] = (
+                    inputs.policy_config.compute_execution_policy_hash()
+                )
             gateway_audit = AuditService.append_event(
                 session,
                 AuditEventCreate(
@@ -468,7 +473,7 @@ class PaymentService:
                     correlation_id=gateway_actor.correlation_id,
                     account_id=payment.source_account_id,
                     payment_id=payment.id,
-                    details=decision.to_audit_details(),
+                    details=gateway_audit_details,
                 ),
             )
 

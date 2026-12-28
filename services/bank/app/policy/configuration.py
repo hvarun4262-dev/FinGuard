@@ -201,6 +201,70 @@ class PolicyConfiguration(StrictInputModel):
         """Return the canonical SHA-256 hex digest of this validated configuration."""
         return compute_policy_configuration_hash(self)
 
+    def execution_policy_payload(self) -> dict[str, Any]:
+        """Return canonical mapping of execution-relevant policy fields only."""
+        return canonicalize_execution_policy(self)
+
+    def compute_execution_policy_hash(self) -> str:
+        """Return canonical SHA-256 hex digest of execution-relevant policy fields."""
+        return compute_execution_policy_hash(self)
+
+
+# Policy fields that govern execution-time payout eligibility and hard limits.
+# Proposal-only metadata/heuristics (config_version, overdue_invoice_verdict,
+# single_payment_review_*, velocity_*, cross_invoice_duplicate_*) are excluded
+# so changing them never invalidates already-approved payments (Stage 4 H1).
+EXECUTION_RELEVANT_POLICY_FIELDS: tuple[str, ...] = (
+    "beneficiary_cooling_off_seconds",
+    "cooling_off_violation_verdict",
+    "currency",
+    "min_account_balance_minor",
+    "period_spend_limit_minor",
+    "single_payment_limit_minor",
+    "spend_window_seconds",
+)
+
+
+def canonicalize_execution_policy(config: PolicyConfiguration) -> dict[str, Any]:
+    """Serialize only execution-relevant PolicyConfiguration fields deterministically."""
+    if not isinstance(config, PolicyConfiguration):
+        raise PolicyConfigurationError(
+            "Canonical execution-policy hashing requires a validated PolicyConfiguration instance."
+        )
+    raw_fields: dict[str, Any] = {
+        field_name: getattr(config, field_name)
+        for field_name in EXECUTION_RELEVANT_POLICY_FIELDS
+    }
+    try:
+        normalized = normalize_json_value(raw_fields)
+    except ValueError as exc:
+        raise PolicyConfigurationError(
+            "Execution-relevant policy configuration contains unsupported values."
+        ) from exc
+    if not isinstance(normalized, dict):
+        raise PolicyConfigurationError(
+            "Canonical execution-policy payload must be a dictionary."
+        )
+    return normalized
+
+
+def compute_execution_policy_hash(config: PolicyConfiguration) -> str:
+    """Compute a deterministic SHA-256 digest over execution-relevant policy fields."""
+    payload = canonicalize_execution_policy(config)
+    try:
+        canonical_bytes = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise PolicyConfigurationError(
+            "Failed to serialize execution-relevant policy configuration for hashing."
+        ) from exc
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
 
 def canonicalize_policy_configuration(config: PolicyConfiguration) -> dict[str, Any]:
     """Serialize all validated PolicyConfiguration fields to a deterministic dict.
