@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Body, Depends, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import (
@@ -15,6 +15,7 @@ from app.api.dependencies import (
     get_policy_configuration_status,
     get_proposal_rate_limit_config,
     get_review_ttl_seconds,
+    get_settlement_clearing_account_number,
 )
 from app.approvals import ApprovalKeyring
 from app.auth import (
@@ -28,11 +29,16 @@ from app.models.enums import PaymentStatus
 from app.policy.configuration import PolicyConfiguration
 from app.schemas.approval import (
     GateAReviewResponse,
+    GateBReviewResponse,
     PaymentApprovalResponse,
     PaymentApproveRequest,
     PaymentRejectRequest,
     PaymentReviewRequest,
     ReviewPackageRead,
+)
+from app.schemas.execution import (
+    PaymentExecuteRequest,
+    PaymentExecuteResponse,
 )
 from app.schemas.payment import (
     PaymentCancel,
@@ -41,6 +47,7 @@ from app.schemas.payment import (
     PaymentRead,
 )
 from app.services.approval_service import ApprovalService
+from app.services.execution_service import ExecutionService
 from app.services.payment_service import PaymentService
 from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
@@ -210,14 +217,20 @@ def get_review_package(
     payment_id: uuid.UUID,
     session: Session = Depends(get_db),
     principal: Principal = Depends(get_current_principal),
+    approval_keyring: ApprovalKeyring | None = Depends(get_approval_keyring),
 ) -> ReviewPackageRead:
-    """Retrieve the masked Gate A exception review evidence package for a ``pending_review`` payment."""
-    return ApprovalService.get_gate_a_review_package(session, payment_id, principal)
+    """Retrieve the masked Gate A (``pending_review``) or Gate B (``approved``) review package."""
+    return ApprovalService.get_review_package(
+        session,
+        payment_id,
+        principal,
+        approval_keyring=approval_keyring,
+    )
 
 
 @router.post(
     "/{payment_id}/review",
-    response_model=GateAReviewResponse,
+    response_model=GateBReviewResponse | GateAReviewResponse,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_permission(Permission.PAYMENTS_REVIEW))],
 )
@@ -226,15 +239,54 @@ def submit_review(
     data: PaymentReviewRequest,
     session: Session = Depends(get_db),
     principal: Principal = Depends(get_current_principal),
+    approval_keyring: ApprovalKeyring | None = Depends(get_approval_keyring),
     review_ttl_seconds: int = Depends(get_review_ttl_seconds),
+    policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
     correlation_id: str | None = Depends(get_correlation_id),
-) -> GateAReviewResponse:
-    """Submit a Gate A exception review decision (``pending_review -> gateway_approved | rejected``)."""
-    return ApprovalService.submit_gate_a_review(
+) -> GateBReviewResponse | GateAReviewResponse:
+    """Submit a Gate A (``pending_review``) or mandatory Gate B (``approved``) review decision."""
+    return ApprovalService.submit_review(
         session,
         payment_id,
         data,
         principal,
+        approval_keyring=approval_keyring,
         review_ttl_seconds=review_ttl_seconds,
+        policy_config=policy_config,
         correlation_id=correlation_id,
     )
+
+
+@router.post(
+    "/{payment_id}/execute",
+    response_model=PaymentExecuteResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_EXECUTE))],
+)
+def execute_payment(
+    payment_id: uuid.UUID,
+    data: PaymentExecuteRequest,
+    response: Response,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    approval_keyring: ApprovalKeyring | None = Depends(get_approval_keyring),
+    clearing_account_number: str = Depends(get_settlement_clearing_account_number),
+    policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
+    policy_config_status: str = Depends(get_policy_configuration_status),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> PaymentExecuteResponse:
+    """Execute an approved, Gate-B-cleared payment atomically (201 first, 200 idempotent replay)."""
+    result = ExecutionService.execute_payment(
+        session,
+        payment_id,
+        data,
+        principal,
+        approval_keyring=approval_keyring,
+        clearing_account_number=clearing_account_number,
+        policy_config=policy_config,
+        policy_config_status=policy_config_status,
+        correlation_id=correlation_id,
+    )
+    if result.replayed:
+        response.status_code = status.HTTP_200_OK
+    return result

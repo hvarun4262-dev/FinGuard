@@ -398,6 +398,13 @@ class Settings(BaseSettings):
     # Stage 4 HMAC-SHA256 signing keyring (env-only secrets; never in DB/Git).
     approval_signing_active_key_id: str | None = None
     approval_signing_keys: tuple[ApprovalSigningKeyConfig, ...] = ()
+    # Stage 4E server-resolved settlement clearing account for simulated payouts
+    # (never accepted from HTTP client payloads).
+    settlement_clearing_account_number: str = Field(
+        default="CL-SETTLE-001",
+        min_length=1,
+        max_length=32,
+    )
 
     # Prefixing env vars isolates Bank Service settings from OS vars and
     # future services (such as the Agent Service).
@@ -437,6 +444,14 @@ class Settings(BaseSettings):
                     )
                 seen_digests.add(digest)
         return value
+
+    @field_validator("settlement_clearing_account_number")
+    @classmethod
+    def _validate_clearing_account_number(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("settlement_clearing_account_number must not be blank")
+        return stripped
 
     @field_validator("approval_signing_active_key_id")
     @classmethod

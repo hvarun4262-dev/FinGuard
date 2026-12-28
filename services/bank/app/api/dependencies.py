@@ -98,6 +98,15 @@ def get_review_ttl_seconds(request: Request) -> int:
     return DEFAULT_REVIEW_TTL_SECONDS
 
 
+def get_settlement_clearing_account_number(request: Request) -> str:
+    """Retrieve server-configured settlement clearing account number (never client input)."""
+    settings = getattr(request.app.state, "settings", None)
+    acct_no = getattr(settings, "settlement_clearing_account_number", None)
+    if isinstance(acct_no, str) and acct_no.strip():
+        return acct_no.strip()
+    return "CL-SETTLE-001"
+
+
 def build_filter_model(
     filter_cls: type[TFilter],
     request: Request,
