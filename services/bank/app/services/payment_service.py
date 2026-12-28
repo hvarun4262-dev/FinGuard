@@ -5,7 +5,6 @@ import logging
 import uuid
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app import clock
@@ -19,7 +18,7 @@ from app.exceptions import (
     PersistenceError,
     ValidationDomainError,
 )
-from app.models import Account, Payment
+from app.models import Approval, Payment, PaymentReservation
 from app.models.enums import (
     AccountType,
     AuditOutcome,
@@ -36,7 +35,8 @@ from app.security import (
     SecurityDecision,
     SecurityGateway,
 )
-from app.services._db_utils import commit_session, flush_session, map_sqlalchemy_error
+from app.services._db_utils import commit_session, flush_session
+from app.services.approval_service import ApprovalService
 from app.services.audit_service import AuditService
 from app.services.gateway_context_service import (
     SOURCE_ACCOUNT_UNAVAILABLE_MESSAGE,
@@ -68,6 +68,7 @@ _CANCELLABLE_PAYMENT_STATUSES: tuple[str, ...] = (
     PaymentStatus.PROPOSED.value,
     PaymentStatus.PENDING_REVIEW.value,
     PaymentStatus.GATEWAY_APPROVED.value,
+    PaymentStatus.APPROVED.value,
 )
 _GATEWAY_ACTOR_ID = "bank-gateway"
 
@@ -529,44 +530,21 @@ class PaymentService:
     ) -> Payment:
         """Cancel an unexecuted payment and atomically release any active reservation.
 
-        Supports ``proposed``, ``pending_review``, and ``gateway_approved`` ->
-        ``cancelled`` under canonical ``Account -> Payment`` locking.
+        Supports ``proposed``, ``pending_review``, ``gateway_approved``, and
+        ``approved`` -> ``cancelled`` under canonical lock ordering. For
+        ``approved`` payments, atomically revokes the active approval
+        (``admin`` -> ``payment.approval.emergency_revoked`` with
+        ``revocation_kind='admin_emergency'``; ``operator`` ->
+        ``payment.approval.revoked`` with ``revocation_kind='payment_cancelled'``)
+        and invalidates any cleared Gate B review clearances.
         """
         if actor.actor_type not in _CANCEL_ACTORS:
             raise AuthorizationRequiredError(
                 "Only operator or admin actors may cancel payments."
             )
 
-        source_account_id = session.scalar(
-            select(Payment.source_account_id).where(Payment.id == payment_id)
-        )
-        if source_account_id is None:
-            raise NotFoundError(f"Payment {payment_id} was not found.")
-
-        # Canonical lock ordering: Account -> Payment (ADR 0008 §5.4).
-        try:
-            account = session.scalar(
-                select(Account)
-                .where(Account.id == source_account_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if account is None:
-                raise NotFoundError(
-                    f"Source account {source_account_id} was not found."
-                )
-
-            payment = session.scalar(
-                select(Payment)
-                .where(Payment.id == payment_id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if payment is None:
-                raise NotFoundError(f"Payment {payment_id} was not found.")
-        except SQLAlchemyError as exc:
-            session.rollback()
-            raise map_sqlalchemy_error(exc) from None
+        graph = ApprovalService._lock_payment_graph(session, payment_id)
+        payment = graph.payment
 
         if payment.status not in _CANCELLABLE_PAYMENT_STATUSES:
             current_status = payment.status
@@ -584,8 +562,8 @@ class PaymentService:
                         "payment_reference": payment.payment_reference,
                         "current_status": current_status,
                         "reason": (
-                            "Only proposed, pending_review, or gateway_approved "
-                            "payments can be cancelled."
+                            "Only proposed, pending_review, gateway_approved, or "
+                            "approved payments can be cancelled."
                         ),
                     },
                 ),
@@ -596,12 +574,50 @@ class PaymentService:
             )
             raise InvalidStateTransitionError(
                 f"Cannot cancel payment in status {current_status!r}; only 'proposed', "
-                "'pending_review', or 'gateway_approved' payments can be cancelled."
+                "'pending_review', 'gateway_approved', or 'approved' payments can be cancelled."
             )
 
         previous_status = payment.status
         cancelled_at = clock.utc_now()
         try:
+            if previous_status == PaymentStatus.APPROVED.value:
+                if payment.approval_id is None:
+                    raise ConflictError(
+                        "Approved payment is missing required approval_id."
+                    )
+                approval = session.scalar(
+                    select(Approval)
+                    .where(Approval.id == payment.approval_id)
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+                if approval is None:
+                    raise NotFoundError(
+                        f"Approval {payment.approval_id} was not found."
+                    )
+                is_admin = actor.actor_type == PrincipalType.ADMIN
+                ApprovalService.revoke_locked_approval_and_cancel_payment(
+                    session,
+                    payment=payment,
+                    reservation=graph.reservation,
+                    approval=approval,
+                    reason=data.cancellation_reason,
+                    actor=actor,
+                    revocation_kind="admin_emergency" if is_admin else "payment_cancelled",
+                    audit_event_type=(
+                        "payment.approval.emergency_revoked"
+                        if is_admin
+                        else "payment.approval.revoked"
+                    ),
+                    now=cancelled_at,
+                )
+                commit_session(
+                    session,
+                    conflict_message="Payment cancellation conflicts with a concurrent state change.",
+                    validation_message="Payment cancellation violates domain constraints.",
+                )
+                return payment
+
             payment.status = PaymentStatus.CANCELLED.value
             payment.cancellation_reason = data.cancellation_reason
             payment.updated_at = cancelled_at
@@ -610,9 +626,7 @@ class PaymentService:
                 validation_message="Payment cancellation violates domain constraints.",
             )
 
-            existing_reservation = ReservationService.get_by_payment_id(
-                session, payment.id
-            )
+            existing_reservation: PaymentReservation | None = graph.reservation
             reservation_released = False
             released_reservation_id: uuid.UUID | None = None
             if existing_reservation is not None:

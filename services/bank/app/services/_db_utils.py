@@ -46,9 +46,13 @@ def map_sqlalchemy_error(
     raise_msg = _extract_pg_raise_message(exc)
     if raise_msg is not None:
         lower_msg = raise_msg.lower()
+        if "sod violation" in lower_msg or "unauthorized approver_type" in lower_msg or "unauthorized reviewer_type" in lower_msg:
+            return AuthorizationRequiredError(raise_msg)
         if (
             "payment status transition" in lower_msg
             or "reservation status transition" in lower_msg
+            or "approval status transition" in lower_msg
+            or "review_clearances status transition" in lower_msg
             or "terminal state" in lower_msg
         ):
             return InvalidStateTransitionError(raise_msg)
