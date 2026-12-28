@@ -114,3 +114,21 @@ class ReversalPolicyUnavailableError(FinGuardDomainError):
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
+
+
+class PolicyConfigurationUnavailableError(ConflictError):
+    """Raised fail-closed (HTTP 503) when execution policy configuration is missing or invalid.
+
+    Subclasses ``ConflictError`` to preserve backward compatibility with existing
+    Stage 4E unit assertions while mapping explicitly to HTTP ``503`` and
+    avoiding terminal invalidation of valid approvals/reservations.
+    """
+
+    def __init__(
+        self,
+        message: str = "Policy configuration is unavailable; payment execution fails closed.",
+        *,
+        reason_code: str = "POLICY_CONFIGURATION_UNAVAILABLE",
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
