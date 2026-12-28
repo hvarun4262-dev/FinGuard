@@ -44,6 +44,9 @@ from app.schemas.common import ActorContext
 from app.schemas.transaction import InternalTransactionCreate
 from app.services.account_service import AccountService
 from app.services.ledger_service import LedgerService
+from tests.api.test_route_permission_matrix import (
+    ROUTE_PERMISSION_MATRIX as CANONICAL_ROUTE_PERMISSION_MATRIX,
+)
 
 PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({("GET", "/health")})
 
@@ -393,7 +396,12 @@ def _sample_payload(method: str, route_template: str) -> dict[str, object] | Non
 
 
 def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
-    """Every exposed FastAPI route must appear in PUBLIC_ROUTES or ROUTE_PERMISSION_MATRIX."""
+    """Every exposed FastAPI route must appear in PUBLIC_ROUTES or the canonical permission matrix.
+
+    Preserves the 21-route Stage 2 + Stage 3 matrix contract while validating
+    the 6 Stage 4C approval/Gate A routes directly against the single canonical
+    matrix in ``tests/api/test_route_permission_matrix.py`` (no duplicated definitions).
+    """
     application = create_app(settings=_build_auth_settings())
     openapi_paths = application.openapi()["paths"]
 
@@ -404,15 +412,19 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
             if upper_method in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                 discovered_routes.add((upper_method, path))
 
+    assert ROUTE_PERMISSION_MATRIX.items() <= CANONICAL_ROUTE_PERMISSION_MATRIX.items()
+    stage4c_routes = set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys()) - set(
+        ROUTE_PERMISSION_MATRIX.keys()
+    )
+    assert len(stage4c_routes) == 6
+
     expected_routes = PUBLIC_ROUTES | set(ROUTE_PERMISSION_MATRIX.keys())
-    assert discovered_routes == expected_routes
+    assert discovered_routes == expected_routes | stage4c_routes
     assert len(ROUTE_PERMISSION_MATRIX) == 21
     assert set(ALLOWED_PRINCIPALS_BY_ROUTE.keys()) == set(ROUTE_PERMISSION_MATRIX.keys())
 
-    # Stage 4 routes must remain unexposed.
+    # Deferred Stage 4D–4F routes must remain unexposed.
     forbidden_stage4_paths = {
-        "/api/v1/payments/{payment_id}/approve",
-        "/api/v1/payments/{payment_id}/reject",
         "/api/v1/payments/{payment_id}/execute",
         "/api/v1/payments/{payment_id}/reverse",
         "/api/v1/transactions/internal-transfers",
