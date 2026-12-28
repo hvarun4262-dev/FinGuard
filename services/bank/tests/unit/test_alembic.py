@@ -46,7 +46,7 @@ def test_alembic_ini_has_no_hardcoded_credentials_and_resolves_paths() -> None:
 
 
 def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
-    """Revision chain links 0001 -> ... -> 0012 and registers 9 domain tables."""
+    """Revision chain links 0001 -> ... -> 0016 and registers 12 domain tables."""
     import app.models  # noqa: F401 - ensure all domain models attach to Base.metadata
 
     config = _make_alembic_config()
@@ -65,8 +65,12 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     allowlisted_rev = scripts.get_revision("0010_beneficiary_allowlisted_at")
     stage3c_rev = scripts.get_revision("0011_payment_reservations")
     rate_limit_rev = scripts.get_revision("0012_proposal_attempt_windows")
+    approvals_rev = scripts.get_revision("0013_approvals_and_reviews")
+    exec_fp_rev = scripts.get_revision("0014_execution_fingerprint")
+    exec_triggers_rev = scripts.get_revision("0015_payment_exec_transitions")
+    approval_grants_rev = scripts.get_revision("0016_approval_grants")
 
-    assert heads == ["0012_proposal_attempt_windows"]
+    assert heads == ["0016_approval_grants"]
     assert baseline is not None
     assert baseline.down_revision is None
     assert stage2 is not None
@@ -91,9 +95,21 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
     assert stage3c_rev.down_revision == "0010_beneficiary_allowlisted_at"
     assert rate_limit_rev is not None
     assert rate_limit_rev.down_revision == "0011_payment_reservations"
+    assert approvals_rev is not None
+    assert approvals_rev.down_revision == "0012_proposal_attempt_windows"
+    assert exec_fp_rev is not None
+    assert exec_fp_rev.down_revision == "0013_approvals_and_reviews"
+    assert exec_triggers_rev is not None
+    assert exec_triggers_rev.down_revision == "0014_execution_fingerprint"
+    assert approval_grants_rev is not None
+    assert approval_grants_rev.down_revision == "0015_payment_exec_transitions"
 
     walked = [rev.revision for rev in scripts.walk_revisions("base", "heads")]
     assert walked == [
+        "0016_approval_grants",
+        "0015_payment_exec_transitions",
+        "0014_execution_fingerprint",
+        "0013_approvals_and_reviews",
         "0012_proposal_attempt_windows",
         "0011_payment_reservations",
         "0010_beneficiary_allowlisted_at",
@@ -107,13 +123,18 @@ def test_alembic_discovers_stage2_revision_chain_and_domain_metadata() -> None:
         "0002_stage2_domain_schema",
         "0001_baseline",
     ]
+    for revision_id in walked:
+        assert len(revision_id) <= 32
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
+        "approvals",
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_executions",
         "payment_reservations",
         "proposal_attempt_windows",
+        "review_clearances",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -170,16 +191,23 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "0010_beneficiary_allowlisted_at" in sql_output
     assert "0011_payment_reservations" in sql_output
     assert "0012_proposal_attempt_windows" in sql_output
+    assert "0013_approvals_and_reviews" in sql_output
+    assert "0014_execution_fingerprint" in sql_output
+    assert "0015_payment_exec_transitions" in sql_output
+    assert "0016_approval_grants" in sql_output
     for table_name in (
         "CREATE TABLE accounts",
+        "CREATE TABLE approvals",
         "CREATE TABLE beneficiaries",
         "CREATE TABLE invoices",
         "CREATE TABLE transactions",
         "CREATE TABLE ledger_entries",
         "CREATE TABLE audit_events",
         "CREATE TABLE payments",
+        "CREATE TABLE payment_executions",
         "CREATE TABLE payment_reservations",
         "CREATE TABLE proposal_attempt_windows",
+        "CREATE TABLE review_clearances",
     ):
         assert table_name in sql_output
     assert "opening_balance" in sql_output
@@ -239,6 +267,20 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "GRANT UPDATE (status, released_at) ON TABLE public.payment_reservations TO finguard_bank_runtime" in sql_output
     assert "CONSTRAINT ck_proposal_attempt_windows_current_count_non_negative CHECK" in sql_output
     assert "GRANT UPDATE (window_started_at, current_count, previous_count, last_rate_limit_audit_at, updated_at) ON TABLE public.proposal_attempt_windows TO finguard_bank_runtime" in sql_output
+    assert "uq_payments_approval_id" in sql_output
+    assert "fk_payments_approval_id_approvals" in sql_output
+    assert "uq_approvals_active_or_consumed_payment" in sql_output
+    assert "uq_review_clearances_active_phase" in sql_output
+    assert "uq_transactions_request_fingerprint_active" in sql_output
+    assert "uq_payment_executions_idempotency_key_attempt" in sql_output
+    assert "uq_payment_executions_active_fingerprint" in sql_output
+    assert "fn_approvals_enforce_insert" in sql_output
+    assert "fn_review_clearances_enforce_insert" in sql_output
+    assert "fn_payment_executions_enforce_insert" in sql_output
+    assert "fn_validate_payment_stage4_consistency" in sql_output
+    assert "GRANT UPDATE (status, consumed_at, revoked_at, revocation_reason, updated_at) ON TABLE public.approvals TO finguard_bank_runtime" in sql_output
+    assert "GRANT UPDATE (status, invalidated_at, invalidation_reason, consumed_at, updated_at) ON TABLE public.review_clearances TO finguard_bank_runtime" in sql_output
+    assert "GRANT UPDATE (status, transaction_id, failure_code, failure_reason, updated_at, completed_at, reconciled_at, reconciled_by, audit_event_id) ON TABLE public.payment_executions TO finguard_bank_runtime" in sql_output
     assert "super-secret-pass" not in sql_output
 
 
@@ -412,10 +454,10 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 4b: Upgrade to head (0012_proposal_attempt_windows) and inspect new schema.
+    # Step 4b: Upgrade to head (0016_approval_grants) and inspect new schema.
     command.upgrade(config, "head")
     command.current(config)
-    assert "0012_proposal_attempt_windows" in output.getvalue()
+    assert "0016_approval_grants" in output.getvalue()
 
     verify_engine = create_engine(sqlite_url)
     try:
@@ -423,12 +465,17 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
             revision = conn.execute(
                 text("SELECT version_num FROM alembic_version")
             ).scalar_one()
-        assert revision == "0012_proposal_attempt_windows"
+        assert revision == "0016_approval_grants"
 
         inspector = inspect(verify_engine)
         table_names = set(inspector.get_table_names())
         assert "payment_reservations" in table_names
         assert "proposal_attempt_windows" in table_names
+        assert "approvals" in table_names
+        assert "review_clearances" in table_names
+        assert "payment_executions" in table_names
+        tx_cols = {col["name"] for col in inspector.get_columns("transactions")}
+        assert "request_fingerprint" in tx_cols
         res_cols = {col["name"] for col in inspector.get_columns("payment_reservations")}
         assert res_cols == {
             "id",
@@ -461,7 +508,38 @@ def test_alembic_online_upgrade_current_and_downgrade_with_sqlite(
     finally:
         verify_engine.dispose()
 
-    # Step 5: Downgrade 0012 -> 0011 -> 0010 -> 0009 -> ... -> 0002 preserves data and drops additions.
+    # Step 5: Downgrade 0016 -> 0015 -> 0014 -> 0013 -> 0012 -> 0011 -> ... -> 0002.
+    command.downgrade(config, "0013_approvals_and_reviews")
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0013_approvals_and_reviews"
+        inspector = inspect(verify_engine)
+        assert "payment_executions" not in set(inspector.get_table_names())
+        assert "approvals" in set(inspector.get_table_names())
+        assert "review_clearances" in set(inspector.get_table_names())
+        tx_cols_0013 = {col["name"] for col in inspector.get_columns("transactions")}
+        assert "request_fingerprint" not in tx_cols_0013
+    finally:
+        verify_engine.dispose()
+
+    command.downgrade(config, "0012_proposal_attempt_windows")
+    verify_engine = create_engine(sqlite_url)
+    try:
+        with verify_engine.connect() as conn:
+            revision = conn.execute(
+                text("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+        assert revision == "0012_proposal_attempt_windows"
+        inspector = inspect(verify_engine)
+        assert "approvals" not in set(inspector.get_table_names())
+        assert "review_clearances" not in set(inspector.get_table_names())
+    finally:
+        verify_engine.dispose()
+
     command.downgrade(config, "0011_payment_reservations")
     verify_engine = create_engine(sqlite_url)
     try:

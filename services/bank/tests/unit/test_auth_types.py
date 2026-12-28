@@ -45,8 +45,8 @@ def test_principal_type_enum_and_http_categories() -> None:
     assert set(PRINCIPAL_TYPE_PERMISSIONS.keys()) == HTTP_PRINCIPAL_TYPES
 
 
-def test_permission_catalogue_matches_documented_sixteen_values() -> None:
-    """Permission enum matches the exact 16 strings in AUTHORIZATION_MODEL.md §4."""
+def test_permission_catalogue_matches_documented_seventeen_values() -> None:
+    """Permission enum matches the exact 17 strings in AUTHORIZATION_MODEL.md §4."""
     expected_permissions = {
         "accounts:read",
         "accounts:write",
@@ -58,6 +58,7 @@ def test_permission_catalogue_matches_documented_sixteen_values() -> None:
         "payments:propose",
         "payments:cancel",
         "payments:approve",
+        "payments:review",
         "payments:execute",
         "payments:reverse",
         "transactions:read",
@@ -67,7 +68,7 @@ def test_permission_catalogue_matches_documented_sixteen_values() -> None:
     }
     actual_permissions = {member.value for member in Permission}
 
-    assert len(Permission) == 16
+    assert len(Permission) == 17
     assert actual_permissions == expected_permissions
 
 
@@ -113,6 +114,7 @@ def test_permission_catalogue_matches_documented_sixteen_values() -> None:
                     Permission.INVOICES_READ,
                     Permission.PAYMENTS_READ,
                     Permission.PAYMENTS_APPROVE,
+                    Permission.PAYMENTS_REVIEW,
                     Permission.TRANSACTIONS_READ,
                     Permission.LEDGER_READ,
                     Permission.AUDIT_READ,
@@ -324,6 +326,7 @@ def test_security_invariants_agent_evaluator_and_separation_of_duties() -> None:
         Permission.AUDIT_READ,
         Permission.PAYMENTS_CANCEL,
         Permission.PAYMENTS_APPROVE,
+        Permission.PAYMENTS_REVIEW,
         Permission.PAYMENTS_EXECUTE,
         Permission.PAYMENTS_REVERSE,
         Permission.TRANSACTIONS_EXECUTE_INTERNAL,
@@ -339,6 +342,7 @@ def test_security_invariants_agent_evaluator_and_separation_of_duties() -> None:
         Permission.PAYMENTS_PROPOSE,
         Permission.PAYMENTS_CANCEL,
         Permission.PAYMENTS_APPROVE,
+        Permission.PAYMENTS_REVIEW,
         Permission.PAYMENTS_EXECUTE,
         Permission.PAYMENTS_REVERSE,
         Permission.TRANSACTIONS_EXECUTE_INTERNAL,
@@ -346,9 +350,15 @@ def test_security_invariants_agent_evaluator_and_separation_of_duties() -> None:
     assert evaluator.permissions.isdisjoint(write_or_execution_permissions)
     assert evaluator.permissions == (set(Permission) - write_or_execution_permissions)
 
-    # Separation of duties: approvers cannot propose/execute; admins/operators cannot approve.
+    # Separation of duties: approvers cannot propose/execute; admins/operators cannot approve/review.
     assert Permission.PAYMENTS_APPROVE not in operator.permissions
     assert Permission.PAYMENTS_APPROVE not in admin.permissions
+    assert Permission.PAYMENTS_REVIEW not in operator.permissions
+    assert Permission.PAYMENTS_REVIEW not in admin.permissions
+    assert Permission.PAYMENTS_REVIEW not in agent.permissions
+    assert Permission.PAYMENTS_REVIEW not in evaluator.permissions
+    assert Permission.PAYMENTS_REVIEW in approver.permissions
+    assert Permission.PAYMENTS_APPROVE in approver.permissions
     assert Permission.PAYMENTS_PROPOSE not in admin.permissions
     assert Permission.PAYMENTS_PROPOSE not in approver.permissions
     assert Permission.PAYMENTS_EXECUTE not in approver.permissions
@@ -357,16 +367,19 @@ def test_security_invariants_agent_evaluator_and_separation_of_duties() -> None:
 
 
 def test_auth_types_do_not_add_orm_tables_to_base_metadata() -> None:
-    """Authorization types remain configuration-backed with only the 9 domain tables."""
+    """Authorization types remain configuration-backed with only the 12 domain tables."""
     import app.models  # noqa: F401 - load all mapped domain tables
 
     assert set(Base.metadata.tables.keys()) == {
         "accounts",
+        "approvals",
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_executions",
         "payment_reservations",
         "proposal_attempt_windows",
+        "review_clearances",
         "transactions",
         "ledger_entries",
         "audit_events",
