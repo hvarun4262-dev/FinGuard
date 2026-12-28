@@ -47,6 +47,7 @@ from app.models import (
     Account,
     AccountStatus,
     AccountType,
+    Approval,
     AuditEvent,
     AuditOutcome,
     Beneficiary,
@@ -280,13 +281,18 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
     """All registered domain models must attach to app.db.Base and configure cleanly."""
     configure_mappers()
 
+    from app.models import Approval, PaymentExecution, ReviewClearance
+
     expected_tables = {
         "accounts",
+        "approvals",
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_executions",
         "payment_reservations",
         "proposal_attempt_windows",
+        "review_clearances",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -295,11 +301,14 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
 
     for model in (
         Account,
+        Approval,
         Beneficiary,
         Invoice,
         Payment,
+        PaymentExecution,
         PaymentReservation,
         ProposalAttemptWindow,
+        ReviewClearance,
         Transaction,
         LedgerEntry,
         AuditEvent,
@@ -307,9 +316,12 @@ def test_models_register_on_shared_base_metadata_and_configure_mappers() -> None
         assert model.metadata is Base.metadata
 
     assert CURRENCY_MINOR_UNITS == {"INR": 2}
-    # request_fingerprint is explicitly deferred until Domain Stage 4.
-    assert not hasattr(Transaction, "request_fingerprint")
-    assert "request_fingerprint" not in Transaction.__table__.columns
+    # Stage 4 Phase 4B introduces nullable immutable request_fingerprint on transactions.
+    assert hasattr(Transaction, "request_fingerprint")
+    fp_col = Transaction.__table__.columns["request_fingerprint"]
+    assert isinstance(fp_col.type, CHAR)
+    assert fp_col.type.length == 64
+    assert fp_col.nullable is True
 
 
 def test_postgresql_and_sqlite_ddl_compile_expected_column_types() -> None:
@@ -2524,6 +2536,7 @@ def test_payment_foreign_keys_and_on_delete_restrict(
         {"beneficiary_id": uuid.uuid4()},
         {"source_account_id": uuid.uuid4()},
         {"gateway_decision_audit_id": uuid.uuid4()},
+        {"approval_id": uuid.uuid4()},
         {"transaction_id": uuid.uuid4()},
     ):
         orphan_kwargs: dict[str, Any] = {
@@ -2538,21 +2551,53 @@ def test_payment_foreign_keys_and_on_delete_restrict(
             db_session.flush()
         db_session.rollback()
 
+    now = utc_now()
+    approval_audit = _make_audit_event(
+        event_type="payment.approval.issued",
+        prev_hash=audit_event.event_hash,
+    )
+    db_session.add(approval_audit)
+    db_session.flush()
+
     payment = _make_payment(
         invoice.id,
         beneficiary.id,
         source_account.id,
-        status=PaymentStatus.EXECUTED.value,
+        status=PaymentStatus.GATEWAY_APPROVED.value,
         gateway_decision_audit_id=audit_event.id,
-        approval_id=uuid.uuid4(),
-        transaction_id=tx.id,
-        executed_at=utc_now(),
+        approval_id=None,
     )
     db_session.add(payment)
+    db_session.flush()
+
+    approval = Approval(
+        payment_id=payment.id,
+        gateway_decision_audit_id=audit_event.id,
+        canonical_version="finguard.approval.v1",
+        canonical_payload_json={"payment_id": str(payment.id)},
+        payload_hash="a" * 64,
+        signing_algorithm="HMAC-SHA256",
+        key_id="k-2026-01",
+        signature="b" * 64,
+        approver_type="approver",
+        approver_id="approver-a",
+        status="consumed",
+        issued_at=now,
+        expires_at=now + timedelta(seconds=900),
+        consumed_at=now,
+        audit_event_id=approval_audit.id,
+    )
+    db_session.add(approval)
+    db_session.flush()
+
+    payment.approval_id = approval.id
+    payment.status = PaymentStatus.EXECUTED.value
+    payment.transaction_id = tx.id
+    payment.executed_at = now
     db_session.commit()
 
     # Deleting any referenced row must fail with ON DELETE RESTRICT.
-    for referenced in (invoice, beneficiary, source_account, audit_event, tx):
+    for referenced in (invoice, beneficiary, source_account, audit_event, approval, tx):
         db_session.delete(referenced)
         with pytest.raises(IntegrityError):
             db_session.flush()

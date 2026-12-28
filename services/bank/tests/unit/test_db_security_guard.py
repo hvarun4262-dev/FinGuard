@@ -280,3 +280,88 @@ def test_verify_runtime_privileges_accepts_and_restricts_payment_reservations() 
     )
     with pytest.raises(DatabasePrivilegeError, match="DELETE"):
         verify_runtime_database_privileges(delete_engine)  # type: ignore[arg-type]
+
+
+def test_verify_runtime_privileges_accepts_and_restricts_stage4_tables() -> None:
+    """Stage 4 tables allow SELECT/INSERT and exact documented column-level UPDATE only."""
+    stage4_allowed = {
+        "approvals": ("status", "consumed_at", "revoked_at", "revocation_reason", "updated_at"),
+        "review_clearances": (
+            "status",
+            "invalidated_at",
+            "invalidation_reason",
+            "consumed_at",
+            "updated_at",
+        ),
+        "payment_executions": (
+            "status",
+            "transaction_id",
+            "failure_code",
+            "failure_reason",
+            "updated_at",
+            "completed_at",
+            "reconciled_at",
+            "reconciled_by",
+            "audit_event_id",
+        ),
+    }
+    valid_engine = _FakeEngine(
+        role_row=_least_privilege_role_row(),
+        table_priv_rows=[
+            _table_priv_row("payments", has_any_col_update=True),
+            *[
+                _table_priv_row(tbl, has_any_col_update=True)
+                for tbl in stage4_allowed
+            ],
+        ],
+        updatable_column_rows=[
+            {"table_name": tbl, "column_name": col, "can_update": True}
+            for tbl, cols in stage4_allowed.items()
+            for col in cols
+        ],
+    )
+    verify_runtime_database_privileges(valid_engine)  # type: ignore[arg-type]
+
+    for tbl, bad_col in (
+        ("approvals", "payload_hash"),
+        ("approvals", "signature"),
+        ("approvals", "approver_id"),
+        ("review_clearances", "bound_payload_hash"),
+        ("review_clearances", "reviewer_id"),
+        ("payment_executions", "execution_fingerprint"),
+        ("payment_executions", "executor_id"),
+        ("transactions", "request_fingerprint"),
+    ):
+        bad_engine = _FakeEngine(
+            role_row=_least_privilege_role_row(),
+            table_priv_rows=[
+                _table_priv_row("payments", has_any_col_update=True),
+                _table_priv_row(tbl, has_any_col_update=True),
+            ],
+            updatable_column_rows=[
+                {"table_name": tbl, "column_name": bad_col, "can_update": True}
+            ],
+        )
+        with pytest.raises(DatabasePrivilegeError, match=f"{tbl}.{bad_col}"):
+            verify_runtime_database_privileges(bad_engine)  # type: ignore[arg-type]
+
+    for tbl in stage4_allowed:
+        tbl_update_engine = _FakeEngine(
+            role_row=_least_privilege_role_row(),
+            table_priv_rows=[
+                _table_priv_row("payments", has_any_col_update=True),
+                _table_priv_row(tbl, has_table_update=True),
+            ],
+        )
+        with pytest.raises(DatabasePrivilegeError, match="table-level UPDATE"):
+            verify_runtime_database_privileges(tbl_update_engine)  # type: ignore[arg-type]
+
+        delete_engine = _FakeEngine(
+            role_row=_least_privilege_role_row(),
+            table_priv_rows=[
+                _table_priv_row("payments", has_any_col_update=True),
+                _table_priv_row(tbl, has_delete=True),
+            ],
+        )
+        with pytest.raises(DatabasePrivilegeError, match="DELETE"):
+            verify_runtime_database_privileges(delete_engine)  # type: ignore[arg-type]

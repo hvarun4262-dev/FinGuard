@@ -21,6 +21,7 @@ Verifies against the isolated disposable ``finguard_bank_test`` database:
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+import hashlib
 import os
 import threading
 import uuid
@@ -39,6 +40,8 @@ from app.models import (
     Account,
     AccountStatus,
     AccountType,
+    Approval,
+    ApprovalStatus,
     AuditOutcome,
     Beneficiary,
     BeneficiaryStatus,
@@ -48,9 +51,15 @@ from app.models import (
     LedgerEntryType,
     NormalBalance,
     Payment,
+    PaymentExecution,
+    PaymentExecutionStatus,
     PaymentReservation,
     PaymentReservationStatus,
     PaymentStatus,
+    ReviewClearance,
+    ReviewClearanceStatus,
+    ReviewPhase,
+    SigningAlgorithm,
     Transaction,
     TransactionStatus,
     TransactionType,
@@ -109,6 +118,11 @@ LEGAL_STAGE3_PAYMENT_TRANSITIONS: frozenset[tuple[str, str]] = frozenset(
         (PaymentStatus.APPROVED.value, PaymentStatus.CANCELLED.value),
         (PaymentStatus.EXECUTED.value, PaymentStatus.REVERSED.value),
     }
+)
+# Stage 4 adds Gate B rejection (approved -> rejected) at head (0015/0016).
+LEGAL_STAGE4_HEAD_PAYMENT_TRANSITIONS: frozenset[tuple[str, str]] = (
+    LEGAL_STAGE3_PAYMENT_TRANSITIONS
+    | {(PaymentStatus.APPROVED.value, PaymentStatus.REJECTED.value)}
 )
 
 EXPECTED_0011_RESERVATION_TRIGGERS = {
@@ -180,6 +194,117 @@ def _create_funded_base_entities(
             ),
             SYSTEM_SEED_ACTOR,
         )
+        session.refresh(clearing)
+        session.refresh(operating)
+
+    return clearing, operating, beneficiary
+
+
+def _create_funded_base_entities_0010(
+    session: Session,
+    *,
+    tag: str,
+    operating_balance_minor: int = 1_000_000,
+) -> tuple[Account, Account, Beneficiary]:
+    """Create and fund accounts using 0010-era SQL (pre-0014 transactions.request_fingerprint)."""
+    clearing = Account(
+        account_number=f"CL-{tag}",
+        owner_name=f"Clearing {tag}",
+        account_type=AccountType.CLEARING.value,
+        normal_balance=NormalBalance.DEBIT.value,
+        currency="INR",
+        status=AccountStatus.ACTIVE.value,
+    )
+    operating = Account(
+        account_number=f"OP-{tag}",
+        owner_name=f"Operating {tag}",
+        account_type=AccountType.OPERATING.value,
+        normal_balance=NormalBalance.CREDIT.value,
+        currency="INR",
+        status=AccountStatus.ACTIVE.value,
+    )
+    beneficiary = Beneficiary(
+        beneficiary_code=f"BEN-{tag}",
+        legal_name=f"Vendor {tag} Pvt Ltd",
+        display_name=f"Vendor {tag}",
+        bank_name="Simulated National Bank",
+        bank_account_number=f"5010{tag.upper()[:16]}",
+        routing_code=f"SBIN0{tag.upper()[:6]}",
+        currency="INR",
+        status=BeneficiaryStatus.ACTIVE.value,
+        is_allowlisted=True,
+        allowlisted_at=utc_now(),
+        created_by="admin-root",
+    )
+    session.add_all([clearing, operating, beneficiary])
+    session.commit()
+
+    if operating_balance_minor > 0:
+        now = utc_now()
+        suffix = uuid.uuid4().hex[:8]
+        tx_id = uuid.uuid4()
+        session.execute(
+            text(
+                "INSERT INTO public.transactions ("
+                "id, reference_code, idempotency_key, current_attempt_id, "
+                "source_account_id, destination_account_id, transaction_type, "
+                "status, amount_minor, currency, description, initiated_by, created_at"
+                ") VALUES ("
+                ":id, :ref, :idem, :attempt_id, :src, :dst, 'opening_balance', "
+                "'pending', :amt, 'INR', :desc, 'bank-seeder', :created_at"
+                ")"
+            ),
+            {
+                "id": tx_id,
+                "ref": f"TX-SEED-{suffix}",
+                "idem": f"seed-fund-{tag}-{suffix}",
+                "attempt_id": uuid.uuid4(),
+                "src": clearing.id,
+                "dst": operating.id,
+                "amt": operating_balance_minor,
+                "desc": f"Test opening capitalization {tag}",
+                "created_at": now,
+            },
+        )
+        session.execute(
+            text("UPDATE public.transactions SET status = 'authorized' WHERE id = :id"),
+            {"id": tx_id},
+        )
+        session.add_all(
+            [
+                LedgerEntry(
+                    transaction_id=tx_id,
+                    account_id=clearing.id,
+                    entry_index=1,
+                    entry_type=LedgerEntryType.DEBIT.value,
+                    amount_minor=operating_balance_minor,
+                    currency="INR",
+                    created_at=now,
+                ),
+                LedgerEntry(
+                    transaction_id=tx_id,
+                    account_id=operating.id,
+                    entry_index=2,
+                    entry_type=LedgerEntryType.CREDIT.value,
+                    amount_minor=operating_balance_minor,
+                    currency="INR",
+                    created_at=now,
+                ),
+            ]
+        )
+        clearing.balance_minor = operating_balance_minor
+        operating.balance_minor = operating_balance_minor
+        clearing.updated_at = now
+        operating.updated_at = now
+        session.flush()
+        session.execute(
+            text(
+                "UPDATE public.transactions "
+                "SET status = 'executed', executed_at = :executed_at WHERE id = :id"
+            ),
+            {"id": tx_id, "executed_at": now},
+        )
+        session.commit()
         session.refresh(clearing)
         session.refresh(operating)
 
@@ -262,6 +387,54 @@ def _append_gateway_audit(
     return event.id
 
 
+def _create_stage4_approval_for_payment(
+    session: Session,
+    *,
+    payment: Payment,
+) -> Approval:
+    """Create a valid active Stage 4 Approval while payment is ``gateway_approved``."""
+    assert payment.gateway_decision_audit_id is not None
+    now = utc_now()
+    payload_hash = hashlib.sha256(
+        f"approval:{payment.id}:{payment.payment_reference}".encode("utf-8")
+    ).hexdigest()
+    signature = hashlib.sha256(f"sig:{payload_hash}".encode("utf-8")).hexdigest()
+    approval_audit_id = AuditService.append_event(
+        session,
+        AuditEventCreate(
+            event_type="payment.approval.issued",
+            outcome=AuditOutcome.ALLOWED,
+            actor_type=PrincipalType.APPROVER.value,
+            actor_id="appr-bob",
+            account_id=payment.source_account_id,
+            payment_id=payment.id,
+            details={"payment_reference": payment.payment_reference},
+        ),
+    ).id
+    approval = Approval(
+        payment_id=payment.id,
+        gateway_decision_audit_id=payment.gateway_decision_audit_id,
+        canonical_version="finguard.approval.v1",
+        canonical_payload_json={
+            "payment_id": str(payment.id),
+            "amount_minor": payment.amount_minor,
+        },
+        payload_hash=payload_hash,
+        signing_algorithm=SigningAlgorithm.HMAC_SHA256.value,
+        key_id="k1",
+        signature=signature,
+        approver_type=PrincipalType.APPROVER.value,
+        approver_id="appr-bob",
+        status=ApprovalStatus.ACTIVE.value,
+        issued_at=now,
+        expires_at=now + timedelta(seconds=900),
+        audit_event_id=approval_audit_id,
+    )
+    session.add(approval)
+    session.flush()
+    return approval
+
+
 def _execute_approved_payment(
     session: Session,
     *,
@@ -269,19 +442,73 @@ def _execute_approved_payment(
     clearing: Account,
     operating: Account,
 ) -> Transaction:
-    """Atomically post balanced payout ledger entries, consume reservation, and execute."""
+    """Atomically satisfy Stage 4 execution invariants, post ledger, and consume hold."""
+    assert payment.approval_id is not None
+    approval = session.get(Approval, payment.approval_id)
+    invoice = session.get(Invoice, payment.invoice_id)
+    assert approval is not None and invoice is not None
+
     now = utc_now()
-    suffix = uuid.uuid4().hex[:10]
+    suffix = uuid.uuid4().hex
+    exec_fingerprint = hashlib.sha256(
+        f"exec:{payment.id}:{approval.id}:{suffix}".encode("utf-8")
+    ).hexdigest()
+
+    review_audit_id = AuditService.append_event(
+        session,
+        AuditEventCreate(
+            event_type="payment.review.cleared",
+            outcome=AuditOutcome.ALLOWED,
+            actor_type=PrincipalType.APPROVER.value,
+            actor_id="rev-gate-b",
+            account_id=payment.source_account_id,
+            payment_id=payment.id,
+            details={"phase": ReviewPhase.PRE_EXECUTION_REVIEW.value},
+        ),
+    ).id
+    review = ReviewClearance(
+        payment_id=payment.id,
+        review_phase=ReviewPhase.PRE_EXECUTION_REVIEW.value,
+        approval_id=approval.id,
+        gateway_decision_audit_id=approval.gateway_decision_audit_id,
+        bound_payload_hash=approval.payload_hash,
+        reviewer_type=PrincipalType.APPROVER.value,
+        reviewer_id="rev-gate-b",
+        status=ReviewClearanceStatus.CLEARED.value,
+        decision_reason="Gate B pre-execution verification complete",
+        reviewed_at=now,
+        expires_at=min(now + timedelta(seconds=900), approval.expires_at),
+        audit_event_id=review_audit_id,
+    )
+    session.add(review)
+    session.flush()
+
+    execution = PaymentExecution(
+        payment_id=payment.id,
+        approval_id=approval.id,
+        review_clearance_id=review.id,
+        execution_idempotency_key=f"exec-idem-{suffix[:10]}",
+        attempt_number=1,
+        execution_fingerprint=exec_fingerprint,
+        executor_type=PrincipalType.OPERATOR.value,
+        executor_id="exec-carol",
+        status=PaymentExecutionStatus.IN_PROGRESS.value,
+        started_at=now,
+    )
+    session.add(execution)
+    session.flush()
+
     tx = Transaction(
-        reference_code=f"TX-PAY-{suffix}",
-        idempotency_key=f"TX-PAY-IDEM-{suffix}",
+        reference_code=f"TX-PAY-{suffix[:10]}",
+        idempotency_key=f"TX-PAY-IDEM-{suffix[:10]}",
         source_account_id=operating.id,
         destination_account_id=clearing.id,
         transaction_type=TransactionType.SIMULATED_PAYOUT.value,
         status=TransactionStatus.PENDING.value,
         amount_minor=payment.amount_minor,
         currency="INR",
-        initiated_by="operator-1",
+        initiated_by="exec-carol",
+        request_fingerprint=exec_fingerprint,
     )
     session.add(tx)
     session.flush()
@@ -317,6 +544,16 @@ def _execute_approved_payment(
     tx.executed_at = now
     session.flush()
 
+    approval.status = ApprovalStatus.CONSUMED.value
+    approval.consumed_at = now
+    review.status = ReviewClearanceStatus.CONSUMED.value
+    review.consumed_at = now
+    execution.status = PaymentExecutionStatus.SUCCEEDED.value
+    execution.transaction_id = tx.id
+    execution.completed_at = now
+    invoice.status = InvoiceStatus.PAID.value
+    invoice.updated_at = now
+
     payment.status = PaymentStatus.EXECUTED.value
     payment.transaction_id = tx.id
     payment.executed_at = now
@@ -339,10 +576,13 @@ def _reverse_executed_payment(
 ) -> Transaction:
     """Post a full mirrored reversal Transaction and transition Payment executed -> reversed."""
     now = utc_now()
-    suffix = uuid.uuid4().hex[:10]
+    suffix = uuid.uuid4().hex
+    rev_fingerprint = hashlib.sha256(
+        f"rev:{payment.id}:{original_tx.id}:{suffix}".encode("utf-8")
+    ).hexdigest()
     rev_tx = Transaction(
-        reference_code=f"TX-REV-{suffix}",
-        idempotency_key=f"TX-REV-IDEM-{suffix}",
+        reference_code=f"TX-REV-{suffix[:10]}",
+        idempotency_key=f"TX-REV-IDEM-{suffix[:10]}",
         source_account_id=clearing.id,
         destination_account_id=operating.id,
         reverses_transaction_id=original_tx.id,
@@ -351,6 +591,7 @@ def _reverse_executed_payment(
         amount_minor=payment.amount_minor,
         currency="INR",
         initiated_by="admin-root",
+        request_fingerprint=rev_fingerprint,
     )
     session.add(rev_tx)
     session.flush()
@@ -490,13 +731,17 @@ def _advance_payment_to_status_at_head(
         if target_status == PaymentStatus.GATEWAY_APPROVED.value:
             return payment
 
+    approval = _create_stage4_approval_for_payment(session, payment=payment)
     payment.status = PaymentStatus.APPROVED.value
-    payment.approval_id = uuid.uuid4()
+    payment.approval_id = approval.id
     session.flush()
     if target_status == PaymentStatus.APPROVED.value:
         return payment
 
     if target_status == PaymentStatus.FAILED.value:
+        approval.status = ApprovalStatus.REVOKED.value
+        approval.revoked_at = utc_now()
+        approval.revocation_reason = "Execution aborted before posting"
         payment.status = PaymentStatus.FAILED.value
         payment.failure_reason = "Execution aborted before posting"
         ReservationService.release_reservation(
@@ -548,7 +793,7 @@ def test_postgres_0011_upgrade_downgrade_preserves_0010_data_and_protections(
 
     # Seed pre-0011 data at 0010 before upgrading to 0011.
     with runtime_session_factory() as session:
-        clearing, operating, beneficiary = _create_funded_base_entities(
+        clearing, operating, beneficiary = _create_funded_base_entities_0010(
             session, tag=f"mig{uuid.uuid4().hex[:6]}", operating_balance_minor=500_000
         )
         invoice = _create_open_invoice(session, beneficiary.id, amount_minor=75_000)
@@ -759,7 +1004,7 @@ def test_postgres_payment_pending_review_and_all_legal_transitions_at_head(
     clean_head_postgres: IsolatedPostgresTestUrls,
     pg_harness: PostgresDbTestHarness,
 ) -> None:
-    """All 14 legal transitions (including pending_review) succeed atomically at head."""
+    """All 15 legal transitions (including pending_review and Gate B reject) pass at head."""
     assert clean_head_postgres.runtime_url is not None
     runtime_session_factory = create_session_factory(pg_harness.runtime_engine)
 
@@ -945,7 +1190,7 @@ def test_postgres_payment_pending_review_and_all_legal_transitions_at_head(
         assert res_ga_can is not None
         assert res_ga_can.status == PaymentReservationStatus.RELEASED.value
 
-        # Path 11: approved -> cancelled (released reservation)
+        # Path 11: approved -> cancelled (revoked approval + released reservation)
         p_app_can = _advance_payment_to_status_at_head(
             session,
             clearing=clearing,
@@ -954,6 +1199,12 @@ def test_postgres_payment_pending_review_and_all_legal_transitions_at_head(
             target_status=PaymentStatus.APPROVED.value,
             amount_minor=50_000,
         )
+        assert p_app_can.approval_id is not None
+        app_can = session.get(Approval, p_app_can.approval_id)
+        assert app_can is not None
+        app_can.status = ApprovalStatus.REVOKED.value
+        app_can.revoked_at = utc_now()
+        app_can.revocation_reason = "Cancelled after approval prior to execution"
         p_app_can.status = PaymentStatus.CANCELLED.value
         p_app_can.cancellation_reason = "Cancelled after approval prior to execution"
         ReservationService.release_reservation(
@@ -966,6 +1217,66 @@ def test_postgres_payment_pending_review_and_all_legal_transitions_at_head(
         assert res_app_can is not None
         assert res_app_can.status == PaymentReservationStatus.RELEASED.value
 
+        # Path 12: approved -> rejected via Gate B (rejected review + revoked approval + released reservation)
+        p_app_rej = _advance_payment_to_status_at_head(
+            session,
+            clearing=clearing,
+            operating=operating,
+            beneficiary=beneficiary,
+            target_status=PaymentStatus.APPROVED.value,
+            amount_minor=50_000,
+        )
+        assert p_app_rej.approval_id is not None
+        app_rej = session.get(Approval, p_app_rej.approval_id)
+        assert app_rej is not None
+        gate_b_rej_now = utc_now()
+        gate_b_rej_audit_id = AuditService.append_event(
+            session,
+            AuditEventCreate(
+                event_type="payment.review.rejected",
+                outcome=AuditOutcome.DENIED,
+                actor_type=PrincipalType.APPROVER.value,
+                actor_id="rev-gate-b",
+                account_id=p_app_rej.source_account_id,
+                payment_id=p_app_rej.id,
+                details={"phase": ReviewPhase.PRE_EXECUTION_REVIEW.value},
+            ),
+        ).id
+        session.add(
+            ReviewClearance(
+                payment_id=p_app_rej.id,
+                review_phase=ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                approval_id=app_rej.id,
+                gateway_decision_audit_id=app_rej.gateway_decision_audit_id,
+                bound_payload_hash=app_rej.payload_hash,
+                reviewer_type=PrincipalType.APPROVER.value,
+                reviewer_id="rev-gate-b",
+                status=ReviewClearanceStatus.REJECTED.value,
+                decision_reason="Gate B reviewer declined before execution",
+                reviewed_at=gate_b_rej_now,
+                expires_at=min(gate_b_rej_now + timedelta(seconds=900), app_rej.expires_at),
+                audit_event_id=gate_b_rej_audit_id,
+            )
+        )
+        # Flush the rejected Gate B review while payment='approved' and approval='active'
+        # so fn_review_clearances_enforce_insert sees the required pre-rejection states.
+        session.flush()
+        app_rej.status = ApprovalStatus.REVOKED.value
+        app_rej.revoked_at = gate_b_rej_now
+        app_rej.revocation_reason = "Gate B rejection"
+        p_app_rej.status = PaymentStatus.REJECTED.value
+        p_app_rej.rejection_reason = "Gate B reviewer declined before execution"
+        ReservationService.release_reservation(
+            session,
+            payment_id=p_app_rej.id,
+            actor=SYSTEM_GATEWAY_ACTOR,
+        )
+        session.commit()
+        assert p_app_rej.status == PaymentStatus.REJECTED.value
+        res_app_rej = ReservationService.get_by_payment_id(session, p_app_rej.id)
+        assert res_app_rej is not None
+        assert res_app_rej.status == PaymentReservationStatus.RELEASED.value
+
 
 @pytest.mark.postgres
 @pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
@@ -973,7 +1284,7 @@ def test_postgres_all_illegal_payment_transitions_and_pending_review_guards_at_h
     clean_head_postgres: IsolatedPostgresTestUrls,
     pg_harness: PostgresDbTestHarness,
 ) -> None:
-    """All 67 illegal/bogus transitions and pending_review field guards fail at head."""
+    """All 66 illegal/bogus transitions and pending_review field guards fail at Stage 4 head."""
     assert clean_head_postgres.migrator_url is not None
     migrator_engine = pg_harness.migrator_engine
     migrator_session_factory = create_session_factory(migrator_engine)
@@ -1031,7 +1342,7 @@ def test_postgres_all_illegal_payment_transitions_and_pending_review_guards_at_h
             for to_status in (*ALL_STAGE3_PAYMENT_STATUSES, "bogus"):
                 if (
                     to_status == from_status
-                    or (from_status, to_status) in LEGAL_STAGE3_PAYMENT_TRANSITIONS
+                    or (from_status, to_status) in LEGAL_STAGE4_HEAD_PAYMENT_TRANSITIONS
                 ):
                     continue
 
@@ -1076,8 +1387,8 @@ def test_postgres_all_illegal_payment_transitions_and_pending_review_guards_at_h
                         in err_msg
                     )
 
-    # 9 * 10 - 9 same-status - 14 legal = 67 assertions.
-    assert illegal_count == 67
+    # 9 * 10 - 9 same-status - 15 legal (adds Gate B approved -> rejected) = 66 assertions.
+    assert illegal_count == 66
 
     # pending_review requires gateway_decision_audit_id and forbids approval/reasons/timestamps.
     with migrator_session_factory() as session:
@@ -2057,4 +2368,4 @@ def test_postgres_reset_test_database_clears_pending_review_preserves_privileges
 
     # 4. Upgrade empty reset DB back to head cleanly.
     pg_harness.upgrade("head")
-    assert pg_harness.current_revision() == "0012_proposal_attempt_windows"
+    assert pg_harness.current_revision() == "0016_approval_grants"

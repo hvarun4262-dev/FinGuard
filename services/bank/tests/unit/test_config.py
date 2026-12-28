@@ -35,6 +35,10 @@ def _clear_bank_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "FINGUARD_BANK_DB_POOL_PRE_PING",
         "FINGUARD_BANK_DB_ECHO",
         "FINGUARD_BANK_AUTH_PRINCIPALS",
+        "FINGUARD_BANK_APPROVAL_TTL_SECONDS",
+        "FINGUARD_BANK_REVIEW_TTL_SECONDS",
+        "FINGUARD_BANK_APPROVAL_SIGNING_ACTIVE_KEY_ID",
+        "FINGUARD_BANK_APPROVAL_SIGNING_KEYS",
     ):
         monkeypatch.delenv(var_name, raising=False)
 

@@ -99,11 +99,14 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
     engine = harness.migrator_engine
     expected_tables = {
         "accounts",
+        "approvals",
         "beneficiaries",
         "invoices",
         "payments",
+        "payment_executions",
         "payment_reservations",
         "proposal_attempt_windows",
+        "review_clearances",
         "transactions",
         "ledger_entries",
         "audit_events",
@@ -114,7 +117,7 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         revision = conn.execute(
             text("SELECT version_num FROM alembic_version")
         ).scalar_one()
-        assert revision == "0012_proposal_attempt_windows"
+        assert revision == "0016_approval_grants"
 
         inspector = inspect(conn)
         public_tables = set(inspector.get_table_names(schema="public"))
@@ -157,6 +160,10 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
             == "payments"
         )
         assert "fk_payments_gateway_decision_audit_id_audit_events" in fk_by_name
+        assert "fk_payments_approval_id_approvals" in fk_by_name
+        assert "fk_approvals_payment_id_payments" in fk_by_name
+        assert "fk_review_clearances_payment_id_payments" in fk_by_name
+        assert "fk_payment_executions_payment_id_payments" in fk_by_name
         assert all(row["confdeltype"] == "r" for row in fk_rows)
 
         # Verify CHECK constraints and UNIQUE constraints match Stage 2 design.
@@ -191,6 +198,8 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         assert "uq_beneficiaries_bank_account_number_routing_code" in uq_names
         assert "uq_ledger_entries_transaction_id_entry_index" in uq_names
         assert "uq_transactions_reverses_transaction_id" not in uq_names
+        assert "uq_payments_approval_id" in uq_names
+        assert "uq_payment_executions_idempotency_key_attempt" in uq_names
 
         # Verify partial unique indexes and predicates in pg_index.
         partial_indexes = {
@@ -220,6 +229,12 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         pay_pred = partial_indexes["uq_payments_active_invoice"]["predicate"].lower()
         assert "proposed" in pay_pred and "pending_review" in pay_pred and "gateway_approved" in pay_pred
         assert "approved" in pay_pred and "executed" in pay_pred
+        assert "uq_approvals_active_or_consumed_payment" in partial_indexes
+        assert "uq_review_clearances_active_phase" in partial_indexes
+        assert "uq_transactions_request_fingerprint_active" in partial_indexes
+        assert "uq_payment_executions_active_payment" in partial_indexes
+        assert "uq_payment_executions_active_fingerprint" in partial_indexes
+        assert "uq_payment_executions_active_idempotency_key" in partial_indexes
 
         # Verify full non-unique lookup index on transactions.reverses_transaction_id.
         tx_lookup_idx = conn.execute(
