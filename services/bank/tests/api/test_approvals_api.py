@@ -491,22 +491,37 @@ def test_gate_a_review_api_workflow_and_sod_enforcement(
     assert ok_approve_res.status_code == 201
     assert ok_approve_res.json()["payment_status"] == "approved"
 
-    # Gate B endpoints are deferred to Stage 4D and must return 409 on approved payments.
+    # Gate B review is mandatory for approved payments and requires a 3rd distinct approver (GA != A != R).
     gate_b_pkg_res = client.get(
         f"/api/v1/payments/{payment_id}/review-package",
         headers=_auth("appr_peer"),
     )
-    assert gate_b_pkg_res.status_code == 409
+    assert gate_b_pkg_res.status_code == 200
+    gate_b_pkg = gate_b_pkg_res.json()
+    assert gate_b_pkg["review_phase"] == "pre_execution_review"
+    assert gate_b_pkg["bound_payload_hash"] == ok_approve_res.json()["approval"]["payload_hash"]
+    assert gate_b_pkg["approval"]["signature_verification_status"] == "valid"
+    assert gate_b_pkg["gate_a_clearance"]["review_phase"] == "gateway_exception_review"
+    assert gate_b_pkg["sod_eligibility"]["is_eligible"] is True
+    assert beneficiary.bank_account_number not in gate_b_pkg_res.text
+    assert beneficiary.routing_code not in gate_b_pkg_res.text
+
     gate_b_post_res = client.post(
         f"/api/v1/payments/{payment_id}/review",
         json={
             "decision": "cleared",
-            "decision_reason": "Attempting Gate B review in Stage 4C",
-            "expected_payload_hash": ok_approve_res.json()["approval"]["payload_hash"],
+            "decision_reason": "Independent Gate B pre-execution clearance",
+            "expected_payload_hash": gate_b_pkg["bound_payload_hash"],
         },
         headers=_auth("appr_peer"),
     )
-    assert gate_b_post_res.status_code == 409
+    assert gate_b_post_res.status_code == 201
+    gb_body = gate_b_post_res.json()
+    assert gb_body["payment_status"] == "approved"
+    assert gb_body["review_clearance"]["review_phase"] == "pre_execution_review"
+    assert gb_body["review_clearance"]["status"] == "cleared"
+    assert gb_body["approval_revoked"] is False
+    assert gb_body["reservation_released"] is False
 
 
 def test_admin_emergency_revocation_via_cancel_endpoint(

@@ -75,14 +75,22 @@ EXPECTED_STAGE3_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/v1/audit-events/verify"),
 }
 
+EXPECTED_STAGE4E_ROUTES: set[tuple[str, str]] = {
+    ("POST", "/api/v1/payments/{payment_id}/execute"),
+}
+
 EXPECTED_STAGE4C_ROUTES: set[tuple[str, str]] = (
     set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys())
     - EXPECTED_STAGE2_ROUTES
     - EXPECTED_STAGE3_ROUTES
+    - EXPECTED_STAGE4E_ROUTES
 )
 
 EXPECTED_EXPOSED_PROTECTED_ROUTES: set[tuple[str, str]] = (
-    EXPECTED_STAGE2_ROUTES | EXPECTED_STAGE3_ROUTES | EXPECTED_STAGE4C_ROUTES
+    EXPECTED_STAGE2_ROUTES
+    | EXPECTED_STAGE3_ROUTES
+    | EXPECTED_STAGE4C_ROUTES
+    | EXPECTED_STAGE4E_ROUTES
 )
 
 
@@ -402,7 +410,7 @@ def _propose_payment_via_api(
 
 
 def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() -> None:
-    """Stage 2 (20), Stage 3 (1), and Stage 4C (6) routes plus /health are exposed without Stage 4D–4F routes.
+    """Stage 2 (20), Stage 3 (1), Stage 4C/4D (6), and Stage 4E (1) routes plus /health are exposed without Stage 4F routes.
 
     Note: ``application.openapi()["paths"]`` validates the resulting OpenAPI
     schema (paths and HTTP methods) rather than guaranteeing detection of every
@@ -423,17 +431,18 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
     assert len(EXPECTED_STAGE2_ROUTES) == 20
     assert len(EXPECTED_STAGE3_ROUTES) == 1
     assert len(EXPECTED_STAGE4C_ROUTES) == 6
+    assert len(EXPECTED_STAGE4E_ROUTES) == 1
     assert ("GET", "/health") in schema_routes
     assert schema_routes - {("GET", "/health")} == EXPECTED_EXPOSED_PROTECTED_ROUTES
 
-    # Verify /health separately and ensure deferred Stage 4D–4F routes remain unexposed.
+    # Verify /health separately and ensure deferred Stage 4F routes remain unexposed.
     sample_id = str(uuid.uuid4())
     with TestClient(application) as client:
         health_res = client.get("/health")
         assert health_res.status_code == 200
         assert health_res.json()["status"] == "ok"
         for method, path in (
-            ("POST", f"/api/v1/payments/{sample_id}/execute"),
+            ("POST", f"/api/v1/payments/{sample_id}/reconcile"),
             ("POST", f"/api/v1/payments/{sample_id}/reverse"),
             ("POST", "/api/v1/transactions/internal-transfers"),
             ("POST", f"/api/v1/transactions/{sample_id}/reverse"),

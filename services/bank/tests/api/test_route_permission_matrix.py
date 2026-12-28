@@ -42,7 +42,7 @@ _FASTAPI_INTERNAL_DOC_PATHS: frozenset[str] = frozenset(
 # Sole intentionally unauthenticated public liveness route.
 PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({("GET", "/health")})
 
-# Canonical Stage 2 + Stage 3 + Stage 4C route-to-permission contract from docs/AUTHORIZATION_MODEL.md §5.
+# Canonical Stage 2 + Stage 3 + Stage 4C-4E route-to-permission contract from docs/AUTHORIZATION_MODEL.md §5.
 ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("GET", "/api/v1/accounts"): Permission.ACCOUNTS_READ,
     ("GET", "/api/v1/accounts/{account_id}"): Permission.ACCOUNTS_READ,
@@ -66,6 +66,7 @@ ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("POST", "/api/v1/payments/{payment_id}/reject"): Permission.PAYMENTS_APPROVE,
     ("GET", "/api/v1/payments/{payment_id}/review-package"): Permission.PAYMENTS_REVIEW,
     ("POST", "/api/v1/payments/{payment_id}/review"): Permission.PAYMENTS_REVIEW,
+    ("POST", "/api/v1/payments/{payment_id}/execute"): Permission.PAYMENTS_EXECUTE,
     ("GET", "/api/v1/transactions"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/transactions/{transaction_id}"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/ledger-entries"): Permission.LEDGER_READ,
@@ -114,6 +115,9 @@ _EXPECTED_ALLOWED_PRINCIPALS: dict[tuple[str, str], frozenset[PrincipalType]] = 
     ),
     ("POST", "/api/v1/payments/{payment_id}/review"): frozenset(
         {PrincipalType.APPROVER}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/execute"): frozenset(
+        {PrincipalType.OPERATOR, PrincipalType.ADMIN}
     ),
     ("GET", "/api/v1/transactions"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("GET", "/api/v1/transactions/{transaction_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
@@ -383,6 +387,10 @@ def _concrete_path_and_payload(method: str, path: str) -> tuple[str, dict[str, A
         return concrete_path, {
             "decision": "rejected",
             "decision_reason": "Matrix Gate A review check",
+        }
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/execute":
+        return concrete_path, {
+            "execution_idempotency_key": f"exec-mat-{uuid.uuid4().hex[:10]}",
         }
     if method == "POST" and path == "/api/v1/approvals/{approval_id}/revoke":
         return concrete_path, {"revocation_reason": "Matrix revocation check"}
