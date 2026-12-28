@@ -1,4 +1,4 @@
-"""Domain service for Stage 4C human approvals and Gate A exception reviews.
+"""Domain service for Stage 4C/4D human approvals and Gate A/B independent reviews.
 
 Connects the Stage 4B approval foundation (``Approval``, ``ReviewClearance``,
 ``ApprovalSigner``, ``ApprovalKeyring``, and SoD validators) to transactional
@@ -12,10 +12,11 @@ All actor identities come exclusively from authenticated, server-verified
 unmasked beneficiary bank coordinates are ever exposed in API responses,
 exceptions, or audit events.
 
-Scope boundary (Stage 4C):
-- Gate B pre-execution review clearance (``approved`` payments) is deferred to
-  Stage 4D and fails closed with ``InvalidStateTransitionError``.
-- Payment execution, recovery, and reversal belong to Stages 4E/4F.
+Scope boundary (Stage 4D):
+- Gate A exception review handles ``pending_review`` payments.
+- Gate B pre-execution review is mandatory for every ``approved`` payment.
+- Neither Gate A nor Gate B executes payments; execution, recovery, and
+  reversal belong to Stages 4E/4F.
 """
 
 from dataclasses import dataclass
@@ -45,6 +46,7 @@ from app.approvals import (
     is_expired,
     validate_approval_sod,
     validate_gate_a_review_sod,
+    validate_gate_b_review_sod,
 )
 from app.auth import Permission, Principal, PrincipalType
 from app.exceptions import (
@@ -89,6 +91,7 @@ from app.schemas.approval import (
     ApprovalRevokeRequest,
     ApprovalRevokeResponse,
     GateAReviewResponse,
+    GateBReviewResponse,
     PaymentApprovalResponse,
     PaymentApproveRequest,
     PaymentRejectRequest,
@@ -519,6 +522,55 @@ class ApprovalService:
                 ReviewClearance.status == ReviewClearanceStatus.CLEARED.value,
             )
         )
+
+    @staticmethod
+    def _lock_review_clearances_ordered(
+        session: Session,
+        payment_id: uuid.UUID,
+    ) -> list[ReviewClearance]:
+        """Lock all ReviewClearance rows for ``payment_id`` in ascending UUID order."""
+        try:
+            return list(
+                session.scalars(
+                    select(ReviewClearance)
+                    .where(ReviewClearance.payment_id == payment_id)
+                    .order_by(ReviewClearance.id.asc())
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                ).all()
+            )
+        except SQLAlchemyError as exc:
+            session.rollback()
+            raise map_sqlalchemy_error(exc) from None
+
+    @staticmethod
+    def _lock_approval_row(
+        session: Session,
+        approval_id: uuid.UUID,
+    ) -> Approval | None:
+        """Lock a single Approval row with ``populate_existing=True``."""
+        try:
+            return session.scalar(
+                select(Approval)
+                .where(Approval.id == approval_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        except SQLAlchemyError as exc:
+            session.rollback()
+            raise map_sqlalchemy_error(exc) from None
+
+    @staticmethod
+    def _find_cleared_gate_a_from_rows(
+        review_rows: list[ReviewClearance],
+    ) -> ReviewClearance | None:
+        for rc in review_rows:
+            if (
+                rc.review_phase == ReviewPhase.GATEWAY_EXCEPTION_REVIEW.value
+                and rc.status == ReviewClearanceStatus.CLEARED.value
+            ):
+                return rc
+        return None
 
     @staticmethod
     def _verify_stage3_invariants_for_approval(
@@ -995,6 +1047,8 @@ class ApprovalService:
         beneficiary: Beneficiary,
         approval_keyring: ApprovalKeyring | None,
         evaluated_at: datetime,
+        gate_a_review_override: ReviewClearance | None = None,
+        use_gate_a_review_override: bool = False,
     ) -> CanonicalApprovalPayload:
         """Validate binding, lifecycle state, expiry, canonical payload, HMAC signature, and SoD."""
         if approval.payment_id != payment.id or payment.approval_id != approval.id:
@@ -1038,6 +1092,20 @@ class ApprovalService:
         if gateway_audit is None or gateway_audit.payment_id != payment.id:
             raise ApprovalSignatureError(
                 "Linked gateway decision audit event is missing or mismatched."
+            )
+        if gateway_audit.event_type == "gateway.payment.allowed":
+            if gateway_audit.outcome != AuditOutcome.ALLOWED.value:
+                raise ApprovalSignatureError(
+                    "Linked gateway.payment.allowed audit event has invalid outcome."
+                )
+        elif gateway_audit.event_type == "gateway.payment.review_required":
+            if gateway_audit.outcome != AuditOutcome.INFO.value:
+                raise ApprovalSignatureError(
+                    "Linked gateway.payment.review_required audit event has invalid outcome."
+                )
+        else:
+            raise ApprovalSignatureError(
+                "Linked gateway decision audit event does not authorize approval."
             )
         policy_version, policy_hash = _extract_gateway_policy_binding(gateway_audit)
 
@@ -1087,7 +1155,11 @@ class ApprovalService:
                 "Proposer cannot approve their own payment (P != A).",
                 rule_code="SOD_PROPOSER_SELF_APPROVAL",
             )
-        gate_a_review = cls._get_cleared_gate_a_review(session, payment.id)
+        gate_a_review = (
+            gate_a_review_override
+            if use_gate_a_review_override
+            else cls._get_cleared_gate_a_review(session, payment.id)
+        )
         if (
             gateway_audit.event_type == "gateway.payment.review_required"
             and gate_a_review is None
@@ -1547,7 +1619,7 @@ class ApprovalService:
             raise NotFoundError(f"Payment {payment_id} was not found.")
         if payment.status == PaymentStatus.APPROVED.value:
             raise InvalidStateTransitionError(
-                "Gate B pre-execution review package is not enabled in Stage 4C (deferred to Stage 4D)."
+                "Payment is in 'approved' status; use Gate B pre-execution review instead of Gate A."
             )
         if payment.status != PaymentStatus.PENDING_REVIEW.value:
             raise InvalidStateTransitionError(
@@ -1683,34 +1755,22 @@ class ApprovalService:
         )
 
     @classmethod
-    def submit_gate_a_review(
+    def _submit_gate_a_review_locked(
         cls,
         session: Session,
-        payment_id: uuid.UUID,
-        data: PaymentReviewRequest,
-        principal: Principal,
         *,
+        graph: _LockedPaymentGraph,
+        data: PaymentReviewRequest,
+        reviewer: Principal,
         review_ttl_seconds: int = DEFAULT_REVIEW_TTL_SECONDS,
-        correlation_id: str | None = None,
+        resolved_corr: str | None = None,
     ) -> GateAReviewResponse:
-        """Persist a Gate A exception review decision (``pending_review -> gateway_approved | rejected``).
-
-        Never approves or executes a payment. Gate B pre-execution review
-        (``approved`` payments) is deferred to Stage 4D and fails closed.
-        """
-        reviewer = _require_approver_permission(
-            principal,
-            required_permission=Permission.PAYMENTS_REVIEW,
-            role_label="Gate A exception review",
-        )
-        resolved_corr = _normalize_correlation_id(correlation_id)
-
-        graph = cls._lock_payment_graph(session, payment_id)
+        """Persist a Gate A review decision assuming canonical locks are already held."""
         payment = graph.payment
 
         if payment.status == PaymentStatus.APPROVED.value:
             raise InvalidStateTransitionError(
-                "Gate B pre-execution review clearance is not enabled in Stage 4C (deferred to Stage 4D)."
+                "Payment is in 'approved' status; use Gate B pre-execution review instead of Gate A."
             )
         if payment.status != PaymentStatus.PENDING_REVIEW.value:
             raise InvalidStateTransitionError(
@@ -1897,4 +1957,976 @@ class ApprovalService:
                 evaluated_at=reviewed_at,
             ),
             reservation_released=reservation_released,
+        )
+
+    @classmethod
+    def submit_gate_a_review(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+        data: PaymentReviewRequest,
+        principal: Principal,
+        *,
+        review_ttl_seconds: int = DEFAULT_REVIEW_TTL_SECONDS,
+        correlation_id: str | None = None,
+    ) -> GateAReviewResponse:
+        """Persist a Gate A exception review decision (``pending_review -> gateway_approved | rejected``).
+
+        Never approves or executes a payment. For Gate B pre-execution review
+        (``approved`` payments), use ``submit_gate_b_review`` or ``submit_review``.
+        """
+        reviewer = _require_approver_permission(
+            principal,
+            required_permission=Permission.PAYMENTS_REVIEW,
+            role_label="Gate A exception review",
+        )
+        resolved_corr = _normalize_correlation_id(correlation_id)
+        graph = cls._lock_payment_graph(session, payment_id)
+        return cls._submit_gate_a_review_locked(
+            session,
+            graph=graph,
+            data=data,
+            reviewer=reviewer,
+            review_ttl_seconds=review_ttl_seconds,
+            resolved_corr=resolved_corr,
+        )
+
+    @staticmethod
+    def _select_latest_gate_b_review(
+        review_rows: list[ReviewClearance],
+    ) -> ReviewClearance | None:
+        gate_b_rows = [
+            rc
+            for rc in review_rows
+            if rc.review_phase == ReviewPhase.PRE_EXECUTION_REVIEW.value
+        ]
+        if not gate_b_rows:
+            return None
+        for status_pref in (
+            ReviewClearanceStatus.CLEARED.value,
+            ReviewClearanceStatus.CONSUMED.value,
+            ReviewClearanceStatus.REJECTED.value,
+        ):
+            matching = [rc for rc in gate_b_rows if rc.status == status_pref]
+            if matching:
+                return max(
+                    matching,
+                    key=lambda rc: (
+                        _require_utc(rc.reviewed_at, label="reviewed_at"),
+                        str(rc.id),
+                    ),
+                )
+        return max(
+            gate_b_rows,
+            key=lambda rc: (
+                _require_utc(rc.reviewed_at, label="reviewed_at"),
+                str(rc.id),
+            ),
+        )
+
+    @classmethod
+    def get_gate_b_review_status(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+    ) -> ReviewClearanceRead | None:
+        """Return the latest Gate B review clearance status for ``payment_id`` (read-only)."""
+        payment = session.get(Payment, payment_id)
+        if payment is None:
+            raise NotFoundError(f"Payment {payment_id} was not found.")
+        rows = list(
+            session.scalars(
+                select(ReviewClearance).where(
+                    ReviewClearance.payment_id == payment_id,
+                    ReviewClearance.review_phase
+                    == ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                )
+            ).all()
+        )
+        selected = cls._select_latest_gate_b_review(rows)
+        if selected is None:
+            return None
+        return _to_review_clearance_read(selected, evaluated_at=clock.utc_now())
+
+    @classmethod
+    def get_gate_b_review_package(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+        principal: Principal,
+        *,
+        approval_keyring: ApprovalKeyring | None = None,
+    ) -> ReviewPackageRead:
+        """Build masked Gate B pre-execution review package for an ``approved`` payment."""
+        reviewer = _require_approver_permission(
+            principal,
+            required_permission=Permission.PAYMENTS_REVIEW,
+            role_label="Gate B review package inspection",
+        )
+
+        payment = session.get(Payment, payment_id)
+        if payment is None:
+            raise NotFoundError(f"Payment {payment_id} was not found.")
+        if payment.status == PaymentStatus.PENDING_REVIEW.value:
+            raise InvalidStateTransitionError(
+                "Payment is in 'pending_review' status; use Gate A review package instead of Gate B."
+            )
+        if payment.status != PaymentStatus.APPROVED.value:
+            raise InvalidStateTransitionError(
+                f"Payment in status {payment.status!r} is not eligible for Gate B review."
+            )
+        if payment.gateway_decision_audit_id is None:
+            raise ConflictError("Payment lacks required gateway_decision_audit_id.")
+        if payment.approval_id is None:
+            raise ConflictError("Approved payment lacks required approval_id.")
+
+        account = session.get(Account, payment.source_account_id)
+        invoice = session.get(Invoice, payment.invoice_id)
+        beneficiary = session.get(Beneficiary, payment.beneficiary_id)
+        gateway_audit = session.get(AuditEvent, payment.gateway_decision_audit_id)
+        approval = session.get(Approval, payment.approval_id)
+        if None in (account, invoice, beneficiary, gateway_audit, approval):
+            raise ConflictError("Payment Gate B review evidence records are incomplete.")
+        assert account is not None
+        assert invoice is not None
+        assert beneficiary is not None
+        assert gateway_audit is not None
+        assert approval is not None
+
+        if approval.payment_id != payment.id:
+            raise ConflictError("Linked approval does not belong to this payment.")
+        if approval.gateway_decision_audit_id != gateway_audit.id:
+            raise ConflictError(
+                "Linked approval gateway_decision_audit_id does not match payment."
+            )
+        if gateway_audit.payment_id != payment.id:
+            raise ConflictError(
+                "Linked gateway decision audit event does not belong to this payment."
+            )
+
+        now = clock.utc_now()
+        review_rows = list(
+            session.scalars(
+                select(ReviewClearance)
+                .where(ReviewClearance.payment_id == payment.id)
+                .order_by(ReviewClearance.id.asc())
+            ).all()
+        )
+        gate_a_review = cls._find_cleared_gate_a_from_rows(review_rows)
+        latest_gate_b = cls._select_latest_gate_b_review(review_rows)
+
+        approval_verification: Literal[
+            "valid",
+            "invalid",
+            "expired",
+            "key_unavailable",
+            "not_active",
+        ] = "not_active"
+        if approval.status == ApprovalStatus.ACTIVE.value:
+            expires_utc = _require_utc(approval.expires_at, label="expires_at")
+            if is_expired(expires_at=expires_utc, evaluated_at=now):
+                approval_verification = "expired"
+            elif approval_keyring is None:
+                approval_verification = "key_unavailable"
+            else:
+                try:
+                    cls._verify_approval_internal(
+                        session=session,
+                        approval=approval,
+                        payment=payment,
+                        account=account,
+                        invoice=invoice,
+                        beneficiary=beneficiary,
+                        approval_keyring=approval_keyring,
+                        evaluated_at=now,
+                        gate_a_review_override=gate_a_review,
+                        use_gate_a_review_override=True,
+                    )
+                    approval_verification = "valid"
+                except ApprovalExpiredError:
+                    approval_verification = "expired"
+                except ApprovalKeyUnavailableError:
+                    approval_verification = "key_unavailable"
+                except (
+                    ApprovalSignatureError,
+                    ConflictError,
+                    SeparationOfDutiesError,
+                    ValidationDomainError,
+                ):
+                    approval_verification = "invalid"
+        elif approval.status == ApprovalStatus.EXPIRED.value:
+            approval_verification = "expired"
+
+        policy_version, policy_hash = _extract_gateway_policy_binding(gateway_audit)
+        active_reserved_minor = ReservationService.get_active_reserved_minor(
+            session, account.id
+        )
+        reservation = ReservationService.get_by_payment_id(session, payment.id)
+
+        sod_eligible = True
+        violated_rule_code: str | None = None
+        sod_reason: str | None = None
+        try:
+            validate_gate_b_review_sod(
+                proposer_id=payment.proposed_by_id,
+                approver_id=approval.approver_id,
+                reviewer_principal=reviewer,
+                gate_a_reviewer_id=(
+                    gate_a_review.reviewer_id if gate_a_review is not None else None
+                ),
+            )
+        except SeparationOfDutiesError as exc:
+            sod_eligible = False
+            violated_rule_code = exc.rule_code
+            sod_reason = str(exc)
+
+        details = gateway_audit.details if isinstance(gateway_audit.details, dict) else {}
+        is_overdue = (
+            invoice.status == InvoiceStatus.OPEN.value
+            and now.date() > invoice.due_date
+        )
+
+        return ReviewPackageRead(
+            review_phase=ReviewPhase.PRE_EXECUTION_REVIEW,
+            bound_payload_hash=approval.payload_hash,
+            payment=ReviewPackagePaymentSummary(
+                id=payment.id,
+                payment_reference=payment.payment_reference,
+                status=PaymentStatus(payment.status),
+                amount_minor=payment.amount_minor,
+                amount_formatted=Money(payment.amount_minor, payment.currency).format(),
+                currency=payment.currency,
+                purpose=payment.purpose,
+                proposed_by_type=payment.proposed_by_type,
+                proposed_by_id=payment.proposed_by_id,
+                created_at=_require_utc(payment.created_at, label="created_at"),
+            ),
+            invoice=ReviewPackageInvoiceSummary(
+                id=invoice.id,
+                invoice_number=invoice.invoice_number,
+                status=InvoiceStatus(invoice.status),
+                amount_minor=invoice.amount_minor,
+                currency=invoice.currency,
+                issued_date=invoice.issued_date,
+                due_date=invoice.due_date,
+                is_overdue=is_overdue,
+            ),
+            beneficiary=ReviewPackageBeneficiarySummary(
+                id=beneficiary.id,
+                beneficiary_code=beneficiary.beneficiary_code,
+                display_name=beneficiary.display_name,
+                bank_name=beneficiary.bank_name,
+                masked_bank_account_number=mask_bank_account_number(
+                    beneficiary.bank_account_number
+                ),
+                status=BeneficiaryStatus(beneficiary.status),
+                is_allowlisted=beneficiary.is_allowlisted,
+                allowlisted_at=_to_utc_datetime(beneficiary.allowlisted_at),
+                currency=beneficiary.currency,
+                bank_coordinates_hash=_compute_bank_coords_hash(beneficiary),
+            ),
+            source_account=ReviewPackageAccountSummary(
+                id=account.id,
+                account_number=account.account_number,
+                account_type=AccountType(account.account_type),
+                status=AccountStatus(account.status),
+                currency=account.currency,
+                balance_minor=account.balance_minor,
+                active_reserved_minor=active_reserved_minor,
+                available_balance_minor=account.balance_minor - active_reserved_minor,
+            ),
+            gateway_decision=ReviewPackageGatewaySummary(
+                gateway_decision_audit_id=gateway_audit.id,
+                event_type=gateway_audit.event_type,
+                policy_config_version=policy_version,
+                policy_config_hash=policy_hash,
+                reason_codes=_extract_str_tuple(details.get("reason_codes")),
+                policy_reason_codes=_extract_str_tuple(details.get("policy_reason_codes")),
+                reservation_id=reservation.id if reservation is not None else None,
+                reservation_status=(
+                    PaymentReservationStatus(reservation.status)
+                    if reservation is not None
+                    else None
+                ),
+            ),
+            sod_eligibility=ReviewPackageSodSummary(
+                reviewer_id=reviewer.principal_id,
+                is_eligible=sod_eligible,
+                violated_rule_code=violated_rule_code,
+                reason=sod_reason,
+            ),
+            approval=_to_approval_read(
+                approval,
+                evaluated_at=now,
+                verification_status=approval_verification,
+            ),
+            gate_a_clearance=(
+                _to_review_clearance_read(gate_a_review, evaluated_at=now)
+                if gate_a_review is not None
+                else None
+            ),
+            active_review_clearance=(
+                _to_review_clearance_read(latest_gate_b, evaluated_at=now)
+                if latest_gate_b is not None
+                else None
+            ),
+        )
+
+    @classmethod
+    def get_review_package(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+        principal: Principal,
+        *,
+        approval_keyring: ApprovalKeyring | None = None,
+    ) -> ReviewPackageRead:
+        """Dispatch review-package retrieval strictly from persisted payment status."""
+        _require_approver_permission(
+            principal,
+            required_permission=Permission.PAYMENTS_REVIEW,
+            role_label="review package inspection",
+        )
+        payment = session.get(Payment, payment_id)
+        if payment is None:
+            raise NotFoundError(f"Payment {payment_id} was not found.")
+        if payment.status == PaymentStatus.PENDING_REVIEW.value:
+            return cls.get_gate_a_review_package(session, payment_id, principal)
+        if payment.status == PaymentStatus.APPROVED.value:
+            return cls.get_gate_b_review_package(
+                session,
+                payment_id,
+                principal,
+                approval_keyring=approval_keyring,
+            )
+        raise InvalidStateTransitionError(
+            f"Payment in status {payment.status!r} is not eligible for review; "
+            "only 'pending_review' (Gate A) or 'approved' (Gate B) payments have review packages."
+        )
+
+    @classmethod
+    def _expire_stale_gate_b_clearances(
+        cls,
+        session: Session,
+        *,
+        stale_reviews: list[ReviewClearance],
+        payment: Payment,
+        approval: Approval,
+        reviewer: Principal,
+        evaluated_at: datetime,
+        correlation_id: str | None,
+    ) -> list[uuid.UUID]:
+        expired_ids: list[uuid.UUID] = []
+        for stale in stale_reviews:
+            stale.status = ReviewClearanceStatus.EXPIRED.value
+            stale.updated_at = evaluated_at
+            expired_ids.append(stale.id)
+            AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.review.expired",
+                    outcome=AuditOutcome.INFO,
+                    actor_type=reviewer.principal_type.value,
+                    actor_id=reviewer.principal_id,
+                    correlation_id=correlation_id,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details={
+                        "payment_reference": payment.payment_reference,
+                        "review_clearance_id": stale.id,
+                        "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                        "approval_id": approval.id,
+                        "bound_payload_hash": stale.bound_payload_hash,
+                        "expires_at": _require_utc(stale.expires_at, label="expires_at"),
+                        "evaluated_at": evaluated_at,
+                    },
+                ),
+            )
+        if stale_reviews:
+            flush_session(
+                session,
+                conflict_message="Expired Gate B review transition conflicts with concurrent update.",
+                validation_message="Expired Gate B review transition violates domain constraints.",
+            )
+        return expired_ids
+
+    @classmethod
+    def _submit_gate_b_review_locked(
+        cls,
+        session: Session,
+        *,
+        graph: _LockedPaymentGraph,
+        data: PaymentReviewRequest,
+        reviewer: Principal,
+        approval_keyring: ApprovalKeyring | None,
+        review_ttl_seconds: int = DEFAULT_REVIEW_TTL_SECONDS,
+        policy_config: PolicyConfiguration | None = None,
+        resolved_corr: str | None = None,
+    ) -> GateBReviewResponse:
+        """Persist a mandatory Gate B review decision under canonical locks."""
+        payment = graph.payment
+        payment_id_val = payment.id
+        payment_ref = payment.payment_reference
+        account_id_val = payment.source_account_id
+
+        if payment.status == PaymentStatus.PENDING_REVIEW.value:
+            raise InvalidStateTransitionError(
+                "Payment is in 'pending_review' status; use Gate A exception review instead of Gate B."
+            )
+        if payment.status != PaymentStatus.APPROVED.value:
+            raise InvalidStateTransitionError(
+                f"Cannot perform Gate B review on payment in status {payment.status!r}; "
+                "only 'approved' payments are eligible."
+            )
+        if payment.gateway_decision_audit_id is None:
+            raise ConflictError("Payment lacks required gateway_decision_audit_id.")
+        if payment.approval_id is None:
+            raise ConflictError("Approved payment lacks required approval_id.")
+
+        # Canonical step 6: lock Approval row.
+        approval = cls._lock_approval_row(session, payment.approval_id)
+        if approval is None:
+            raise NotFoundError(f"Approval {payment.approval_id} was not found.")
+        approval_id_val = approval.id
+        approval_key_id = approval.key_id
+        approval_status_val = approval.status
+
+        if approval.payment_id != payment.id or payment.approval_id != approval.id:
+            raise ApprovalSignatureError(
+                "Approval does not belong to the specified payment."
+            )
+        if approval.gateway_decision_audit_id != payment.gateway_decision_audit_id:
+            raise ConflictError(
+                "Approval gateway_decision_audit_id does not match payment."
+            )
+
+        # Canonical step 7: lock all ReviewClearance rows in ascending UUID order.
+        review_rows = cls._lock_review_clearances_ordered(session, payment.id)
+        gate_a_review = cls._find_cleared_gate_a_from_rows(review_rows)
+        ga_reviewer_id = gate_a_review.reviewer_id if gate_a_review is not None else None
+        ga_review_id = gate_a_review.id if gate_a_review is not None else None
+
+        evaluated_at = clock.utc_now()
+        is_cleared = data.decision == "cleared"
+
+        # Check existing Gate B review rows before proceeding.
+        stale_gate_b_reviews: list[ReviewClearance] = []
+        for rc in review_rows:
+            if rc.review_phase != ReviewPhase.PRE_EXECUTION_REVIEW.value:
+                continue
+            if rc.status == ReviewClearanceStatus.CONSUMED.value:
+                raise ConflictError(
+                    "Payment already has a consumed Gate B review clearance."
+                )
+            if rc.status == ReviewClearanceStatus.REJECTED.value:
+                raise ConflictError(
+                    "Payment already has a terminal Gate B rejection."
+                )
+            if rc.status == ReviewClearanceStatus.CLEARED.value:
+                rc_expires_utc = _require_utc(rc.expires_at, label="expires_at")
+                if not is_expired(expires_at=rc_expires_utc, evaluated_at=evaluated_at):
+                    if is_cleared:
+                        raise ConflictError(
+                            "Payment already has an active Gate B review clearance."
+                        )
+                    raise ConflictError(
+                        "Payment already has an active Gate B review clearance; "
+                        "revoke the approval or cancel the payment instead."
+                    )
+                stale_gate_b_reviews.append(rc)
+
+        # Enforce Gate B Separation of Duties (P != R, A != R, and P/A/R != GA if Gate A ran).
+        try:
+            validate_gate_b_review_sod(
+                proposer_id=payment.proposed_by_id,
+                approver_id=approval.approver_id,
+                reviewer_principal=reviewer,
+                gate_a_reviewer_id=ga_reviewer_id,
+            )
+        except SeparationOfDutiesError as exc:
+            _record_separate_audit_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.sod.denied",
+                    outcome=AuditOutcome.DENIED,
+                    actor_type=reviewer.principal_type.value,
+                    actor_id=reviewer.principal_id,
+                    correlation_id=resolved_corr,
+                    account_id=account_id_val,
+                    payment_id=payment_id_val,
+                    details={
+                        "operation": "gate_b_review",
+                        "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                        "approval_id": approval_id_val,
+                        "rule_code": exc.rule_code,
+                        "payment_reference": payment_ref,
+                    },
+                ),
+            )
+            raise
+
+        # Verify approval lifecycle & expiry (lazy expiry: never turn expired into revoked).
+        if approval.status == ApprovalStatus.CONSUMED.value:
+            raise ConflictError("Approval has already been consumed.")
+        if approval.status == ApprovalStatus.REVOKED.value:
+            raise ConflictError("Approval has been revoked and cannot be reviewed.")
+        if approval.status == ApprovalStatus.EXPIRED.value:
+            raise ApprovalExpiredError("Approval has expired and cannot be reviewed.")
+        if approval.status != ApprovalStatus.ACTIVE.value:
+            raise ConflictError(f"Approval is in invalid status {approval.status!r}.")
+        if approval.consumed_at is not None or approval.revoked_at is not None:
+            raise ConflictError(
+                "Approval lifecycle timestamps indicate prior consumption or revocation."
+            )
+        approval_expires_utc = _require_utc(approval.expires_at, label="expires_at")
+        if is_expired(expires_at=approval_expires_utc, evaluated_at=evaluated_at):
+            _record_separate_audit_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.approval.expired",
+                    outcome=AuditOutcome.DENIED,
+                    actor_type=reviewer.principal_type.value,
+                    actor_id=reviewer.principal_id,
+                    correlation_id=resolved_corr,
+                    account_id=account_id_val,
+                    payment_id=payment_id_val,
+                    details={
+                        "operation": "gate_b_review",
+                        "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                        "approval_id": approval_id_val,
+                        "key_id": approval_key_id,
+                        "approval_status": approval_status_val,
+                        "expires_at": approval_expires_utc,
+                        "evaluated_at": evaluated_at,
+                    },
+                ),
+            )
+            raise ApprovalExpiredError(
+                "Approval has expired and cannot receive Gate B review."
+            )
+
+        if is_cleared and data.expected_payload_hash is None:
+            raise ValidationDomainError(
+                "expected_payload_hash is required when clearing Gate B review."
+            )
+
+        if data.expected_payload_hash is not None and not _sha256_digests_equal(
+            data.expected_payload_hash, approval.payload_hash
+        ):
+            raise ConflictError(
+                "expected_payload_hash does not match the bound approval payload_hash."
+            )
+
+        gateway_audit = session.get(AuditEvent, payment.gateway_decision_audit_id)
+        if gateway_audit is None or gateway_audit.payment_id != payment.id:
+            raise ConflictError("Linked gateway decision audit event is missing or mismatched.")
+
+        if is_cleared:
+            try:
+                # Re-verify signature, keyring, canonical payload, expiry, and Gate A binding.
+                cls._verify_approval_internal(
+                    session=session,
+                    approval=approval,
+                    payment=payment,
+                    account=graph.account,
+                    invoice=graph.invoice,
+                    beneficiary=graph.beneficiary,
+                    approval_keyring=approval_keyring,
+                    evaluated_at=evaluated_at,
+                    gate_a_review_override=gate_a_review,
+                    use_gate_a_review_override=True,
+                )
+                # Re-verify Gateway decision, Gate A expiry/binding, and live banking invariants.
+                cls._verify_stage3_invariants_for_approval(
+                    graph=graph,
+                    gateway_audit=gateway_audit,
+                    gate_a_review=gate_a_review,
+                    policy_config=policy_config,
+                    evaluated_at=evaluated_at,
+                )
+            except (
+                ApprovalExpiredError,
+                ApprovalKeyUnavailableError,
+                ApprovalSignatureError,
+                SeparationOfDutiesError,
+            ) as exc:
+                if isinstance(exc, ApprovalKeyUnavailableError):
+                    err_event_type = "payment.approval.key_untrusted"
+                    err_outcome = AuditOutcome.ERROR
+                elif isinstance(exc, ApprovalExpiredError):
+                    err_event_type = (
+                        "payment.review.denied"
+                        if "Gate A" in str(exc)
+                        else "payment.approval.expired"
+                    )
+                    err_outcome = AuditOutcome.DENIED
+                elif isinstance(exc, SeparationOfDutiesError):
+                    err_event_type = "payment.sod.denied"
+                    err_outcome = AuditOutcome.DENIED
+                else:
+                    err_event_type = "payment.approval.verification_failed"
+                    err_outcome = AuditOutcome.DENIED
+                err_details: dict[str, object] = {
+                    "operation": "gate_b_review",
+                    "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                    "approval_id": approval_id_val,
+                    "key_id": approval_key_id,
+                    "approval_status": approval_status_val,
+                    "error_type": type(exc).__name__,
+                }
+                if isinstance(exc, SeparationOfDutiesError):
+                    err_details["rule_code"] = exc.rule_code
+                _record_separate_audit_event(
+                    session,
+                    AuditEventCreate(
+                        event_type=err_event_type,
+                        outcome=err_outcome,
+                        actor_type=reviewer.principal_type.value,
+                        actor_id=reviewer.principal_id,
+                        correlation_id=resolved_corr,
+                        account_id=account_id_val,
+                        payment_id=payment_id_val,
+                        details=err_details,
+                    ),
+                )
+                raise
+
+            # Clearance expiry is strictly min(reviewed_at + review_ttl, approval.expires_at).
+            expires_at = compute_review_expiry(
+                reviewed_at=evaluated_at,
+                review_ttl_seconds=review_ttl_seconds,
+                approval_expires_at=approval_expires_utc,
+            )
+            review_id = uuid.uuid4()
+            try:
+                expired_ids = cls._expire_stale_gate_b_clearances(
+                    session,
+                    stale_reviews=stale_gate_b_reviews,
+                    payment=payment,
+                    approval=approval,
+                    reviewer=reviewer,
+                    evaluated_at=evaluated_at,
+                    correlation_id=resolved_corr,
+                )
+
+                review_audit = AuditService.append_event(
+                    session,
+                    AuditEventCreate(
+                        event_type="payment.review.cleared",
+                        outcome=AuditOutcome.ALLOWED,
+                        actor_type=reviewer.principal_type.value,
+                        actor_id=reviewer.principal_id,
+                        correlation_id=resolved_corr,
+                        account_id=payment.source_account_id,
+                        payment_id=payment.id,
+                        details={
+                            "payment_reference": payment.payment_reference,
+                            "review_clearance_id": review_id,
+                            "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                            "approval_id": approval.id,
+                            "bound_payload_hash": approval.payload_hash,
+                            "gateway_decision_audit_id": gateway_audit.id,
+                            "gate_a_review_id": ga_review_id,
+                            "decision": ReviewClearanceStatus.CLEARED.value,
+                            "decision_reason": data.decision_reason,
+                            "reviewed_at": evaluated_at,
+                            "expires_at": expires_at,
+                            "approval_expires_at": approval_expires_utc,
+                            "from_status": PaymentStatus.APPROVED.value,
+                            "to_status": PaymentStatus.APPROVED.value,
+                            "expired_review_clearance_ids": expired_ids,
+                        },
+                    ),
+                )
+
+                review_record = ReviewClearance(
+                    id=review_id,
+                    payment_id=payment.id,
+                    review_phase=ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                    approval_id=approval.id,
+                    gateway_decision_audit_id=gateway_audit.id,
+                    bound_payload_hash=approval.payload_hash,
+                    reviewer_type=reviewer.principal_type.value,
+                    reviewer_id=reviewer.principal_id,
+                    status=ReviewClearanceStatus.CLEARED.value,
+                    decision_reason=data.decision_reason,
+                    reviewed_at=evaluated_at,
+                    expires_at=expires_at,
+                    invalidated_at=None,
+                    invalidation_reason=None,
+                    consumed_at=None,
+                    audit_event_id=review_audit.id,
+                    updated_at=evaluated_at,
+                )
+                session.add(review_record)
+                flush_session(
+                    session,
+                    conflict_message="Payment already has an active Gate B review clearance.",
+                    validation_message="Gate B review clearance violates domain constraints.",
+                )
+                commit_session(
+                    session,
+                    conflict_message="Payment already has an active Gate B review clearance.",
+                    validation_message="Gate B review clearance violates domain constraints.",
+                )
+            except Exception:
+                session.rollback()
+                raise
+
+            return GateBReviewResponse(
+                payment_id=payment.id,
+                payment_reference=payment.payment_reference,
+                payment_status=PaymentStatus(payment.status),
+                review_clearance=_to_review_clearance_read(
+                    review_record,
+                    evaluated_at=evaluated_at,
+                ),
+                approval_id=approval.id,
+                approval_status=ApprovalStatus(approval.status),
+                approval_revoked=False,
+                reservation_released=False,
+                expired_review_clearance_ids=tuple(expired_ids),
+            )
+
+        # Gate B Rejection path: approved -> rejected, revoke active approval, release hold.
+        expires_at = compute_review_expiry(
+            reviewed_at=evaluated_at,
+            review_ttl_seconds=review_ttl_seconds,
+            approval_expires_at=approval_expires_utc,
+        )
+        review_id = uuid.uuid4()
+        reservation_released = False
+        released_reservation_id: uuid.UUID | None = None
+        try:
+            expired_ids = cls._expire_stale_gate_b_clearances(
+                session,
+                stale_reviews=stale_gate_b_reviews,
+                payment=payment,
+                approval=approval,
+                reviewer=reviewer,
+                evaluated_at=evaluated_at,
+                correlation_id=resolved_corr,
+            )
+
+            # Release reservation BEFORE emitting audit claiming reservation_released=True.
+            if graph.reservation is not None:
+                if graph.reservation.status != PaymentReservationStatus.ACTIVE.value:
+                    raise InvalidStateTransitionError(
+                        f"Cannot reject payment with reservation in status {graph.reservation.status!r}."
+                    )
+                gateway_actor = ActorContext.system(
+                    actor_id=_GATEWAY_ACTOR_ID,
+                    correlation_id=resolved_corr,
+                )
+                released = ReservationService.release_reservation(
+                    session,
+                    payment_id=payment.id,
+                    actor=gateway_actor,
+                )
+                reservation_released = True
+                released_reservation_id = released.id
+
+            review_audit = AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.review.rejected",
+                    outcome=AuditOutcome.DENIED,
+                    actor_type=reviewer.principal_type.value,
+                    actor_id=reviewer.principal_id,
+                    correlation_id=resolved_corr,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details={
+                        "payment_reference": payment.payment_reference,
+                        "review_clearance_id": review_id,
+                        "review_phase": ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                        "approval_id": approval.id,
+                        "bound_payload_hash": approval.payload_hash,
+                        "gateway_decision_audit_id": gateway_audit.id,
+                        "gate_a_review_id": ga_review_id,
+                        "decision": ReviewClearanceStatus.REJECTED.value,
+                        "decision_reason": data.decision_reason,
+                        "rejection_reason": data.decision_reason,
+                        "reviewed_at": evaluated_at,
+                        "expires_at": expires_at,
+                        "approval_expires_at": approval_expires_utc,
+                        "from_status": PaymentStatus.APPROVED.value,
+                        "to_status": PaymentStatus.REJECTED.value,
+                        "reservation_released": reservation_released,
+                        "reservation_id": released_reservation_id,
+                        "expired_review_clearance_ids": expired_ids,
+                    },
+                ),
+            )
+
+            # Insert ReviewClearance(status='rejected') BEFORE changing payment/approval status
+            # to satisfy PostgreSQL trigger fn_review_clearances_enforce_insert.
+            review_record = ReviewClearance(
+                id=review_id,
+                payment_id=payment.id,
+                review_phase=ReviewPhase.PRE_EXECUTION_REVIEW.value,
+                approval_id=approval.id,
+                gateway_decision_audit_id=gateway_audit.id,
+                bound_payload_hash=approval.payload_hash,
+                reviewer_type=reviewer.principal_type.value,
+                reviewer_id=reviewer.principal_id,
+                status=ReviewClearanceStatus.REJECTED.value,
+                decision_reason=data.decision_reason,
+                reviewed_at=evaluated_at,
+                expires_at=expires_at,
+                invalidated_at=None,
+                invalidation_reason=None,
+                consumed_at=None,
+                audit_event_id=review_audit.id,
+                updated_at=evaluated_at,
+            )
+            session.add(review_record)
+            flush_session(
+                session,
+                conflict_message="Gate B rejection conflicts with an existing review clearance.",
+                validation_message="Gate B rejection record violates domain constraints.",
+            )
+
+            approval.status = ApprovalStatus.REVOKED.value
+            approval.revoked_at = evaluated_at
+            approval.revocation_reason = data.decision_reason
+            approval.updated_at = evaluated_at
+            flush_session(
+                session,
+                conflict_message="Approval revocation during Gate B rejection conflicts with concurrent state.",
+                validation_message="Approval revocation during Gate B rejection violates domain constraints.",
+            )
+
+            AuditService.append_event(
+                session,
+                AuditEventCreate(
+                    event_type="payment.approval.revoked",
+                    outcome=AuditOutcome.INFO,
+                    actor_type=reviewer.principal_type.value,
+                    actor_id=reviewer.principal_id,
+                    correlation_id=resolved_corr,
+                    account_id=payment.source_account_id,
+                    payment_id=payment.id,
+                    details={
+                        "payment_reference": payment.payment_reference,
+                        "approval_id": approval.id,
+                        "key_id": approval.key_id,
+                        "payload_hash": approval.payload_hash,
+                        "revocation_kind": "gate_b_rejected",
+                        "revocation_reason": data.decision_reason,
+                        "review_clearance_id": review_id,
+                        "invalidated_review_clearance_ids": [],
+                        "expired_review_clearance_ids": expired_ids,
+                    },
+                ),
+            )
+
+            payment.status = PaymentStatus.REJECTED.value
+            payment.rejection_reason = data.decision_reason
+            payment.updated_at = evaluated_at
+            flush_session(
+                session,
+                validation_message="Gate B rejection payment transition violates domain constraints.",
+            )
+
+            commit_session(
+                session,
+                conflict_message="Gate B rejection conflicts with a concurrent state change.",
+                validation_message="Gate B rejection violates domain constraints.",
+            )
+        except Exception:
+            session.rollback()
+            raise
+
+        return GateBReviewResponse(
+            payment_id=payment.id,
+            payment_reference=payment.payment_reference,
+            payment_status=PaymentStatus(payment.status),
+            review_clearance=_to_review_clearance_read(
+                review_record,
+                evaluated_at=evaluated_at,
+            ),
+            approval_id=approval.id,
+            approval_status=ApprovalStatus(approval.status),
+            approval_revoked=True,
+            reservation_released=reservation_released,
+            expired_review_clearance_ids=tuple(expired_ids),
+        )
+
+    @classmethod
+    def submit_gate_b_review(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+        data: PaymentReviewRequest,
+        principal: Principal,
+        *,
+        approval_keyring: ApprovalKeyring | None,
+        review_ttl_seconds: int = DEFAULT_REVIEW_TTL_SECONDS,
+        policy_config: PolicyConfiguration | None = None,
+        correlation_id: str | None = None,
+    ) -> GateBReviewResponse:
+        """Persist a mandatory Gate B pre-execution review decision on an ``approved`` payment."""
+        reviewer = _require_approver_permission(
+            principal,
+            required_permission=Permission.PAYMENTS_REVIEW,
+            role_label="Gate B pre-execution review",
+        )
+        resolved_corr = _normalize_correlation_id(correlation_id)
+        graph = cls._lock_payment_graph(session, payment_id)
+        return cls._submit_gate_b_review_locked(
+            session,
+            graph=graph,
+            data=data,
+            reviewer=reviewer,
+            approval_keyring=approval_keyring,
+            review_ttl_seconds=review_ttl_seconds,
+            policy_config=policy_config,
+            resolved_corr=resolved_corr,
+        )
+
+    @classmethod
+    def submit_review(
+        cls,
+        session: Session,
+        payment_id: uuid.UUID,
+        data: PaymentReviewRequest,
+        principal: Principal,
+        *,
+        approval_keyring: ApprovalKeyring | None,
+        review_ttl_seconds: int = DEFAULT_REVIEW_TTL_SECONDS,
+        policy_config: PolicyConfiguration | None = None,
+        correlation_id: str | None = None,
+    ) -> GateAReviewResponse | GateBReviewResponse:
+        """Dispatch Gate A or Gate B review strictly from the row-locked persisted payment status."""
+        reviewer = _require_approver_permission(
+            principal,
+            required_permission=Permission.PAYMENTS_REVIEW,
+            role_label="independent payment review",
+        )
+        resolved_corr = _normalize_correlation_id(correlation_id)
+        graph = cls._lock_payment_graph(session, payment_id)
+        if graph.payment.status == PaymentStatus.PENDING_REVIEW.value:
+            return cls._submit_gate_a_review_locked(
+                session,
+                graph=graph,
+                data=data,
+                reviewer=reviewer,
+                review_ttl_seconds=review_ttl_seconds,
+                resolved_corr=resolved_corr,
+            )
+        if graph.payment.status == PaymentStatus.APPROVED.value:
+            return cls._submit_gate_b_review_locked(
+                session,
+                graph=graph,
+                data=data,
+                reviewer=reviewer,
+                approval_keyring=approval_keyring,
+                review_ttl_seconds=review_ttl_seconds,
+                policy_config=policy_config,
+                resolved_corr=resolved_corr,
+            )
+        raise InvalidStateTransitionError(
+            f"Cannot review payment in status {graph.payment.status!r}; "
+            "only 'pending_review' (Gate A) or 'approved' (Gate B) payments are eligible."
         )

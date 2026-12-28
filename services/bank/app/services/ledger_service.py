@@ -1,5 +1,6 @@
 """Double-entry ledger posting, querying, and reconciliation domain service."""
 
+from datetime import datetime
 import hashlib
 import json
 import uuid
@@ -264,7 +265,7 @@ def _validate_account_pair_for_type(
             )
 
 
-def _execute_atomic_double_entry(
+def _post_double_entry_flush_only(
     session: Session,
     *,
     reference_code: str,
@@ -277,12 +278,16 @@ def _execute_atomic_double_entry(
     description: str | None,
     initiated_by: str,
     reverses_transaction_id: uuid.UUID | None,
-    actor: ActorContext,
-    audit_event_type: str,
-    audit_details: dict[str, object],
     request_fingerprint: str | None = None,
-) -> Transaction:
-    """Insert pending -> authorized -> executed tx, 2 balanced entries, and balances."""
+    current_attempt_id: uuid.UUID | None = None,
+    posted_at: datetime | None = None,
+) -> tuple[Transaction, datetime]:
+    """Insert pending -> authorized -> executed tx, 2 balanced entries, and balances WITHOUT committing.
+
+    Caller owns the enclosing database transaction boundary (``commit`` / ``rollback``)
+    and audit event insertion so business state, approvals, review clearances,
+    reservations, ledger postings, and audits commit atomically.
+    """
     new_src_balance = _apply_leg_balance_delta(
         source_account,
         entry_type=LedgerEntryType.DEBIT,
@@ -294,10 +299,11 @@ def _execute_atomic_double_entry(
         amount_minor=amount_minor,
     )
 
-    now = clock.utc_now()
+    now = clock.utc_now() if posted_at is None else posted_at
     tx = Transaction(
         reference_code=reference_code,
         idempotency_key=idempotency_key,
+        current_attempt_id=current_attempt_id or uuid.uuid4(),
         source_account_id=source_account.id,
         destination_account_id=destination_account.id,
         reverses_transaction_id=reverses_transaction_id,
@@ -356,6 +362,42 @@ def _execute_atomic_double_entry(
         session,
         conflict_message="Ledger posting conflicts with existing entries.",
         validation_message="Ledger posting violates double-entry constraints.",
+    )
+    return tx, now
+
+
+def _execute_atomic_double_entry(
+    session: Session,
+    *,
+    reference_code: str,
+    idempotency_key: str,
+    source_account: Account,
+    destination_account: Account,
+    transaction_type: TransactionType,
+    amount_minor: int,
+    currency: str,
+    description: str | None,
+    initiated_by: str,
+    reverses_transaction_id: uuid.UUID | None,
+    actor: ActorContext,
+    audit_event_type: str,
+    audit_details: dict[str, object],
+    request_fingerprint: str | None = None,
+) -> Transaction:
+    """Insert pending -> authorized -> executed tx, 2 balanced entries, audit, and commit."""
+    tx, _ = _post_double_entry_flush_only(
+        session,
+        reference_code=reference_code,
+        idempotency_key=idempotency_key,
+        source_account=source_account,
+        destination_account=destination_account,
+        transaction_type=transaction_type,
+        amount_minor=amount_minor,
+        currency=currency,
+        description=description,
+        initiated_by=initiated_by,
+        reverses_transaction_id=reverses_transaction_id,
+        request_fingerprint=request_fingerprint,
     )
 
     AuditService.append_event(
@@ -696,3 +738,60 @@ class LedgerService:
             },
             request_fingerprint=request_fingerprint,
         )
+
+    @staticmethod
+    def post_simulated_payout_flush_only(
+        session: Session,
+        *,
+        idempotency_key: str,
+        source_account: Account,
+        destination_account: Account,
+        amount_minor: int,
+        currency: str,
+        description: str | None,
+        initiated_by: str,
+        request_fingerprint: str,
+        attempt_id: uuid.UUID,
+        posted_at: datetime,
+    ) -> Transaction:
+        """Flush a ``simulated_payout`` double-entry posting inside caller-owned ``Tx1``.
+
+        Must ONLY be called by ``ExecutionService`` after all Stage 3/4A-4D
+        preconditions pass under canonical ``FOR UPDATE`` locks. Does NOT commit
+        and does NOT append an audit event; caller commits ``Transaction``,
+        ``LedgerEntry``, ``Account``, ``Payment``, ``Invoice``,
+        ``PaymentReservation``, ``Approval``, ``ReviewClearance``,
+        ``PaymentExecution``, and ``AuditEvent`` atomically in one transaction.
+        """
+        if source_account.id == destination_account.id:
+            raise LedgerIntegrityError(
+                "Source and destination accounts for simulated payout must be distinct."
+            )
+        if not isinstance(request_fingerprint, str) or len(request_fingerprint) != 64:
+            raise LedgerIntegrityError(
+                "Simulated payout requires a 64-character lowercase hex request_fingerprint."
+            )
+        _validate_account_pair_for_type(
+            tx_type=TransactionType.SIMULATED_PAYOUT,
+            source_account=source_account,
+            destination_account=destination_account,
+            currency=currency,
+        )
+        reference_code = _generate_tx_reference()
+        tx, _ = _post_double_entry_flush_only(
+            session,
+            reference_code=reference_code,
+            idempotency_key=idempotency_key,
+            source_account=source_account,
+            destination_account=destination_account,
+            transaction_type=TransactionType.SIMULATED_PAYOUT,
+            amount_minor=amount_minor,
+            currency=currency,
+            description=description,
+            initiated_by=initiated_by,
+            reverses_transaction_id=None,
+            request_fingerprint=request_fingerprint,
+            current_attempt_id=attempt_id,
+            posted_at=posted_at,
+        )
+        return tx

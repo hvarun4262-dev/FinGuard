@@ -4,6 +4,10 @@ from app.services.account_service import AccountService
 from app.services.approval_service import ApprovalService
 from app.services.audit_service import AuditService
 from app.services.beneficiary_service import BeneficiaryService
+from app.services.execution_service import (
+    ExecutionService,
+    compute_execution_fingerprint,
+)
 from app.services.gateway_context_service import GatewayContextService
 from app.services.invoice_service import InvoiceService
 from app.services.ledger_service import LedgerService
@@ -16,10 +20,12 @@ __all__ = [
     "ApprovalService",
     "AuditService",
     "BeneficiaryService",
+    "ExecutionService",
     "GatewayContextService",
     "InvoiceService",
     "LedgerService",
     "PaymentService",
     "ReservationService",
     "TransactionService",
+    "compute_execution_fingerprint",
 ]
