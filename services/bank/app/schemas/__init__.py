@@ -115,6 +115,8 @@ __all__ = [
     "PaymentRead",
     "PaymentRejectRequest",
     "PaymentReservationRead",
+    "PaymentReverseRequest",
+    "PaymentReverseResponse",
     "PaymentReviewRequest",
     "ReversalTransactionCreate",
     "ReviewClearanceRead",
@@ -127,4 +129,6 @@ __all__ = [
     "ReviewPackageSodSummary",
     "TransactionFilter",
     "TransactionRead",
+    "TransactionReverseRequest",
+    "TransactionReverseResponse",
 ]

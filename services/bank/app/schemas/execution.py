@@ -14,6 +14,7 @@ from app.models.enums import (
 )
 from app.schemas.common import (
     NonEmptyTrimmedStr,
+    OptionalTrimmedStr,
     ReadModel,
     Sha256HexStr,
     StrictInputModel,
@@ -71,4 +72,32 @@ class PaymentExecuteResponse(ReadModel):
     transaction_id: uuid.UUID
     executed_at: datetime
     replayed: bool
+    execution: PaymentExecutionRead
+
+
+class PaymentReconcileRequest(StrictInputModel):
+    """Strict input schema for ``POST /api/v1/payments/{payment_id}/reconcile``.
+
+    ``execution_idempotency_key`` is accepted strictly as an optional lookup
+    correlation hint; client-supplied outcomes, statuses, transaction IDs,
+    fingerprints, approval states, or review states are forbidden.
+    """
+
+    execution_idempotency_key: OptionalTrimmedStr = Field(default=None, max_length=128)
+
+
+class PaymentReconcileResponse(ReadModel):
+    """Authoritative reconciliation result derived strictly from database state."""
+
+    payment_id: uuid.UUID
+    payment_reference: str
+    payment_status: PaymentStatus
+    outcome: PaymentExecutionStatus
+    safe_to_retry: bool
+    already_resolved: bool
+    transaction_id: uuid.UUID | None
+    reconciled_at: datetime | None
+    reconciled_by: str | None
+    reason_code: str
+    message: str
     execution: PaymentExecutionRead
