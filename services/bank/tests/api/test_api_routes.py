@@ -36,6 +36,9 @@ from app.schemas.transaction import InternalTransactionCreate
 from app.services.account_service import AccountService
 from app.services.ledger_service import LedgerService
 from app.services.reservation_service import ReservationService
+from tests.api.test_route_permission_matrix import (
+    ROUTE_PERMISSION_MATRIX as CANONICAL_ROUTE_PERMISSION_MATRIX,
+)
 
 TEST_TOKENS: dict[str, str] = {
     "agent_service": "test-agent-service-token-0123456789abcdef",
@@ -72,8 +75,14 @@ EXPECTED_STAGE3_ROUTES: set[tuple[str, str]] = {
     ("GET", "/api/v1/audit-events/verify"),
 }
 
+EXPECTED_STAGE4C_ROUTES: set[tuple[str, str]] = (
+    set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys())
+    - EXPECTED_STAGE2_ROUTES
+    - EXPECTED_STAGE3_ROUTES
+)
+
 EXPECTED_EXPOSED_PROTECTED_ROUTES: set[tuple[str, str]] = (
-    EXPECTED_STAGE2_ROUTES | EXPECTED_STAGE3_ROUTES
+    EXPECTED_STAGE2_ROUTES | EXPECTED_STAGE3_ROUTES | EXPECTED_STAGE4C_ROUTES
 )
 
 
@@ -393,7 +402,7 @@ def _propose_payment_via_api(
 
 
 def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() -> None:
-    """All Stage 2 + Stage 3 routes plus /health are exposed in OpenAPI without Stage 4 routes.
+    """Stage 2 (20), Stage 3 (1), and Stage 4C (6) routes plus /health are exposed without Stage 4D–4F routes.
 
     Note: ``application.openapi()["paths"]`` validates the resulting OpenAPI
     schema (paths and HTTP methods) rather than guaranteeing detection of every
@@ -411,18 +420,19 @@ def test_all_20_stage2_routes_registered_without_duplicates_or_stage34_routes() 
             if method.lower() in http_methods:
                 schema_routes.add((method.upper(), path))
 
+    assert len(EXPECTED_STAGE2_ROUTES) == 20
+    assert len(EXPECTED_STAGE3_ROUTES) == 1
+    assert len(EXPECTED_STAGE4C_ROUTES) == 6
     assert ("GET", "/health") in schema_routes
     assert schema_routes - {("GET", "/health")} == EXPECTED_EXPOSED_PROTECTED_ROUTES
 
-    # Verify /health separately and ensure Stage 4 routes remain unexposed.
+    # Verify /health separately and ensure deferred Stage 4D–4F routes remain unexposed.
     sample_id = str(uuid.uuid4())
     with TestClient(application) as client:
         health_res = client.get("/health")
         assert health_res.status_code == 200
         assert health_res.json()["status"] == "ok"
         for method, path in (
-            ("POST", f"/api/v1/payments/{sample_id}/approve"),
-            ("POST", f"/api/v1/payments/{sample_id}/reject"),
             ("POST", f"/api/v1/payments/{sample_id}/execute"),
             ("POST", f"/api/v1/payments/{sample_id}/reverse"),
             ("POST", "/api/v1/transactions/internal-transfers"),
@@ -442,6 +452,7 @@ def test_all_20_stage2_routes_require_valid_bearer_authentication(
     for method, path in EXPECTED_EXPOSED_PROTECTED_ROUTES:
         concrete_path = (
             path.replace("{account_id}", sample_id)
+            .replace("{approval_id}", sample_id)
             .replace("{beneficiary_id}", sample_id)
             .replace("{invoice_id}", sample_id)
             .replace("{payment_id}", sample_id)

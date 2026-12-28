@@ -42,12 +42,14 @@ _FASTAPI_INTERNAL_DOC_PATHS: frozenset[str] = frozenset(
 # Sole intentionally unauthenticated public liveness route.
 PUBLIC_ROUTES: frozenset[tuple[str, str]] = frozenset({("GET", "/health")})
 
-# Canonical Stage 2 + Stage 3 route-to-permission contract from docs/AUTHORIZATION_MODEL.md §5.
+# Canonical Stage 2 + Stage 3 + Stage 4C route-to-permission contract from docs/AUTHORIZATION_MODEL.md §5.
 ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("GET", "/api/v1/accounts"): Permission.ACCOUNTS_READ,
     ("GET", "/api/v1/accounts/{account_id}"): Permission.ACCOUNTS_READ,
     ("POST", "/api/v1/accounts"): Permission.ACCOUNTS_WRITE,
     ("PATCH", "/api/v1/accounts/{account_id}/status"): Permission.ACCOUNTS_WRITE,
+    ("GET", "/api/v1/approvals/{approval_id}"): Permission.PAYMENTS_READ,
+    ("POST", "/api/v1/approvals/{approval_id}/revoke"): Permission.PAYMENTS_APPROVE,
     ("GET", "/api/v1/beneficiaries"): Permission.BENEFICIARIES_READ,
     ("GET", "/api/v1/beneficiaries/{beneficiary_id}"): Permission.BENEFICIARIES_READ,
     ("POST", "/api/v1/beneficiaries"): Permission.BENEFICIARIES_WRITE,
@@ -60,6 +62,10 @@ ROUTE_PERMISSION_MATRIX: dict[tuple[str, str], Permission] = {
     ("GET", "/api/v1/payments/{payment_id}"): Permission.PAYMENTS_READ,
     ("POST", "/api/v1/payments"): Permission.PAYMENTS_PROPOSE,
     ("POST", "/api/v1/payments/{payment_id}/cancel"): Permission.PAYMENTS_CANCEL,
+    ("POST", "/api/v1/payments/{payment_id}/approve"): Permission.PAYMENTS_APPROVE,
+    ("POST", "/api/v1/payments/{payment_id}/reject"): Permission.PAYMENTS_APPROVE,
+    ("GET", "/api/v1/payments/{payment_id}/review-package"): Permission.PAYMENTS_REVIEW,
+    ("POST", "/api/v1/payments/{payment_id}/review"): Permission.PAYMENTS_REVIEW,
     ("GET", "/api/v1/transactions"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/transactions/{transaction_id}"): Permission.TRANSACTIONS_READ,
     ("GET", "/api/v1/ledger-entries"): Permission.LEDGER_READ,
@@ -73,6 +79,10 @@ _EXPECTED_ALLOWED_PRINCIPALS: dict[tuple[str, str], frozenset[PrincipalType]] = 
     ("GET", "/api/v1/accounts/{account_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("POST", "/api/v1/accounts"): frozenset({PrincipalType.ADMIN}),
     ("PATCH", "/api/v1/accounts/{account_id}/status"): frozenset({PrincipalType.ADMIN}),
+    ("GET", "/api/v1/approvals/{approval_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
+    ("POST", "/api/v1/approvals/{approval_id}/revoke"): frozenset(
+        {PrincipalType.APPROVER}
+    ),
     ("GET", "/api/v1/beneficiaries"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("GET", "/api/v1/beneficiaries/{beneficiary_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("POST", "/api/v1/beneficiaries"): frozenset({PrincipalType.ADMIN}),
@@ -92,6 +102,18 @@ _EXPECTED_ALLOWED_PRINCIPALS: dict[tuple[str, str], frozenset[PrincipalType]] = 
     ),
     ("POST", "/api/v1/payments/{payment_id}/cancel"): frozenset(
         {PrincipalType.OPERATOR, PrincipalType.ADMIN}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/approve"): frozenset(
+        {PrincipalType.APPROVER}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/reject"): frozenset(
+        {PrincipalType.APPROVER}
+    ),
+    ("GET", "/api/v1/payments/{payment_id}/review-package"): frozenset(
+        {PrincipalType.APPROVER}
+    ),
+    ("POST", "/api/v1/payments/{payment_id}/review"): frozenset(
+        {PrincipalType.APPROVER}
     ),
     ("GET", "/api/v1/transactions"): frozenset(HTTP_PRINCIPAL_TYPES),
     ("GET", "/api/v1/transactions/{transaction_id}"): frozenset(HTTP_PRINCIPAL_TYPES),
@@ -301,6 +323,7 @@ def _concrete_path_and_payload(method: str, path: str) -> tuple[str, dict[str, A
     sample_id = str(uuid.uuid4())
     concrete_path = (
         path.replace("{account_id}", sample_id)
+        .replace("{approval_id}", sample_id)
         .replace("{beneficiary_id}", sample_id)
         .replace("{invoice_id}", sample_id)
         .replace("{payment_id}", sample_id)
@@ -352,6 +375,17 @@ def _concrete_path_and_payload(method: str, path: str) -> tuple[str, dict[str, A
         }
     if method == "POST" and path == "/api/v1/payments/{payment_id}/cancel":
         return concrete_path, {"cancellation_reason": "Matrix cancellation check"}
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/approve":
+        return concrete_path, {}
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/reject":
+        return concrete_path, {"rejection_reason": "Matrix rejection check"}
+    if method == "POST" and path == "/api/v1/payments/{payment_id}/review":
+        return concrete_path, {
+            "decision": "rejected",
+            "decision_reason": "Matrix Gate A review check",
+        }
+    if method == "POST" and path == "/api/v1/approvals/{approval_id}/revoke":
+        return concrete_path, {"revocation_reason": "Matrix revocation check"}
     return concrete_path, None
 
 
