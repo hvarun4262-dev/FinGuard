@@ -418,25 +418,44 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
         CANONICAL_ROUTE_PERMISSION_MATRIX[("POST", "/api/v1/payments/{payment_id}/execute")]
         == Permission.PAYMENTS_EXECUTE
     )
+    stage4f_phase2_routes = {("POST", "/api/v1/payments/{payment_id}/reconcile")}
+    assert (
+        CANONICAL_ROUTE_PERMISSION_MATRIX[("POST", "/api/v1/payments/{payment_id}/reconcile")]
+        == Permission.PAYMENTS_EXECUTE
+    )
+    stage4f_phase3_routes = {
+        ("POST", "/api/v1/payments/{payment_id}/reverse"),
+        ("POST", "/api/v1/transactions/{transaction_id}/reverse"),
+    }
+    for rev_route in stage4f_phase3_routes:
+        assert CANONICAL_ROUTE_PERMISSION_MATRIX[rev_route] == Permission.PAYMENTS_REVERSE
     stage4c_routes = (
         set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys())
         - set(ROUTE_PERMISSION_MATRIX.keys())
         - stage4e_routes
+        - stage4f_phase2_routes
+        - stage4f_phase3_routes
     )
     assert len(stage4c_routes) == 6
     assert len(stage4e_routes) == 1
+    assert len(stage4f_phase2_routes) == 1
+    assert len(stage4f_phase3_routes) == 2
 
     expected_routes = PUBLIC_ROUTES | set(ROUTE_PERMISSION_MATRIX.keys())
-    assert discovered_routes == expected_routes | stage4c_routes | stage4e_routes
+    assert (
+        discovered_routes
+        == expected_routes
+        | stage4c_routes
+        | stage4e_routes
+        | stage4f_phase2_routes
+        | stage4f_phase3_routes
+    )
     assert len(ROUTE_PERMISSION_MATRIX) == 21
     assert set(ALLOWED_PRINCIPALS_BY_ROUTE.keys()) == set(ROUTE_PERMISSION_MATRIX.keys())
 
-    # Deferred Stage 4F routes must remain unexposed.
+    # Deferred internal-transfer route must remain unexposed.
     forbidden_stage4_paths = {
-        "/api/v1/payments/{payment_id}/reconcile",
-        "/api/v1/payments/{payment_id}/reverse",
         "/api/v1/transactions/internal-transfers",
-        "/api/v1/transactions/{transaction_id}/reverse",
     }
     assert forbidden_stage4_paths.isdisjoint(set(openapi_paths.keys()))
 
