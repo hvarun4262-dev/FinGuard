@@ -67,6 +67,9 @@ def test_role_scripts_exist_without_hardcoded_passwords_or_agent_roles() -> None
     assert "ON TABLE public.payments TO finguard_bank_runtime" in grants_sql
     assert "GRANT UPDATE (status, released_at) ON TABLE public.payment_reservations TO finguard_bank_runtime" in grants_sql
     assert "GRANT UPDATE (window_started_at, current_count, previous_count, last_rate_limit_audit_at, updated_at) ON TABLE public.proposal_attempt_windows TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, consumed_at, revoked_at, revocation_reason, updated_at) ON TABLE public.approvals TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, invalidated_at, invalidation_reason, consumed_at, updated_at) ON TABLE public.review_clearances TO finguard_bank_runtime" in grants_sql
+    assert "GRANT UPDATE (status, transaction_id, failure_code, failure_reason, updated_at, completed_at, reconciled_at, reconciled_by, audit_event_id) ON TABLE public.payment_executions TO finguard_bank_runtime" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.ledger_entries" in grants_sql
     assert "REVOKE UPDATE, DELETE, TRUNCATE ON TABLE public.audit_events" in grants_sql
     assert "GRANT USAGE, SELECT ON SEQUENCES TO finguard_bank_runtime" in defaults_sql
@@ -384,6 +387,31 @@ def test_live_postgres_column_level_update_grants_at_head(
             "last_rate_limit_audit_at",
             "updated_at",
         },
+        "approvals": {
+            "status",
+            "consumed_at",
+            "revoked_at",
+            "revocation_reason",
+            "updated_at",
+        },
+        "review_clearances": {
+            "status",
+            "invalidated_at",
+            "invalidation_reason",
+            "consumed_at",
+            "updated_at",
+        },
+        "payment_executions": {
+            "status",
+            "transaction_id",
+            "failure_code",
+            "failure_reason",
+            "updated_at",
+            "completed_at",
+            "reconciled_at",
+            "reconciled_by",
+            "audit_event_id",
+        },
     }
 
     # Updating an immutable column as runtime must fail with InsufficientPrivilege.
@@ -391,11 +419,16 @@ def test_live_postgres_column_level_update_grants_at_head(
         for bad_sql in (
             "UPDATE public.accounts SET account_type = 'treasury'",
             "UPDATE public.transactions SET amount_minor = 1",
+            "UPDATE public.transactions SET request_fingerprint = repeat('a', 64)",
             "UPDATE public.beneficiaries SET bank_account_number = '0000'",
             "UPDATE public.invoices SET amount_minor = 1",
             "UPDATE public.payments SET amount_minor = 1",
             "UPDATE public.payment_reservations SET amount_minor = 1",
             "UPDATE public.proposal_attempt_windows SET principal_id = 'spoof'",
+            "UPDATE public.approvals SET payload_hash = repeat('b', 64)",
+            "UPDATE public.approvals SET signature = repeat('b', 64)",
+            "UPDATE public.review_clearances SET bound_payload_hash = repeat('b', 64)",
+            "UPDATE public.payment_executions SET execution_fingerprint = repeat('b', 64)",
         ):
             with pytest.raises(ProgrammingError) as exc_info:
                 with conn.begin_nested():

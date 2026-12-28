@@ -20,11 +20,11 @@ ALEMBIC_INI_PATH = Path(__file__).resolve().parents[1] / "alembic.ini"
 
 
 def test_alembic_section_6b_full_revision_chain_and_lengths() -> None:
-    """Verify linear Alembic chain from 0001_baseline through 0012_proposal_attempt_windows."""
+    """Verify linear Alembic chain from 0001_baseline through 0016_approval_grants."""
     config = Config(str(ALEMBIC_INI_PATH))
     script = ScriptDirectory.from_config(config)
 
-    assert script.get_heads() == ["0012_proposal_attempt_windows"]
+    assert script.get_heads() == ["0016_approval_grants"]
 
     rev_0006 = script.get_revision("0006_ledger_reconciliation")
     rev_0007 = script.get_revision("0007_audit_hash_chain")
@@ -33,6 +33,10 @@ def test_alembic_section_6b_full_revision_chain_and_lengths() -> None:
     rev_0010 = script.get_revision("0010_beneficiary_allowlisted_at")
     rev_0011 = script.get_revision("0011_payment_reservations")
     rev_0012 = script.get_revision("0012_proposal_attempt_windows")
+    rev_0013 = script.get_revision("0013_approvals_and_reviews")
+    rev_0014 = script.get_revision("0014_execution_fingerprint")
+    rev_0015 = script.get_revision("0015_payment_exec_transitions")
+    rev_0016 = script.get_revision("0016_approval_grants")
     assert rev_0006 is not None
     assert rev_0007 is not None
     assert rev_0008 is not None
@@ -40,6 +44,10 @@ def test_alembic_section_6b_full_revision_chain_and_lengths() -> None:
     assert rev_0010 is not None
     assert rev_0011 is not None
     assert rev_0012 is not None
+    assert rev_0013 is not None
+    assert rev_0014 is not None
+    assert rev_0015 is not None
+    assert rev_0016 is not None
     assert rev_0006.down_revision == "0005_payment_state_transitions"
     assert rev_0007.down_revision == "0006_ledger_reconciliation"
     assert rev_0008.down_revision == "0007_audit_hash_chain"
@@ -47,9 +55,17 @@ def test_alembic_section_6b_full_revision_chain_and_lengths() -> None:
     assert rev_0010.down_revision == "0009_stage2_security_hardening"
     assert rev_0011.down_revision == "0010_beneficiary_allowlisted_at"
     assert rev_0012.down_revision == "0011_payment_reservations"
+    assert rev_0013.down_revision == "0012_proposal_attempt_windows"
+    assert rev_0014.down_revision == "0013_approvals_and_reviews"
+    assert rev_0015.down_revision == "0014_execution_fingerprint"
+    assert rev_0016.down_revision == "0015_payment_exec_transitions"
 
     ordered = [rev.revision for rev in script.walk_revisions("base", "heads")]
     assert ordered == [
+        "0016_approval_grants",
+        "0015_payment_exec_transitions",
+        "0014_execution_fingerprint",
+        "0013_approvals_and_reviews",
         "0012_proposal_attempt_windows",
         "0011_payment_reservations",
         "0010_beneficiary_allowlisted_at",

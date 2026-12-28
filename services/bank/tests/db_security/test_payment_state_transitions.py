@@ -47,7 +47,6 @@ from app.models import (
     NormalBalance,
     Payment,
     PaymentStatus,
-    Transaction,
     TransactionStatus,
     TransactionType,
     compute_audit_event_hash,
@@ -131,6 +130,13 @@ def migrated_payment_state_postgres(
 @dataclass(frozen=True, slots=True)
 class _HistoricalBeneficiaryRef:
     """Reference to a ``beneficiaries`` row inserted at historical revision 0005."""
+
+    id: uuid.UUID
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoricalTransactionRef:
+    """Reference to a ``transactions`` row inserted at historical revision 0005."""
 
     id: uuid.UUID
 
@@ -291,24 +297,39 @@ def _create_transaction(
     destination_account_id: uuid.UUID,
     status: str = TransactionStatus.EXECUTED.value,
     amount_minor: int = 125_000,
-) -> Transaction:
-    """Insert a synthetic Transaction for payment execution/failure linkage tests."""
+) -> _HistoricalTransactionRef:
+    """Insert a synthetic Transaction using 0005-era columns (pre-0014 request_fingerprint)."""
     suffix = uuid.uuid4().hex[:10]
-    tx = Transaction(
-        reference_code=f"TX-{suffix}",
-        idempotency_key=f"TX-IDEM-{suffix}",
-        source_account_id=source_account_id,
-        destination_account_id=destination_account_id,
-        transaction_type=TransactionType.SIMULATED_PAYOUT.value,
-        status=status,
-        amount_minor=amount_minor,
-        currency="INR",
-        initiated_by="operator-1",
-        executed_at=utc_now() if status == TransactionStatus.EXECUTED.value else None,
+    now = utc_now()
+    tx_id = uuid.uuid4()
+    session.execute(
+        text(
+            "INSERT INTO public.transactions ("
+            "id, reference_code, idempotency_key, current_attempt_id, "
+            "source_account_id, destination_account_id, transaction_type, "
+            "status, amount_minor, currency, initiated_by, created_at, executed_at"
+            ") VALUES ("
+            ":id, :ref, :idem, :attempt_id, :src, :dst, :tx_type, "
+            ":status, :amount_minor, :currency, :initiated_by, :created_at, :executed_at"
+            ")"
+        ),
+        {
+            "id": tx_id,
+            "ref": f"TX-{suffix}",
+            "idem": f"TX-IDEM-{suffix}",
+            "attempt_id": uuid.uuid4(),
+            "src": source_account_id,
+            "dst": destination_account_id,
+            "tx_type": TransactionType.SIMULATED_PAYOUT.value,
+            "status": status,
+            "amount_minor": amount_minor,
+            "currency": "INR",
+            "initiated_by": "operator-1",
+            "created_at": now,
+            "executed_at": now if status == TransactionStatus.EXECUTED.value else None,
+        },
     )
-    session.add(tx)
-    session.flush()
-    return tx
+    return _HistoricalTransactionRef(id=tx_id)
 
 
 def _create_proposed_payment(

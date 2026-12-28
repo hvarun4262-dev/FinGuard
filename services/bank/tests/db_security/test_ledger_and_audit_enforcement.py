@@ -22,7 +22,9 @@ disposable ``finguard_bank_test`` database through revision
 
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
 import os
 from pathlib import Path
 import threading
@@ -175,6 +177,14 @@ def _apply_account_posting_deltas(
         dst.balance_minor -= amount_minor
 
 
+@dataclass(frozen=True, slots=True)
+class _HistoricalTxRef:
+    """Reference to a ``transactions`` row inserted at historical revision 0008."""
+
+    id: uuid.UUID
+    executed_at: datetime
+
+
 def _post_balanced_transaction(
     session: Session,
     *,
@@ -186,10 +196,18 @@ def _post_balanced_transaction(
     reverses_transaction_id: uuid.UUID | None = None,
 ) -> Transaction:
     """Execute pending -> authorized -> executed with 2 balanced entries and balances."""
-    suffix = uuid.uuid4().hex[:10]
+    suffix = uuid.uuid4().hex
+    request_fingerprint: str | None = None
+    if tx_type in (
+        TransactionType.SIMULATED_PAYOUT.value,
+        TransactionType.REVERSAL.value,
+    ):
+        request_fingerprint = hashlib.sha256(
+            f"{tx_type}:{suffix}".encode("utf-8")
+        ).hexdigest()
     tx = Transaction(
-        reference_code=f"TX-{suffix}",
-        idempotency_key=f"TX-IDEM-{suffix}",
+        reference_code=f"TX-{suffix[:10]}",
+        idempotency_key=f"TX-IDEM-{suffix[:10]}",
         source_account_id=src.id,
         destination_account_id=dst.id,
         reverses_transaction_id=reverses_transaction_id,
@@ -198,6 +216,7 @@ def _post_balanced_transaction(
         amount_minor=amount_minor,
         currency="INR",
         initiated_by=initiated_by,
+        request_fingerprint=request_fingerprint,
     )
     session.add(tx)
     session.flush()
@@ -228,6 +247,80 @@ def _post_balanced_transaction(
     tx.executed_at = utc_now()
     session.flush()
     return tx
+
+
+def _post_balanced_transaction_0008(
+    session: Session,
+    *,
+    tx_type: str,
+    src: Account,
+    dst: Account,
+    amount_minor: int,
+    initiated_by: str = "operator-1",
+    reverses_transaction_id: uuid.UUID | None = None,
+) -> _HistoricalTxRef:
+    """Post a balanced transaction using 0008-era columns (pre-0014 request_fingerprint)."""
+    suffix = uuid.uuid4().hex[:10]
+    tx_id = uuid.uuid4()
+    now = utc_now()
+    session.execute(
+        text(
+            "INSERT INTO public.transactions ("
+            "id, reference_code, idempotency_key, current_attempt_id, "
+            "source_account_id, destination_account_id, reverses_transaction_id, "
+            "transaction_type, status, amount_minor, currency, initiated_by, created_at"
+            ") VALUES ("
+            ":id, :ref, :idem, :attempt_id, :src, :dst, :rev_id, "
+            ":tx_type, 'pending', :amount_minor, 'INR', :initiated_by, :created_at"
+            ")"
+        ),
+        {
+            "id": tx_id,
+            "ref": f"TX-{suffix}",
+            "idem": f"TX-IDEM-{suffix}",
+            "attempt_id": uuid.uuid4(),
+            "src": src.id,
+            "dst": dst.id,
+            "rev_id": reverses_transaction_id,
+            "tx_type": tx_type,
+            "amount_minor": amount_minor,
+            "initiated_by": initiated_by,
+            "created_at": now,
+        },
+    )
+    session.execute(
+        text("UPDATE public.transactions SET status = 'authorized' WHERE id = :id"),
+        {"id": tx_id},
+    )
+    e1 = LedgerEntry(
+        transaction_id=tx_id,
+        account_id=src.id,
+        entry_index=1,
+        entry_type=LedgerEntryType.DEBIT.value,
+        amount_minor=amount_minor,
+        currency="INR",
+    )
+    e2 = LedgerEntry(
+        transaction_id=tx_id,
+        account_id=dst.id,
+        entry_index=2,
+        entry_type=LedgerEntryType.CREDIT.value,
+        amount_minor=amount_minor,
+        currency="INR",
+    )
+    session.add_all([e1, e2])
+    _apply_account_posting_deltas(src=src, dst=dst, amount_minor=amount_minor)
+    session.flush()
+
+    executed_at = utc_now()
+    session.execute(
+        text(
+            "UPDATE public.transactions "
+            "SET status = 'executed', executed_at = :executed_at WHERE id = :id"
+        ),
+        {"id": tx_id, "executed_at": executed_at},
+    )
+    return _HistoricalTxRef(id=tx_id, executed_at=executed_at)
 
 
 def _append_valid_audit_event(
@@ -1618,7 +1711,7 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
             clearing, treasury, operating = _create_zero_accounts(
                 session, tag="reg6b"
             )
-            _post_balanced_transaction(
+            _post_balanced_transaction_0008(
                 session,
                 tx_type=TransactionType.OPENING_BALANCE.value,
                 src=clearing,
@@ -1626,7 +1719,7 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
                 amount_minor=500_000,
                 initiated_by="system_seed",
             )
-            _post_balanced_transaction(
+            _post_balanced_transaction_0008(
                 session,
                 tx_type=TransactionType.INTERNAL_TRANSFER.value,
                 src=treasury,
@@ -1715,7 +1808,7 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
             p.approval_id = uuid.uuid4()
             session.flush()
 
-            payout_tx = _post_balanced_transaction(
+            payout_tx = _post_balanced_transaction_0008(
                 session,
                 tx_type=TransactionType.SIMULATED_PAYOUT.value,
                 src=op,
@@ -1738,7 +1831,7 @@ def test_postgres_6b1_and_6b2_regressions_hold_at_head_0007(
             )
             session.commit()
 
-            rev_tx = _post_balanced_transaction(
+            rev_tx = _post_balanced_transaction_0008(
                 session,
                 tx_type=TransactionType.REVERSAL.value,
                 src=cl,

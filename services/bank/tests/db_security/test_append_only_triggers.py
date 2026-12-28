@@ -29,7 +29,6 @@ from app.models import (
     LedgerEntry,
     LedgerEntryType,
     NormalBalance,
-    Transaction,
     TransactionStatus,
     TransactionType,
     compute_audit_event_hash,
@@ -194,24 +193,40 @@ def test_postgres_ledger_entries_append_only_enforcement(
         session.add_all([src, dst])
         session.flush()
 
-        tx = Transaction(
-            reference_code=f"TX-APP-{tag}",
-            idempotency_key=f"IDEM-APP-{tag}",
-            source_account_id=src.id,
-            destination_account_id=dst.id,
-            transaction_type=TransactionType.SIMULATED_CREDIT.value,
-            status=TransactionStatus.EXECUTED.value,
-            amount_minor=50_000,
-            currency="INR",
-            initiated_by="system_seed",
-            executed_at=utc_now(),
+        # Insert using 0004-era columns (pre-0014 transactions.request_fingerprint).
+        tx_id = uuid.uuid4()
+        now = utc_now()
+        session.execute(
+            text(
+                "INSERT INTO public.transactions ("
+                "id, reference_code, idempotency_key, current_attempt_id, "
+                "source_account_id, destination_account_id, transaction_type, "
+                "status, amount_minor, currency, initiated_by, created_at, executed_at"
+                ") VALUES ("
+                ":id, :ref, :idem, :attempt_id, :src, :dst, :tx_type, "
+                ":status, :amount_minor, :currency, :initiated_by, :created_at, :executed_at"
+                ")"
+            ),
+            {
+                "id": tx_id,
+                "ref": f"TX-APP-{tag}",
+                "idem": f"IDEM-APP-{tag}",
+                "attempt_id": uuid.uuid4(),
+                "src": src.id,
+                "dst": dst.id,
+                "tx_type": TransactionType.SIMULATED_CREDIT.value,
+                "status": TransactionStatus.EXECUTED.value,
+                "amount_minor": 50_000,
+                "currency": "INR",
+                "initiated_by": "system_seed",
+                "created_at": now,
+                "executed_at": now,
+            },
         )
-        session.add(tx)
-        session.flush()
 
         entry = LedgerEntry(
             id=entry_id,
-            transaction_id=tx.id,
+            transaction_id=tx_id,
             account_id=src.id,
             entry_index=1,
             entry_type=LedgerEntryType.DEBIT.value,
