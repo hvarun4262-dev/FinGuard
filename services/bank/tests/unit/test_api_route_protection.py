@@ -399,8 +399,8 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
     """Every exposed FastAPI route must appear in PUBLIC_ROUTES or the canonical permission matrix.
 
     Preserves the 21-route Stage 2 + Stage 3 matrix contract while validating
-    the 6 Stage 4C approval/Gate A routes directly against the single canonical
-    matrix in ``tests/api/test_route_permission_matrix.py`` (no duplicated definitions).
+    the 6 Stage 4C/4D approval/review routes and 1 Stage 4E execution route directly
+    against the single canonical matrix in ``tests/api/test_route_permission_matrix.py``.
     """
     application = create_app(settings=_build_auth_settings())
     openapi_paths = application.openapi()["paths"]
@@ -413,19 +413,27 @@ def test_openapi_routes_match_canonical_stage2_permission_matrix() -> None:
                 discovered_routes.add((upper_method, path))
 
     assert ROUTE_PERMISSION_MATRIX.items() <= CANONICAL_ROUTE_PERMISSION_MATRIX.items()
-    stage4c_routes = set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys()) - set(
-        ROUTE_PERMISSION_MATRIX.keys()
+    stage4e_routes = {("POST", "/api/v1/payments/{payment_id}/execute")}
+    assert (
+        CANONICAL_ROUTE_PERMISSION_MATRIX[("POST", "/api/v1/payments/{payment_id}/execute")]
+        == Permission.PAYMENTS_EXECUTE
+    )
+    stage4c_routes = (
+        set(CANONICAL_ROUTE_PERMISSION_MATRIX.keys())
+        - set(ROUTE_PERMISSION_MATRIX.keys())
+        - stage4e_routes
     )
     assert len(stage4c_routes) == 6
+    assert len(stage4e_routes) == 1
 
     expected_routes = PUBLIC_ROUTES | set(ROUTE_PERMISSION_MATRIX.keys())
-    assert discovered_routes == expected_routes | stage4c_routes
+    assert discovered_routes == expected_routes | stage4c_routes | stage4e_routes
     assert len(ROUTE_PERMISSION_MATRIX) == 21
     assert set(ALLOWED_PRINCIPALS_BY_ROUTE.keys()) == set(ROUTE_PERMISSION_MATRIX.keys())
 
-    # Deferred Stage 4D–4F routes must remain unexposed.
+    # Deferred Stage 4F routes must remain unexposed.
     forbidden_stage4_paths = {
-        "/api/v1/payments/{payment_id}/execute",
+        "/api/v1/payments/{payment_id}/reconcile",
         "/api/v1/payments/{payment_id}/reverse",
         "/api/v1/transactions/internal-transfers",
         "/api/v1/transactions/{transaction_id}/reverse",

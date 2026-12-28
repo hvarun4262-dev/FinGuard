@@ -549,14 +549,14 @@ def test_gate_a_review_clear_then_approve_enforces_ga_ne_a_and_does_not_auto_app
         )
         assert appr_resp.payment_status == PaymentStatus.APPROVED
 
-        # Gate B review is explicitly deferred to Stage 4D and fails closed.
-        with pytest.raises(InvalidStateTransitionError, match="Stage 4D"):
+        # Gate A method rejects approved payments; Gate B has its own workflow.
+        with pytest.raises(InvalidStateTransitionError, match="Gate B"):
             ApprovalService.submit_gate_a_review(
                 session,
                 payment.id,
                 PaymentReviewRequest(
                     decision="cleared",
-                    decision_reason="Trying Gate B in 4C",
+                    decision_reason="Calling Gate A method on approved payment",
                     expected_payload_hash=appr_resp.approval.payload_hash,
                 ),
                 _principal("appr-dave", PrincipalType.APPROVER),
