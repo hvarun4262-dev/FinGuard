@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import hashlib
+import hmac
 import json
 import uuid
 
@@ -18,7 +19,7 @@ from app.exceptions import (
     LedgerIntegrityError,
     NotFoundError,
 )
-from app.models import Account, LedgerEntry, Transaction
+from app.models import Account, LedgerEntry, Payment, Transaction
 from app.models.enums import (
     AccountStatus,
     AccountType,
@@ -141,6 +142,7 @@ def _lock_accounts_ordered(
             .where(Account.id.in_(ordered_ids))
             .order_by(Account.id.asc())
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).all()
     )
     by_id = {acct.id: acct for acct in rows}
@@ -620,42 +622,78 @@ class LedgerService:
         data: ReversalTransactionCreate,
         actor: ActorContext,
     ) -> Transaction:
-        """Post a full, mirrored reversal for an executed non-reversal transaction."""
+        """Post a full, mirrored reversal for an executed non-payment transaction.
+
+        Enforces canonical lock order (``Account`` ascending UUID -> ``Payment``
+        -> ``Transaction`` ascending UUID -> Audit advisory lock), blocks any
+        payment-linked transaction (anti-bypass), and binds idempotent replays to
+        ``(transaction_type, reverses_transaction_id, description, initiated_by,
+        request_fingerprint)``.
+        """
         if actor.actor_type not in _INTERNAL_POST_ACTORS:
             raise AuthorizationRequiredError(
                 "Only admin or internal system actors may post transaction reversals."
             )
 
-        existing_by_key = session.scalar(
-            select(Transaction).where(
-                Transaction.idempotency_key == data.idempotency_key
+        # Non-locking snapshot to determine accounts for canonical Account -> Payment -> Transaction lock order.
+        original_snapshot = session.get(Transaction, data.original_transaction_id)
+        if original_snapshot is None:
+            existing_conflict = session.scalar(
+                select(Transaction.id).where(
+                    Transaction.idempotency_key == data.idempotency_key
+                )
             )
-        )
-        if existing_by_key is not None:
-            if (
-                existing_by_key.transaction_type == TransactionType.REVERSAL.value
-                and existing_by_key.reverses_transaction_id
-                == data.original_transaction_id
-                and existing_by_key.description == data.description
-            ):
-                return existing_by_key
-            raise IdempotencyConflictError(
-                "Idempotency key has already been used for a different transaction."
+            if existing_conflict is not None:
+                raise IdempotencyConflictError(
+                    "Idempotency key has already been used for a different transaction."
+                )
+            raise NotFoundError(
+                f"Original transaction {data.original_transaction_id} was not found."
             )
 
+        # Canonical lock slot 1: Accounts in ascending UUID order.
+        accounts = _lock_accounts_ordered(
+            session,
+            original_snapshot.destination_account_id,
+            original_snapshot.source_account_id,
+        )
+
+        # Canonical lock slot 4: Reject any payment-linked transaction (anti-bypass).
+        linked_payment = session.scalar(
+            select(Payment)
+            .where(Payment.transaction_id == data.original_transaction_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if linked_payment is not None:
+            raise AuthorizationRequiredError(
+                "Payment-linked transactions require the Stage 4 payment-specific reversal "
+                "workflow and cannot be reversed through the generic non-payment reversal path."
+            )
+
+        # Canonical lock slot 8: Original Transaction (with populate_existing).
         original = session.scalar(
             select(Transaction)
             .where(Transaction.id == data.original_transaction_id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         if original is None:
             raise NotFoundError(
                 f"Original transaction {data.original_transaction_id} was not found."
             )
+        if (
+            original.source_account_id != original_snapshot.source_account_id
+            or original.destination_account_id != original_snapshot.destination_account_id
+        ):
+            raise LedgerIntegrityError(
+                "Original transaction account bindings changed during lock acquisition."
+            )
 
-        if original.status != TransactionStatus.EXECUTED.value:
-            raise InvalidStateTransitionError(
-                f"Cannot reverse transaction in status {original.status!r}; only 'executed' transactions can be reversed."
+        if original.transaction_type == TransactionType.SIMULATED_PAYOUT.value:
+            raise AuthorizationRequiredError(
+                "Simulated payout reversals require the Stage 4 payment-aware reversal "
+                "workflow and cannot be posted through the generic non-payment reversal path."
             )
         if original.transaction_type in {
             TransactionType.REVERSAL.value,
@@ -664,31 +702,62 @@ class LedgerService:
             raise LedgerIntegrityError(
                 f"Transactions of type {original.transaction_type!r} cannot be reversed."
             )
-        if original.transaction_type == TransactionType.SIMULATED_PAYOUT.value:
-            raise AuthorizationRequiredError(
-                "Simulated payout reversals require the Stage 4 payment-aware reversal "
-                "workflow and cannot be posted through the generic non-payment reversal path."
+        if original.status != TransactionStatus.EXECUTED.value:
+            raise InvalidStateTransitionError(
+                f"Cannot reverse transaction in status {original.status!r}; only 'executed' transactions can be reversed."
+            )
+
+        reversal_source = accounts[original.destination_account_id]
+        reversal_destination = accounts[original.source_account_id]
+        request_fingerprint = compute_reversal_fingerprint(
+            original_transaction_id=original.id,
+            original_payment_id=None,
+            source_account_id=reversal_source.id,
+            destination_account_id=reversal_destination.id,
+            amount_minor=original.amount_minor,
+            currency=original.currency,
+        )
+
+        # Full replay comparison under lock: binds type, target, description, actor, and fingerprint.
+        existing_by_key = session.scalar(
+            select(Transaction)
+            .where(Transaction.idempotency_key == data.idempotency_key)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+        if existing_by_key is not None:
+            fp_matches = (
+                isinstance(existing_by_key.request_fingerprint, str)
+                and hmac.compare_digest(
+                    existing_by_key.request_fingerprint, request_fingerprint
+                )
+            )
+            if (
+                existing_by_key.transaction_type == TransactionType.REVERSAL.value
+                and existing_by_key.reverses_transaction_id
+                == data.original_transaction_id
+                and existing_by_key.description == data.description
+                and existing_by_key.initiated_by == actor.actor_id
+                and fp_matches
+            ):
+                return existing_by_key
+            raise IdempotencyConflictError(
+                "Idempotency key has already been used for a different transaction."
             )
 
         existing_active_reversal = session.scalar(
-            select(Transaction.id).where(
+            select(Transaction.id)
+            .where(
                 Transaction.reverses_transaction_id == original.id,
                 Transaction.status.in_(_ACTIVE_REVERSAL_STATUSES),
             )
+            .order_by(Transaction.id.asc())
+            .with_for_update()
         )
         if existing_active_reversal is not None:
             raise ConflictError(
                 f"Transaction {original.id} already has an active or executed reversal."
             )
-
-        # Mirror accounts: reversal debits original.destination and credits original.source.
-        accounts = _lock_accounts_ordered(
-            session,
-            original.destination_account_id,
-            original.source_account_id,
-        )
-        reversal_source = accounts[original.destination_account_id]
-        reversal_destination = accounts[original.source_account_id]
 
         if (
             reversal_source.status != AccountStatus.ACTIVE.value
@@ -706,14 +775,6 @@ class LedgerService:
             )
 
         reference_code = data.reference_code or _generate_tx_reference()
-        request_fingerprint = compute_reversal_fingerprint(
-            original_transaction_id=original.id,
-            original_payment_id=None,
-            source_account_id=reversal_source.id,
-            destination_account_id=reversal_destination.id,
-            amount_minor=original.amount_minor,
-            currency=original.currency,
-        )
         return _execute_atomic_double_entry(
             session,
             reference_code=reference_code,
@@ -735,9 +796,105 @@ class LedgerService:
                 "destination_account_id": reversal_destination.id,
                 "amount_minor": original.amount_minor,
                 "currency": original.currency,
+                "reversal_fingerprint": request_fingerprint,
             },
             request_fingerprint=request_fingerprint,
         )
+
+    @staticmethod
+    def post_reversal_flush_only(
+        session: Session,
+        *,
+        idempotency_key: str,
+        original_transaction: Transaction,
+        reversal_source_account: Account,
+        reversal_destination_account: Account,
+        original_payment_id: uuid.UUID | None,
+        description: str | None,
+        initiated_by: str,
+        request_fingerprint: str,
+        reference_code: str | None = None,
+        current_attempt_id: uuid.UUID | None = None,
+        posted_at: datetime | None = None,
+    ) -> Transaction:
+        """Flush a mirrored ``reversal`` double-entry posting inside a caller-owned ``Tx1``.
+
+        Does NOT commit and does NOT append an audit event; caller owns the
+        enclosing database transaction so the compensating ``Transaction``,
+        2 mirrored ``LedgerEntry`` rows, ``Account`` balance updates,
+        ``Payment``/``Invoice`` transitions, and ``AuditEvent`` commit atomically.
+        """
+        if original_transaction.status != TransactionStatus.EXECUTED.value:
+            raise InvalidStateTransitionError(
+                f"Cannot reverse transaction in status {original_transaction.status!r}; "
+                "only 'executed' transactions can be reversed."
+            )
+        if original_transaction.transaction_type in {
+            TransactionType.REVERSAL.value,
+            TransactionType.OPENING_BALANCE.value,
+        }:
+            raise LedgerIntegrityError(
+                f"Transactions of type {original_transaction.transaction_type!r} cannot be reversed."
+            )
+        if reversal_source_account.id == reversal_destination_account.id:
+            raise LedgerIntegrityError(
+                "Reversal source and destination accounts must be distinct."
+            )
+        if (
+            reversal_source_account.id != original_transaction.destination_account_id
+            or reversal_destination_account.id != original_transaction.source_account_id
+        ):
+            raise LedgerIntegrityError(
+                "Reversal accounts must exactly mirror the original transaction accounts."
+            )
+        if (
+            reversal_source_account.status != AccountStatus.ACTIVE.value
+            or reversal_destination_account.status != AccountStatus.ACTIVE.value
+        ):
+            raise LedgerIntegrityError(
+                "Both involved accounts must be active to post a reversal."
+            )
+        if (
+            reversal_source_account.currency != original_transaction.currency
+            or reversal_destination_account.currency != original_transaction.currency
+        ):
+            raise LedgerIntegrityError(
+                "Account currencies must match original transaction currency."
+            )
+        expected_fp = compute_reversal_fingerprint(
+            original_transaction_id=original_transaction.id,
+            original_payment_id=original_payment_id,
+            source_account_id=reversal_source_account.id,
+            destination_account_id=reversal_destination_account.id,
+            amount_minor=original_transaction.amount_minor,
+            currency=original_transaction.currency,
+        )
+        if (
+            not isinstance(request_fingerprint, str)
+            or not hmac.compare_digest(request_fingerprint, expected_fp)
+        ):
+            raise LedgerIntegrityError(
+                "Reversal request_fingerprint does not match the canonical finguard.rev_fp.v1 digest."
+            )
+
+        resolved_reference = reference_code or _generate_tx_reference()
+        tx, _ = _post_double_entry_flush_only(
+            session,
+            reference_code=resolved_reference,
+            idempotency_key=idempotency_key,
+            source_account=reversal_source_account,
+            destination_account=reversal_destination_account,
+            transaction_type=TransactionType.REVERSAL,
+            amount_minor=original_transaction.amount_minor,
+            currency=original_transaction.currency,
+            description=description,
+            initiated_by=initiated_by,
+            reverses_transaction_id=original_transaction.id,
+            request_fingerprint=expected_fp,
+            current_attempt_id=current_attempt_id,
+            posted_at=posted_at,
+        )
+        return tx
 
     @staticmethod
     def post_simulated_payout_flush_only(

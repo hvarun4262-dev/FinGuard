@@ -13,6 +13,7 @@ from app.services.invoice_service import InvoiceService
 from app.services.ledger_service import LedgerService
 from app.services.payment_service import PaymentService
 from app.services.reservation_service import ReservationService
+from app.services.reversal_service import ReversalService
 from app.services.transaction_service import TransactionService
 
 __all__ = [
@@ -26,6 +27,7 @@ __all__ = [
     "LedgerService",
     "PaymentService",
     "ReservationService",
+    "ReversalService",
     "TransactionService",
     "compute_execution_fingerprint",
 ]
