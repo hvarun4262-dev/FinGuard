@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from app.api import (
     accounts_router,
+    approvals_router,
     audit_router,
     beneficiaries_router,
     health_router,
@@ -18,9 +19,11 @@ from app.api import (
     register_exception_handlers,
     transactions_router,
 )
+from app.approvals import ApprovalKeyring
 from app.config import Settings, get_settings
 from app.db import create_db_engine, create_session_factory
 from app.db_security import verify_runtime_database_privileges
+from app.exceptions import ApprovalKeyUnavailableError
 from app.policy.configuration import PolicyConfiguration, load_policy_configuration_from_env
 from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
 
@@ -73,6 +76,53 @@ def _resolve_initial_policy_configuration(
     return loaded, "configured"
 
 
+class _UnsetApprovalKeyring:
+    """Private marker distinguishing omitted approval_keyring from explicit None."""
+
+    __slots__ = ()
+
+
+_UNSET_APPROVAL_KEYRING = _UnsetApprovalKeyring()
+
+
+def _is_unset_approval_keyring(value: object) -> bool:
+    if value is _UNSET_APPROVAL_KEYRING:
+        return True
+    value_type = type(value)
+    return (
+        value_type.__module__ == __name__
+        and value_type.__name__ == "_UnsetApprovalKeyring"
+    )
+
+
+def _resolve_initial_approval_keyring(
+    settings: Settings,
+    approval_keyring: object,
+) -> tuple[ApprovalKeyring | None, str]:
+    """Load and validate server-side ApprovalKeyring fail-closed without breaking /health."""
+    if not _is_unset_approval_keyring(approval_keyring):
+        if approval_keyring is None:
+            return None, "missing"
+        if not isinstance(approval_keyring, ApprovalKeyring):
+            raise TypeError(
+                "approval_keyring must be an ApprovalKeyring instance or None."
+            )
+        return approval_keyring, "configured"
+
+    if not settings.approval_signing_keys and settings.approval_signing_active_key_id is None:
+        return None, "missing"
+
+    try:
+        keyring = ApprovalKeyring.from_settings(settings)
+    except (ApprovalKeyUnavailableError, ValidationError):
+        logger.warning(
+            "Approval signing keyring configuration failed validation; approval operations will fail closed."
+        )
+        return None, "invalid"
+
+    return keyring, "configured"
+
+
 @asynccontextmanager
 async def _lifespan(application: FastAPI) -> AsyncIterator[None]:
     """Verify runtime DB privileges on startup when a database URL is configured."""
@@ -110,6 +160,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     policy_config: PolicyConfiguration | None | object = _UNSET_POLICY_CONFIG,
+    approval_keyring: ApprovalKeyring | None | object = _UNSET_APPROVAL_KEYRING,
 ) -> FastAPI:
     """Create and configure the Bank Service FastAPI application.
 
@@ -120,6 +171,9 @@ def create_app(
     active_settings = settings if settings is not None else get_settings()
     resolved_policy_config, policy_config_status = _resolve_initial_policy_configuration(
         policy_config
+    )
+    resolved_approval_keyring, approval_keyring_status = (
+        _resolve_initial_approval_keyring(active_settings, approval_keyring)
     )
 
     application = FastAPI(
@@ -133,6 +187,8 @@ def create_app(
     application.state.settings = active_settings
     application.state.policy_config = resolved_policy_config
     application.state.policy_config_status = policy_config_status
+    application.state.approval_keyring = resolved_approval_keyring
+    application.state.approval_keyring_status = approval_keyring_status
     application.state.proposal_rate_limit_config = (
         ProposalRateLimitConfig.from_settings(active_settings)
     )
@@ -142,6 +198,7 @@ def create_app(
     application.include_router(beneficiaries_router)
     application.include_router(invoices_router)
     application.include_router(payments_router)
+    application.include_router(approvals_router)
     application.include_router(transactions_router)
     application.include_router(ledger_router)
     application.include_router(audit_router)
