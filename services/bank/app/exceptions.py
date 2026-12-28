@@ -85,3 +85,32 @@ class SeparationOfDutiesError(AuthorizationRequiredError):
     def __init__(self, message: str, *, rule_code: str) -> None:
         super().__init__(message)
         self.rule_code = rule_code
+
+
+class ExecutionOutcomeUncertainError(FinGuardDomainError):
+    """Raised fail-closed (HTTP 503) when an execution outcome cannot be verified."""
+
+    def __init__(
+        self,
+        message: str = "Execution outcome is uncertain; reconciliation is required.",
+        *,
+        reason_code: str = "EXECUTION_OUTCOME_UNCERTAIN",
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+class ReversalPolicyUnavailableError(FinGuardDomainError):
+    """Raised fail-closed (HTTP 503) while high-value reversal dual control is unconfigured."""
+
+    def __init__(
+        self,
+        message: str = (
+            "Reversal execution is disabled because the high-value reversal "
+            "dual-control threshold and approval workflow are not configured."
+        ),
+        *,
+        reason_code: str = "REVERSAL_DUAL_CONTROL_POLICY_UNCONFIGURED",
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code

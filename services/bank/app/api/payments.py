@@ -39,6 +39,8 @@ from app.schemas.approval import (
 from app.schemas.execution import (
     PaymentExecuteRequest,
     PaymentExecuteResponse,
+    PaymentReconcileRequest,
+    PaymentReconcileResponse,
 )
 from app.schemas.payment import (
     PaymentCancel,
@@ -46,10 +48,17 @@ from app.schemas.payment import (
     PaymentPropose,
     PaymentRead,
 )
+from app.schemas.reversal import (
+    PaymentReverseRequest,
+    PaymentReverseResponse,
+    TransactionReverseRequest,
+    TransactionReverseResponse,
+)
 from app.services.approval_service import ApprovalService
 from app.services.execution_service import ExecutionService
 from app.services.payment_service import PaymentService
 from app.services.proposal_rate_limit_service import ProposalRateLimitConfig
+from app.services.reversal_service import ReversalService
 
 router = APIRouter(
     prefix="/api/v1/payments",
@@ -285,6 +294,67 @@ def execute_payment(
         clearing_account_number=clearing_account_number,
         policy_config=policy_config,
         policy_config_status=policy_config_status,
+        correlation_id=correlation_id,
+    )
+    if result.replayed:
+        response.status_code = status.HTTP_200_OK
+    return result
+
+
+@router.post(
+    "/{payment_id}/reconcile",
+    response_model=PaymentReconcileResponse,
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_EXECUTE))],
+)
+def reconcile_payment_execution(
+    payment_id: uuid.UUID,
+    data: PaymentReconcileRequest | None = Body(default=None),
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    approval_keyring: ApprovalKeyring | None = Depends(get_approval_keyring),
+    clearing_account_number: str = Depends(get_settlement_clearing_account_number),
+    policy_config: PolicyConfiguration | None = Depends(get_policy_configuration),
+    policy_config_status: str = Depends(get_policy_configuration_status),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> PaymentReconcileResponse:
+    """Reconcile an unresolved or executed payment attempt strictly from authoritative DB state."""
+    request_data = data if data is not None else PaymentReconcileRequest()
+    return ExecutionService.reconcile_payment_execution(
+        session,
+        payment_id,
+        request_data,
+        principal,
+        approval_keyring=approval_keyring,
+        clearing_account_number=clearing_account_number,
+        policy_config=policy_config,
+        policy_config_status=policy_config_status,
+        correlation_id=correlation_id,
+    )
+
+
+@router.post(
+    "/{payment_id}/reverse",
+    response_model=PaymentReverseResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission(Permission.PAYMENTS_REVERSE))],
+)
+def reverse_payment(
+    payment_id: uuid.UUID,
+    data: PaymentReverseRequest,
+    response: Response,
+    session: Session = Depends(get_db),
+    principal: Principal = Depends(get_current_principal),
+    clearing_account_number: str = Depends(get_settlement_clearing_account_number),
+    correlation_id: str | None = Depends(get_correlation_id),
+) -> PaymentReverseResponse:
+    """Reverse an executed payment via compensating ledger transaction (fails closed while dual control is unconfigured)."""
+    result = ReversalService.reverse_payment(
+        session,
+        payment_id,
+        data,
+        principal,
+        clearing_account_number=clearing_account_number,
         correlation_id=correlation_id,
     )
     if result.replayed:

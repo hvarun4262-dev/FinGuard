@@ -10,6 +10,7 @@ from app.exceptions import (
     AuditIntegrityError,
     AuthorizationRequiredError,
     ConflictError,
+    ExecutionOutcomeUncertainError,
     FinGuardDomainError,
     IdempotencyConflictError,
     InvalidStateTransitionError,
@@ -18,6 +19,7 @@ from app.exceptions import (
     PersistenceError,
     ProposalRateLimitUnavailableError,
     RateLimitExceededError,
+    ReversalPolicyUnavailableError,
     ValidationDomainError,
 )
 
@@ -50,7 +52,15 @@ def _status_code_for_domain_error(exc: FinGuardDomainError) -> int:
         return status.HTTP_422_UNPROCESSABLE_ENTITY
     if isinstance(exc, RateLimitExceededError):
         return status.HTTP_429_TOO_MANY_REQUESTS
-    if isinstance(exc, (ProposalRateLimitUnavailableError, ApprovalKeyUnavailableError)):
+    if isinstance(
+        exc,
+        (
+            ProposalRateLimitUnavailableError,
+            ApprovalKeyUnavailableError,
+            ExecutionOutcomeUncertainError,
+            ReversalPolicyUnavailableError,
+        ),
+    ):
         return status.HTTP_503_SERVICE_UNAVAILABLE
     if isinstance(exc, PersistenceError):
         return status.HTTP_500_INTERNAL_SERVER_ERROR
