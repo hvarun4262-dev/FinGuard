@@ -116,3 +116,53 @@ class AuditOutcome(str, Enum):
     DENIED = "denied"
     ERROR = "error"
     INFO = "info"
+
+
+class ApprovalStatus(str, Enum):
+    """Mutable lifecycle states for signed, payload-bound human approvals."""
+
+    ACTIVE = "active"
+    CONSUMED = "consumed"
+    REVOKED = "revoked"
+    EXPIRED = "expired"
+
+
+class ReviewPhase(str, Enum):
+    """Distinct independent review phases (Gate A vs. mandatory Gate B)."""
+
+    GATEWAY_EXCEPTION_REVIEW = "gateway_exception_review"
+    PRE_EXECUTION_REVIEW = "pre_execution_review"
+
+
+class ReviewClearanceStatus(str, Enum):
+    """Mutable lifecycle states for independent review clearances."""
+
+    CLEARED = "cleared"
+    REJECTED = "rejected"
+    INVALIDATED = "invalidated"
+    EXPIRED = "expired"
+    CONSUMED = "consumed"
+
+
+class PaymentExecutionStatus(str, Enum):
+    """Operational execution-attempt states tracked separately from PaymentStatus."""
+
+    IN_PROGRESS = "in_progress"
+    SUCCEEDED = "succeeded"
+    FAILED_RETRYABLE = "failed_retryable"
+    FAILED_TERMINAL = "failed_terminal"
+    UNCERTAIN = "uncertain"
+
+
+class SigningAlgorithm(str, Enum):
+    """Approved Stage 4 approval signing algorithms (schema retains agility)."""
+
+    HMAC_SHA256 = "HMAC-SHA256"
+
+
+class SigningKeyStatus(str, Enum):
+    """Trust lifecycle states for server-configured approval signing keys."""
+
+    ACTIVE_SIGNING = "active_signing"
+    VERIFY_ONLY = "verify_only"
+    RETIRED_UNTRUSTED = "retired_untrusted"

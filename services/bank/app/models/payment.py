@@ -24,6 +24,7 @@ from app.models.enums import PaymentStatus
 
 if TYPE_CHECKING:
     from app.models.account import Account
+    from app.models.approval import Approval
     from app.models.audit_event import AuditEvent
     from app.models.beneficiary import Beneficiary
     from app.models.invoice import Invoice
@@ -47,7 +48,7 @@ class Payment(Base):
         - **Legal state transitions** (``proposed -> pending_review|gateway_approved|rejected|cancelled``,
           ``pending_review -> gateway_approved|rejected|cancelled``,
           ``gateway_approved -> approved|rejected|cancelled``,
-          ``approved -> executed|failed|cancelled``, ``executed -> reversed``) and
+          ``approved -> executed|rejected|failed|cancelled``, ``executed -> reversed``) and
           **terminal states** (``rejected``, ``cancelled``, ``failed``, ``reversed``)
           cannot be enforced by a static ``CHECK`` constraint and are deferred to
           PostgreSQL ``BEFORE UPDATE`` triggers and service-layer validation.
@@ -164,10 +165,18 @@ class Payment(Base):
         nullable=True,
         index=True,
     )
-    # Reserved for Stage 4 cryptographic human approval linkage (`approvals` table).
+    # Stage 4 cryptographic human approval linkage (`approvals` table),
+    # 1:1 unique and protected by ON DELETE RESTRICT plus write-once triggers.
     approval_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
+        ForeignKey(
+            "approvals.id",
+            ondelete="RESTRICT",
+            name="fk_payments_approval_id_approvals",
+            use_alter=True,
+        ),
         nullable=True,
+        unique=True,
     )
     transaction_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True),
@@ -214,6 +223,10 @@ class Payment(Base):
     gateway_decision_audit: Mapped["AuditEvent | None"] = relationship(
         "AuditEvent",
         foreign_keys=[gateway_decision_audit_id],
+    )
+    approval: Mapped["Approval | None"] = relationship(
+        "Approval",
+        foreign_keys=[approval_id],
     )
     transaction: Mapped["Transaction | None"] = relationship(
         "Transaction",
