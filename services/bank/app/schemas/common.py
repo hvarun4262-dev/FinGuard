@@ -20,13 +20,19 @@ from app.money import INT64_MAX, INT64_MIN, Money
 
 _SENSITIVE_AUDIT_KEYS: frozenset[str] = frozenset(
     {
+        "approval_signing_keys",
         "authorization",
         "authorization_header",
         "bank_account_number",
         "bearer_token",
+        "hmac_key",
+        "hmac_secret",
         "password",
         "routing_code",
         "secret",
+        "signature_secret",
+        "signing_key",
+        "signing_secret",
         "token",
         "token_digest",
         "database_url",

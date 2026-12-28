@@ -1,5 +1,7 @@
 """Double-entry ledger posting, querying, and reconciliation domain service."""
 
+import hashlib
+import json
 import uuid
 
 from sqlalchemy import case, func, select
@@ -40,6 +42,8 @@ from app.schemas.transaction import (
 from app.services._db_utils import commit_session, flush_session
 from app.services.audit_service import AuditService
 
+REVERSAL_FINGERPRINT_VERSION_V1: str = "finguard.rev_fp.v1"
+
 _ACTIVE_REVERSAL_STATUSES: tuple[str, ...] = (
     TransactionStatus.PENDING.value,
     TransactionStatus.AUTHORIZED.value,
@@ -48,6 +52,74 @@ _ACTIVE_REVERSAL_STATUSES: tuple[str, ...] = (
 _INTERNAL_POST_ACTORS: frozenset[PrincipalType] = frozenset(
     {PrincipalType.ADMIN, PrincipalType.SYSTEM}
 )
+
+
+def compute_reversal_fingerprint(
+    *,
+    original_transaction_id: uuid.UUID,
+    original_payment_id: uuid.UUID | None,
+    source_account_id: uuid.UUID,
+    destination_account_id: uuid.UUID,
+    amount_minor: int,
+    currency: str,
+) -> str:
+    """Compute the ADR 0012 deterministic SHA-256 reversal fingerprint.
+
+    Uses canonical compact UTF-8 JSON (``finguard.rev_fp.v1``) excluding caller
+    idempotency keys, timestamps, correlation/attempt IDs, and free-text
+    descriptions or reasons.
+    """
+    if not isinstance(original_transaction_id, uuid.UUID):
+        raise LedgerIntegrityError("original_transaction_id must be a UUID.")
+    if original_payment_id is not None and not isinstance(
+        original_payment_id, uuid.UUID
+    ):
+        raise LedgerIntegrityError("original_payment_id must be a UUID or None.")
+    if not isinstance(source_account_id, uuid.UUID):
+        raise LedgerIntegrityError("source_account_id must be a UUID.")
+    if not isinstance(destination_account_id, uuid.UUID):
+        raise LedgerIntegrityError("destination_account_id must be a UUID.")
+    if source_account_id == destination_account_id:
+        raise LedgerIntegrityError(
+            "Reversal source_account_id and destination_account_id must be distinct."
+        )
+    if (
+        isinstance(amount_minor, bool)
+        or not isinstance(amount_minor, int)
+        or amount_minor <= 0
+    ):
+        raise LedgerIntegrityError("amount_minor must be a positive integer.")
+    if (
+        not isinstance(currency, str)
+        or len(currency) != 3
+        or not currency.isascii()
+        or not currency.isalpha()
+        or not currency.isupper()
+    ):
+        raise LedgerIntegrityError(
+            "currency must be a 3-character uppercase ASCII ISO-4217 code."
+        )
+
+    payload = {
+        "amount_minor": amount_minor,
+        "currency": currency,
+        "destination_account_id": str(destination_account_id),
+        "fingerprint_version": REVERSAL_FINGERPRINT_VERSION_V1,
+        "operation_type": TransactionType.REVERSAL.value,
+        "original_payment_id": (
+            None if original_payment_id is None else str(original_payment_id)
+        ),
+        "original_transaction_id": str(original_transaction_id),
+        "source_account_id": str(source_account_id),
+    }
+    canonical_bytes = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical_bytes).hexdigest()
 
 
 def _generate_tx_reference() -> str:
@@ -208,6 +280,7 @@ def _execute_atomic_double_entry(
     actor: ActorContext,
     audit_event_type: str,
     audit_details: dict[str, object],
+    request_fingerprint: str | None = None,
 ) -> Transaction:
     """Insert pending -> authorized -> executed tx, 2 balanced entries, and balances."""
     new_src_balance = _apply_leg_balance_delta(
@@ -234,6 +307,7 @@ def _execute_atomic_double_entry(
         currency=currency,
         description=description,
         initiated_by=initiated_by,
+        request_fingerprint=request_fingerprint,
         created_at=now,
         executed_at=None,
     )
@@ -548,6 +622,11 @@ class LedgerService:
             raise LedgerIntegrityError(
                 f"Transactions of type {original.transaction_type!r} cannot be reversed."
             )
+        if original.transaction_type == TransactionType.SIMULATED_PAYOUT.value:
+            raise AuthorizationRequiredError(
+                "Simulated payout reversals require the Stage 4 payment-aware reversal "
+                "workflow and cannot be posted through the generic non-payment reversal path."
+            )
 
         existing_active_reversal = session.scalar(
             select(Transaction.id).where(
@@ -585,6 +664,14 @@ class LedgerService:
             )
 
         reference_code = data.reference_code or _generate_tx_reference()
+        request_fingerprint = compute_reversal_fingerprint(
+            original_transaction_id=original.id,
+            original_payment_id=None,
+            source_account_id=reversal_source.id,
+            destination_account_id=reversal_destination.id,
+            amount_minor=original.amount_minor,
+            currency=original.currency,
+        )
         return _execute_atomic_double_entry(
             session,
             reference_code=reference_code,
@@ -607,4 +694,5 @@ class LedgerService:
                 "amount_minor": original.amount_minor,
                 "currency": original.currency,
             },
+            request_fingerprint=request_fingerprint,
         )

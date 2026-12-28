@@ -45,16 +45,13 @@ class Transaction(Base):
         - ``currency``
         - ``description``
         - ``initiated_by``
+        - ``request_fingerprint`` (nullable for pre-Stage-4 rows; immutable once inserted)
         - ``created_at``
 
     Mutable Lifecycle Fields:
         - ``status`` (defaults to ``pending`` at the application/model level)
         - ``current_attempt_id`` (rotates safely on permitted retries)
         - ``executed_at`` (set strictly when transitioning to ``executed``)
-
-    Deferred Stage 4 Field:
-        - ``request_fingerprint`` is intentionally omitted in Domain Stage 1
-          and will be introduced in Domain Stage 4 idempotency hardening.
     """
 
     __tablename__ = "transactions"
@@ -101,6 +98,10 @@ class Transaction(Base):
             "length(trim(initiated_by)) > 0",
             name="initiated_by_non_empty",
         ),
+        CheckConstraint(
+            "request_fingerprint IS NULL OR length(request_fingerprint) = 64",
+            name="request_fingerprint_length",
+        ),
         Index(
             "uq_transactions_active_reversal",
             "reverses_transaction_id",
@@ -111,6 +112,19 @@ class Transaction(Base):
             ),
             postgresql_where=text(
                 "reverses_transaction_id IS NOT NULL "
+                "AND status IN ('pending', 'authorized', 'executed')"
+            ),
+        ),
+        Index(
+            "uq_transactions_request_fingerprint_active",
+            "request_fingerprint",
+            unique=True,
+            sqlite_where=text(
+                "request_fingerprint IS NOT NULL "
+                "AND status IN ('pending', 'authorized', 'executed')"
+            ),
+            postgresql_where=text(
+                "request_fingerprint IS NOT NULL "
                 "AND status IN ('pending', 'authorized', 'executed')"
             ),
         ),
@@ -162,6 +176,8 @@ class Transaction(Base):
     currency: Mapped[str] = mapped_column(CHAR(3), nullable=False)
     description: Mapped[str | None] = mapped_column(String(255), nullable=True)
     initiated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Nullable for historical pre-Stage-4 rows; immutable after insert (ADR 0012).
+    request_fingerprint: Mapped[str | None] = mapped_column(CHAR(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
