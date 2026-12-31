@@ -34,5 +34,59 @@ services:
       retries: 10
       start_period: 10s
 
+  agent:
+    profiles: ["agent"]
+    build:
+      context: ./services/agent
+      dockerfile: Dockerfile
+    container_name: finguard-agent
+    restart: unless-stopped
+    # Strictly isolated from Bank Service PostgreSQL database credentials,
+    # connection strings, and approval signing keys (ADR 0001 / ADR 0002).
+    # Fails closed at startup if BANK_API_TOKEN is empty or a placeholder.
+    environment:
+      AGENT_SERVICE_NAME: ${AGENT_SERVICE_NAME:-FinGuard Agent Service}
+      AGENT_ENVIRONMENT: ${AGENT_ENVIRONMENT:-development}
+      AGENT_DEBUG: ${AGENT_DEBUG:-false}
+      AGENT_LOG_LEVEL: ${AGENT_LOG_LEVEL:-INFO}
+      AGENT_PORT: ${AGENT_PORT:-8001}
+      AGENT_BANK_API_BASE_URL: ${AGENT_BANK_API_BASE_URL:-http://host.docker.internal:8000}
+      BANK_API_TOKEN: ${BANK_API_TOKEN:-}
+      AGENT_BANK_CONNECT_TIMEOUT_SECONDS: ${AGENT_BANK_CONNECT_TIMEOUT_SECONDS:-5.0}
+      AGENT_BANK_REQUEST_TIMEOUT_SECONDS: ${AGENT_BANK_REQUEST_TIMEOUT_SECONDS:-15.0}
+    ports:
+      # Bind to localhost only so the Agent Service is not exposed externally.
+      - "127.0.0.1:${AGENT_PORT:-8001}:8001"
+    extra_hosts:
+      # Allows reaching a host-running Bank Service until a Bank container exists.
+      - "host.docker.internal:host-gateway"
+    # Dedicated network keeps the Agent container isolated from the postgres
+    # container on the default network (zero direct DB network reachability).
+    networks:
+      - agent_net
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3).read()",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  agent_net:
+    driver: bridge
+
 volumes:
   finguard_postgres_data:

@@ -53,6 +53,9 @@ jobs:
           FINGUARD_BANK_ENVIRONMENT: test
         run: python -m pytest -v -m "not postgres" --strict-markers
 
+      - name: Verify restricted Agent API contract and generated models
+        run: python scripts/gen-contracts.py --check
+
       - name: Initialize CI PostgreSQL roles and isolated test database
         env:
           # Scoped strictly to role/database initialization for finguard_bank_test.
@@ -84,3 +87,30 @@ jobs:
           name: postgres-test-report
           path: postgres-test-report.txt
           if-no-files-found: warn
+
+  agent-tests:
+    name: Agent Service Tests (Stage 5A)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: services/agent/pyproject.toml
+
+      - name: Install Agent Service and dev dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./services/agent[dev]"
+
+      - name: Run Agent Service unit, contract, and boundary tests
+        working-directory: services/agent
+        env:
+          AGENT_ENVIRONMENT: test
+        run: python -m pytest -v --strict-markers
