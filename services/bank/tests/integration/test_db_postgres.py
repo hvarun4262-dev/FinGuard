@@ -346,3 +346,62 @@ def test_postgres_alembic_stage2_upgrade_schema_inspection_and_downgrade(
         assert (
             set(inspector.get_table_names(schema="public")) - {"alembic_version"}
         ) == expected_tables
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    os.getenv(TEST_MIGRATOR_URL_ENV) is None,
+    reason=(
+        "Requires a running PostgreSQL instance with initialized migrator role; set "
+        "FINGUARD_BANK_TEST_MIGRATOR_URL for finguard_bank_test to execute."
+    ),
+)
+def test_postgres_migration_0011_handles_legacy_double_prefixed_status_check(
+    isolated_base_postgres: PostgresDbTestHarness,
+) -> None:
+    """Verify migration 0011 drops legacy ck_payments_ck_payments_status_valid and normalizes."""
+    harness = isolated_base_postgres
+    harness.upgrade("0010_beneficiary_allowlisted_at")
+
+    with harness.migrator_engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE public.payments "
+                "RENAME CONSTRAINT ck_payments_status_valid "
+                "TO ck_payments_ck_payments_status_valid"
+            )
+        )
+
+    harness.upgrade("0011_payment_reservations")
+    with harness.migrator_engine.connect() as conn:
+        ck_rows = {
+            row["conname"]: row["definition"]
+            for row in conn.execute(
+                text(
+                    "SELECT conname, pg_get_constraintdef(oid) AS definition "
+                    "FROM pg_constraint "
+                    "WHERE contype = 'c' "
+                    "AND conrelid = 'public.payments'::regclass"
+                )
+            ).mappings().all()
+        }
+        assert "ck_payments_ck_payments_status_valid" not in ck_rows
+        assert "ck_payments_status_valid" in ck_rows
+        assert "pending_review" in ck_rows["ck_payments_status_valid"]
+
+    harness.downgrade("0010_beneficiary_allowlisted_at")
+    with harness.migrator_engine.connect() as conn:
+        ck_rows_down = {
+            row["conname"]: row["definition"]
+            for row in conn.execute(
+                text(
+                    "SELECT conname, pg_get_constraintdef(oid) AS definition "
+                    "FROM pg_constraint "
+                    "WHERE contype = 'c' "
+                    "AND conrelid = 'public.payments'::regclass"
+                )
+            ).mappings().all()
+        }
+        assert "ck_payments_ck_payments_status_valid" not in ck_rows_down
+        assert "ck_payments_status_valid" in ck_rows_down
+        assert "pending_review" not in ck_rows_down["ck_payments_status_valid"]

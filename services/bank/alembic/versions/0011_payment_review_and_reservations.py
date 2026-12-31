@@ -564,13 +564,47 @@ $$;
 
 def _replace_payment_status_check(check_sql: str) -> None:
     """Replace ``ck_payments_status_valid`` safely on PostgreSQL or SQLite."""
-    if op.get_bind().dialect.name == "sqlite":
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite":
         with op.batch_alter_table("payments") as batch_op:
             batch_op.drop_constraint(op.f("ck_payments_status_valid"), type_="check")
             batch_op.create_check_constraint(
                 op.f("ck_payments_status_valid"),
                 check_sql,
             )
+    elif bind.dialect.name == "postgresql":
+        recognized_names = (
+            "ck_payments_status_valid",
+            "ck_payments_ck_payments_status_valid",
+        )
+        existing_names = {
+            row["name"]
+            for row in sa.inspect(bind).get_check_constraints("payments")
+            if row.get("name") is not None
+        }
+        matches = sorted(existing_names.intersection(recognized_names))
+        if len(matches) != 1:
+            if not matches:
+                raise RuntimeError(
+                    "Expected exactly one payment status CHECK constraint on "
+                    f"'payments' matching {recognized_names}, found none "
+                    f"(existing CHECK constraints: {sorted(existing_names)})."
+                )
+            raise RuntimeError(
+                "Expected exactly one payment status CHECK constraint on "
+                f"'payments' matching {recognized_names}, found multiple: {matches}."
+            )
+        actual_name = matches[0]
+        op.drop_constraint(
+            op.f(actual_name),
+            "payments",
+            type_="check",
+        )
+        op.create_check_constraint(
+            op.f("ck_payments_status_valid"),
+            "payments",
+            check_sql,
+        )
     else:
         op.drop_constraint(
             op.f("ck_payments_status_valid"),
