@@ -573,28 +573,34 @@ def _replace_payment_status_check(check_sql: str) -> None:
                 check_sql,
             )
     elif bind.dialect.name == "postgresql":
-        recognized_names = (
-            "ck_payments_status_valid",
-            "ck_payments_ck_payments_status_valid",
-        )
-        existing_names = {
-            row["name"]
-            for row in sa.inspect(bind).get_check_constraints("payments")
-            if row.get("name") is not None
-        }
-        matches = sorted(existing_names.intersection(recognized_names))
-        if len(matches) != 1:
-            if not matches:
+        if op.get_context().as_sql:
+            # Offline SQL generation uses MockConnection, which does not support
+            # sa.inspect(). Constraint ck_payments_status_valid is created with
+            # op.f() in 0002_stage2_domain_schema.
+            actual_name = "ck_payments_status_valid"
+        else:
+            recognized_names = (
+                "ck_payments_status_valid",
+                "ck_payments_ck_payments_status_valid",
+            )
+            existing_names = {
+                row["name"]
+                for row in sa.inspect(bind).get_check_constraints("payments")
+                if row.get("name") is not None
+            }
+            matches = sorted(existing_names.intersection(recognized_names))
+            if len(matches) != 1:
+                if not matches:
+                    raise RuntimeError(
+                        "Expected exactly one payment status CHECK constraint on "
+                        f"'payments' matching {recognized_names}, found none "
+                        f"(existing CHECK constraints: {sorted(existing_names)})."
+                    )
                 raise RuntimeError(
                     "Expected exactly one payment status CHECK constraint on "
-                    f"'payments' matching {recognized_names}, found none "
-                    f"(existing CHECK constraints: {sorted(existing_names)})."
+                    f"'payments' matching {recognized_names}, found multiple: {matches}."
                 )
-            raise RuntimeError(
-                "Expected exactly one payment status CHECK constraint on "
-                f"'payments' matching {recognized_names}, found multiple: {matches}."
-            )
-        actual_name = matches[0]
+            actual_name = matches[0]
         op.drop_constraint(
             op.f(actual_name),
             "payments",

@@ -7,6 +7,7 @@ from ``0006``, and hash-chain trigger from ``0007``) against the isolated
 disposable ``finguard_bank_test`` database only.
 """
 
+from datetime import timedelta
 import os
 import uuid
 
@@ -15,6 +16,7 @@ from pydantic import SecretStr
 import pytest
 from sqlalchemy import text
 
+from app import clock
 from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import create_session_factory
@@ -232,14 +234,15 @@ def test_postgres_api_routes_enforce_runtime_grants_triggers_and_audit_chain(
         assert ben_patch.status_code == 200
         assert ben_patch.json()["is_allowlisted"] is True
 
+        issued_today = clock.utc_now().date()
         inv_res = payment_client.post(
             "/api/v1/invoices",
             json={
                 "invoice_number": "INV-PG-001",
                 "beneficiary_id": ben_id,
                 "amount_minor": 150_000,
-                "issued_date": "2026-12-01",
-                "due_date": "2026-12-31",
+                "issued_date": issued_today.isoformat(),
+                "due_date": (issued_today + timedelta(days=30)).isoformat(),
                 "description": "PG integration invoice",
             },
             headers=_pg_headers("admin"),
