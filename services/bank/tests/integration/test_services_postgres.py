@@ -10,13 +10,14 @@ Exercises the domain service layer directly against the isolated disposable
   (0004) under the least-privilege ``finguard_bank_runtime`` role.
 """
 
-from datetime import date
+from datetime import timedelta
 import os
 
 from pydantic import SecretStr
 import pytest
 from sqlalchemy import text
 
+from app import clock
 from app.auth import Permission, Principal, PrincipalType
 from app.config import Settings
 from app.db import create_db_engine, create_session_factory
@@ -282,14 +283,15 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                 ),
                 ADMIN_ACTOR,
             )
+            issued_today = clock.utc_now().date()
             invoice = InvoiceService.create_invoice(
                 session,
                 InvoiceCreate(
                     invoice_number="INV-PG-001",
                     beneficiary_id=beneficiary.id,
                     amount_minor=150_000,
-                    issued_date=date(2026, 12, 1),
-                    due_date=date(2026, 12, 31),
+                    issued_date=issued_today,
+                    due_date=issued_today + timedelta(days=30),
                     description="PG integration invoice",
                 ),
                 ADMIN_ACTOR,
@@ -405,5 +407,123 @@ def test_postgres_payment_invoice_beneficiary_services_and_triggers(
                 text("SELECT COUNT(*) FROM public.audit_events")
             ).scalar_one()
             assert chain.checked_events == seq_count
+    finally:
+        runtime_engine.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(_MISSING_POSTGRES_TEST_ENV, reason=_POSTGRES_SKIP_REASON)
+def test_postgres_overdue_invoice_triggers_pending_review(
+    clean_head_postgres: IsolatedPostgresTestUrls,
+) -> None:
+    """Overdue invoice under overdue_invoice_verdict=REVIEW yields pending_review on PostgreSQL."""
+    assert clean_head_postgres.runtime_url is not None
+
+    runtime_engine = create_db_engine(
+        Settings(database_url=SecretStr(clean_head_postgres.runtime_url))
+    )
+    runtime_session_factory = create_session_factory(runtime_engine)
+
+    try:
+        with runtime_session_factory() as session:
+            clearing = AccountService.create_account(
+                session,
+                AccountCreate(
+                    account_number="CL-PG-OVR-1",
+                    owner_name="Clearing Reserve",
+                    account_type=AccountType.CLEARING,
+                ),
+                ADMIN_ACTOR,
+            )
+            operating = AccountService.create_account(
+                session,
+                AccountCreate(
+                    account_number="OP-PG-OVR-1",
+                    owner_name="Acme Operating",
+                    account_type=AccountType.OPERATING,
+                ),
+                ADMIN_ACTOR,
+            )
+            LedgerService.post_internal_transaction(
+                session,
+                InternalTransactionCreate(
+                    idempotency_key="pg:svc:fund:op-ovr-1",
+                    source_account_id=clearing.id,
+                    destination_account_id=operating.id,
+                    transaction_type=TransactionType.SIMULATED_CREDIT,
+                    amount_minor=500_000,
+                    description="Fund operating account for overdue PG review test",
+                ),
+                ADMIN_ACTOR,
+            )
+            beneficiary = BeneficiaryService.create_beneficiary(
+                session,
+                BeneficiaryCreate(
+                    beneficiary_code="BEN-PG-OVR-1",
+                    legal_name="Overdue Vendor PG Pvt Ltd",
+                    display_name="Overdue Vendor PG",
+                    bank_name="Sim Bank",
+                    bank_account_number="501000998866",
+                    routing_code="SBIN0007788",
+                    is_allowlisted=True,
+                ),
+                ADMIN_ACTOR,
+            )
+            today_utc = clock.utc_now().date()
+            invoice = InvoiceService.create_invoice(
+                session,
+                InvoiceCreate(
+                    invoice_number="INV-PG-OVR-1",
+                    beneficiary_id=beneficiary.id,
+                    amount_minor=150_000,
+                    issued_date=today_utc - timedelta(days=31),
+                    due_date=today_utc - timedelta(days=1),
+                    description="Overdue PG invoice review check",
+                ),
+                ADMIN_ACTOR,
+            )
+
+            operator_principal = Principal(
+                principal_id=OPERATOR_ACTOR.actor_id,
+                principal_type=PrincipalType.OPERATOR,
+                authorized_account_ids=frozenset({operating.id}),
+            )
+            payment = PaymentService.propose_payment(
+                session,
+                PaymentPropose(
+                    idempotency_key="pg:pay:ovr-1",
+                    invoice_id=invoice.id,
+                    beneficiary_id=beneficiary.id,
+                    source_account_id=operating.id,
+                    amount_minor=150_000,
+                    purpose="Pay overdue INV-PG-OVR-1",
+                ),
+                operator_principal,
+                policy_config=_make_pg_policy_config(),
+                rate_limit_config=ProposalRateLimitConfig(
+                    max_attempts=100, window_seconds=60
+                ),
+            )
+            assert payment.status == PaymentStatus.PENDING_REVIEW.value
+            assert payment.rejection_reason is None
+            assert payment.gateway_decision_audit_id is not None
+
+            active_reservation = ReservationService.get_by_payment_id(
+                session, payment.id
+            )
+            assert active_reservation is not None
+            assert active_reservation.status == PaymentReservationStatus.ACTIVE.value
+
+            payment_audits = AuditService.list_events(
+                session, AuditEventFilter(payment_id=payment.id)
+            )
+            assert [e.event_type for e in payment_audits] == [
+                "payment.proposed",
+                "gateway.payment.review_required",
+            ]
+            assert (
+                "INVOICE_OVERDUE_REVIEW"
+                in payment_audits[1].details["policy_reason_codes"]
+            )
     finally:
         runtime_engine.dispose()

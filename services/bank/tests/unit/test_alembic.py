@@ -250,6 +250,8 @@ def test_alembic_offline_sql_generation_for_postgresql_without_connecting(
     assert "enforce_beneficiary_update_lifecycle" in sql_output
     assert "trg_beneficiaries_update_lifecycle" in sql_output
     assert "GRANT UPDATE (status, is_allowlisted, allowlisted_at, updated_at) ON TABLE public.beneficiaries TO finguard_bank_runtime" in sql_output
+    assert "ALTER TABLE payments DROP CONSTRAINT ck_payments_status_valid" in sql_output
+    assert "ALTER TABLE payments ADD CONSTRAINT ck_payments_status_valid CHECK" in sql_output
     assert "pending_review" in sql_output
     assert "ix_payments_spend_accounting" in sql_output
     assert "ck_payment_reservations_released_at_consistency" in sql_output

@@ -5,6 +5,7 @@ validated by ``tests/postgres_guard.py`` under the least-privilege
 ``finguard_bank_runtime`` role after Alembic ``upgrade head``.
 """
 
+from datetime import timedelta
 import os
 import uuid
 
@@ -15,6 +16,7 @@ import pytest
 from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError, ProgrammingError
 
+from app import clock
 from app.auth import PrincipalType, hash_bearer_token
 from app.config import AuthPrincipalConfig, Settings
 from app.db import create_db_engine, create_session_factory
@@ -186,6 +188,7 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
             assert ben_resp.status_code == 201
             ben_id = ben_resp.json()["id"]
 
+            issued_today = clock.utc_now().date()
             inv_resp = client.post(
                 "/api/v1/invoices",
                 headers=_pg_headers(PrincipalType.ADMIN),
@@ -194,8 +197,8 @@ def test_live_postgres_seed_api_workflow_and_enforcement(
                     "beneficiary_id": ben_id,
                     "amount_minor": 45_000,
                     "currency": "INR",
-                    "issued_date": "2026-12-01",
-                    "due_date": "2026-12-31",
+                    "issued_date": issued_today.isoformat(),
+                    "due_date": (issued_today + timedelta(days=30)).isoformat(),
                     "description": "PostgreSQL integration workflow invoice",
                 },
             )
