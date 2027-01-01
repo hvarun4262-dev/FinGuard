@@ -758,6 +758,9 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         assert ben_resp.status_code == 201
         beneficiary_id = ben_resp.json()["id"]
 
+        # Use UTC-relative non-overdue dates (matching INV-SPOOF-002 below) so
+        # this anti-spoofing test does not expire when the calendar date advances.
+        issued_today = clock.utc_now().date()
         inv_resp = client.post(
             "/api/v1/invoices",
             headers=admin_headers,
@@ -766,8 +769,8 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
                 "beneficiary_id": beneficiary_id,
                 "amount_minor": 50000,
                 "currency": "INR",
-                "issued_date": "2026-12-01",
-                "due_date": "2026-12-31",
+                "issued_date": issued_today.isoformat(),
+                "due_date": (issued_today + timedelta(days=30)).isoformat(),
                 "description": "Spoof test invoice",
             },
         )
@@ -1020,6 +1023,131 @@ def test_spoofed_headers_cannot_escalate_privileges_or_override_identity() -> No
         assert "POLICY_CONFIGURATION_MISSING" in (
             missing_pol_data["rejection_reason"] or ""
         )
+
+
+def test_overdue_invoice_remains_rejected_even_with_spoofed_headers() -> None:
+    """Overdue invoices are deterministically rejected despite spoofed admin headers."""
+    client, session_factory = _build_sqlite_app_and_session()
+    admin_headers = _auth_headers(PrincipalType.ADMIN)
+    today_utc = clock.utc_now().date()
+
+    with client:
+        acc_resp = client.post(
+            "/api/v1/accounts",
+            headers=admin_headers,
+            json={
+                "account_number": "OP-OVERDUE-001",
+                "owner_name": "Acme Ops",
+                "account_type": "operating",
+                "currency": "INR",
+            },
+        )
+        assert acc_resp.status_code == 201
+        account_id = acc_resp.json()["id"]
+
+        ben_resp = client.post(
+            "/api/v1/beneficiaries",
+            headers=admin_headers,
+            json=_sample_payload("POST", "/api/v1/beneficiaries"),
+        )
+        assert ben_resp.status_code == 201
+        beneficiary_id = ben_resp.json()["id"]
+
+        inv_resp = client.post(
+            "/api/v1/invoices",
+            headers=admin_headers,
+            json={
+                "invoice_number": "INV-OVERDUE-001",
+                "beneficiary_id": beneficiary_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "issued_date": (today_utc - timedelta(days=31)).isoformat(),
+                "due_date": (today_utc - timedelta(days=1)).isoformat(),
+                "description": "Overdue invoice policy check",
+            },
+        )
+        assert inv_resp.status_code == 201
+        invoice_id = inv_resp.json()["id"]
+
+    with session_factory() as session:
+        system_actor = ActorContext.system(actor_id="test-funding")
+        clearing = AccountService.create_account(
+            session,
+            AccountCreate(
+                account_number="CLR-OVERDUE-001",
+                owner_name="Test Clearing",
+                account_type=AccountType.CLEARING,
+                currency="INR",
+            ),
+            system_actor,
+        )
+        LedgerService.post_internal_transaction(
+            session,
+            InternalTransactionCreate(
+                idempotency_key="fund-overdue-001",
+                source_account_id=clearing.id,
+                destination_account_id=uuid.UUID(account_id),
+                transaction_type=TransactionType.SIMULATED_CREDIT,
+                amount_minor=200_000,
+                currency="INR",
+                description="Fund overdue-invoice test account",
+            ),
+            system_actor,
+        )
+
+    configured_app = create_app(
+        settings=_build_auth_settings(
+            {PrincipalType.AGENT_SERVICE: (uuid.UUID(account_id),)}
+        ),
+        policy_config=_make_test_policy_config(),
+    )
+
+    def _override_get_db() -> Generator[Session, None, None]:
+        with session_factory() as session:
+            yield session
+
+    configured_app.dependency_overrides[get_db] = _override_get_db
+    spoof_headers = {
+        **_auth_headers(PrincipalType.AGENT_SERVICE),
+        "X-Role": "admin",
+        "X-Principal-Type": "admin",
+        "X-User-Id": "admin-root",
+        "X-Actor-Type": "admin",
+        "X-Actor-Id": "admin-root",
+        "X-Permissions": "payments:approve,payments:execute",
+    }
+
+    with TestClient(configured_app) as configured_client:
+        resp = configured_client.post(
+            "/api/v1/payments",
+            headers=spoof_headers,
+            json={
+                "idempotency_key": "idem-overdue-spoof-001",
+                "invoice_id": invoice_id,
+                "beneficiary_id": beneficiary_id,
+                "source_account_id": account_id,
+                "amount_minor": 50000,
+                "currency": "INR",
+                "purpose": "Overdue vendor payout",
+            },
+        )
+
+    assert resp.status_code == 201
+    data = resp.json()
+    assert data["status"] == "rejected"
+    assert data["proposed_by_type"] == "agent_service"
+    assert data["proposed_by_id"] == "agent-langgraph-1"
+    assert data["gateway_decision_audit_id"] is not None
+    assert "POLICY_VIOLATION_DENIED" in (data["rejection_reason"] or "")
+
+    with session_factory() as session:
+        audit_event = session.get(
+            AuditEvent, uuid.UUID(data["gateway_decision_audit_id"])
+        )
+        assert audit_event is not None
+        assert audit_event.event_type == "gateway.payment.denied"
+        assert audit_event.outcome == AuditOutcome.DENIED.value
+        assert "INVOICE_OVERDUE_DENIED" in audit_event.details["policy_reason_codes"]
 
 
 def test_pre_reload_create_app_continues_working_after_reload(

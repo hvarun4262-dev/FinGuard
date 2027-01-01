@@ -35,15 +35,19 @@ def _load_migration_0011() -> Any:
 
 
 class _FakeOp:
-    """Minimal Alembic ``op`` double recording calls and ``op.f`` wrapping."""
+    """Minimal Alembic ``op`` double recording calls, context mode, and ``op.f`` wrapping."""
 
-    def __init__(self, dialect_name: str) -> None:
+    def __init__(self, dialect_name: str, *, as_sql: bool = False) -> None:
         self.bind = SimpleNamespace(dialect=SimpleNamespace(name=dialect_name))
+        self.context = SimpleNamespace(as_sql=as_sql)
         self.calls: list[tuple[Any, ...]] = []
         self.f_calls: list[str] = []
 
     def get_bind(self) -> Any:
         return self.bind
+
+    def get_context(self) -> Any:
+        return self.context
 
     def f(self, name: str) -> _FormattedName:
         self.f_calls.append(name)
@@ -233,3 +237,35 @@ def test_sqlite_preserves_batch_alter_table_behavior(
     assert fake_op.calls[2][2] == "payments"
     assert fake_op.calls[2][3] == check_sql
     assert fake_op.calls[3] == ("batch_exit", "payments")
+
+
+def test_postgres_offline_mode_skips_inspect_and_uses_canonical_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    migration = _load_migration_0011()
+    fake_op = _FakeOp("postgresql", as_sql=True)
+
+    def _fail_if_inspected(_bind: Any) -> Any:
+        raise AssertionError("Offline PostgreSQL path must not call sqlalchemy.inspect.")
+
+    monkeypatch.setattr(migration, "op", fake_op)
+    monkeypatch.setattr(sa, "inspect", _fail_if_inspected)
+
+    check_sql = migration._STAGE3_STATUS_CHECK_SQL
+    migration._replace_payment_status_check(check_sql)
+
+    assert fake_op.f_calls == ["ck_payments_status_valid", "ck_payments_status_valid"]
+    assert len(fake_op.calls) == 2
+
+    drop_call, create_call = fake_op.calls
+    assert drop_call[0] == "drop_constraint"
+    assert isinstance(drop_call[1], _FormattedName)
+    assert str(drop_call[1]) == "ck_payments_status_valid"
+    assert drop_call[2] == "payments"
+    assert drop_call[3] == "check"
+
+    assert create_call[0] == "create_check_constraint"
+    assert isinstance(create_call[1], _FormattedName)
+    assert str(create_call[1]) == "ck_payments_status_valid"
+    assert create_call[2] == "payments"
+    assert create_call[3] == check_sql

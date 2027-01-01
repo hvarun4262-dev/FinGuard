@@ -266,14 +266,48 @@ def test_invalid_or_empty_token_fails_closed_401(bad_token: Any) -> None:
     assert unmatched_exc.value.status_code == 401
 
 
-def test_empty_auth_configuration_fails_closed_with_401() -> None:
+def test_empty_auth_configuration_fails_closed_with_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Unconfigured/empty auth_principals must fail closed with HTTP 401."""
-    empty_settings = Settings(environment="test")
+    monkeypatch.delenv("FINGUARD_BANK_AUTH_PRINCIPALS", raising=False)
+    empty_settings = Settings(environment="test", _env_file=None)
     verifier = BearerTokenVerifier.from_settings(empty_settings)
 
     assert verifier.is_configured is False
     with pytest.raises(AuthenticationError) as exc_info:
         verifier.verify_authorization_header("Bearer any-token-at-all")
+    assert exc_info.value.status_code == 401
+
+
+def test_explicit_empty_auth_principals_ignores_env_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit auth_principals=() stays unconfigured even if env vars are set."""
+    raw_token = "test-env-leakage-token-001"
+    monkeypatch.setenv(
+        "FINGUARD_BANK_AUTH_PRINCIPALS",
+        json.dumps(
+            [
+                {
+                    "principal_id": "op-alice",
+                    "principal_type": "operator",
+                    "token_digests": [_digest(raw_token)],
+                }
+            ]
+        ),
+    )
+
+    isolated_settings = Settings(
+        environment="test",
+        auth_principals=(),
+        _env_file=None,
+    )
+    verifier = BearerTokenVerifier.from_settings(isolated_settings)
+
+    assert verifier.is_configured is False
+    with pytest.raises(AuthenticationError) as exc_info:
+        verifier.verify_authorization_header(f"Bearer {raw_token}")
     assert exc_info.value.status_code == 401
 
 
