@@ -24,7 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.auth import CallerAuthVerifier, resolve_caller_principal
 from app.bank_client.client import BankApiClient
 from app.config import AgentSettings, get_settings
-from app.llm import ToolSelectionModel, build_llm_model
+from app.llm import ModelRouter, ToolSelectionModel, build_routed_llm_model
 from app.persistence import (
     CheckpointStorageError,
     ConcurrentResumeError,
@@ -107,11 +107,18 @@ def _http_status_and_headers_for_response(
     should_check_upstream = result.status == "failed" or result.pause_reason == "bank_status_check_failed"
     if should_check_upstream and result.errors:
         for err in reversed(result.errors):
-            if err.code in {"BANK_RATE_LIMITED", "MODEL_RATE_LIMITED", "MODEL_QUOTA_EXHAUSTED"}:
+            if err.code in {
+                "BANK_RATE_LIMITED",
+                "MODEL_RATE_LIMITED",
+                "MODEL_QUOTA_EXHAUSTED",
+                "MODEL_BUDGET_EXCEEDED",
+            }:
                 headers: dict[str, str] = {}
                 if err.retry_after_seconds is not None:
                     headers["Retry-After"] = str(err.retry_after_seconds)
                 return 429, headers
+            if err.code == "MODEL_BUDGET_STATE_INVALID":
+                return 503, {}
             if err.code in {"BANK_REQUEST_TIMEOUT", "MODEL_TIMEOUT"}:
                 return 504, {}
             if err.code in _UPSTREAM_BAD_GATEWAY_CODES:
@@ -207,7 +214,11 @@ def create_app(
         active_llm: ToolSelectionModel = (
             llm_model
             if llm_model is not None
-            else build_llm_model(active_settings)
+            else build_routed_llm_model(active_settings, workflow_store=workflow_store)
+        )
+        llm_router = active_llm if isinstance(active_llm, ModelRouter) else None
+        exposed_provider_model = (
+            llm_router.primary_model if llm_router is not None else active_llm
         )
         limits = WorkflowLimits(
             max_request_length=active_settings.max_request_length,
@@ -230,7 +241,10 @@ def create_app(
         application.state.caller_auth = caller_auth
         application.state.workflow_store = workflow_store
         application.state.trace_store = trace_store
-        application.state.llm_model = active_llm
+        application.state.llm_model = exposed_provider_model
+        application.state.llm_router = llm_router
+        application.state.response_cache = llm_router.cache if llm_router is not None else None
+        application.state.budget_manager = llm_router.budget_manager if llm_router is not None else None
         application.state.workflow = workflow
         try:
             yield
@@ -252,6 +266,9 @@ def create_app(
             application.state.workflow_store = None
             application.state.trace_store = None
             application.state.llm_model = None
+            application.state.llm_router = None
+            application.state.response_cache = None
+            application.state.budget_manager = None
             application.state.workflow = None
 
     application = FastAPI(
@@ -268,6 +285,9 @@ def create_app(
     application.state.workflow_store = None
     application.state.trace_store = None
     application.state.llm_model = None
+    application.state.llm_router = None
+    application.state.response_cache = None
+    application.state.budget_manager = None
     application.state.workflow = None
 
     @application.get("/health", response_model=HealthResponse, tags=["health"])

@@ -32,6 +32,7 @@ _DEV_OR_TEST_ENVIRONMENTS: frozenset[str] = frozenset(
 DEFAULT_GEMINI_MODEL: str = "gemini-3.5-flash-lite"
 _ALLOWED_LLM_PROVIDERS: frozenset[str] = frozenset({"mock", "gemini"})
 _GEMINI_MODEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_CACHE_SCHEMA_VERSION_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 class _AgentEnvSettingsSource(EnvSettingsSource):
@@ -56,7 +57,7 @@ class _AgentEnvSettingsSource(EnvSettingsSource):
 
 
 class AgentSettings(BaseSettings):
-    """Typed runtime settings for the Stage 5A-5E Agent Service."""
+    """Typed runtime settings for the Stage 5A-5F Agent Service."""
 
     model_config = SettingsConfigDict(
         env_prefix="AGENT_",
@@ -129,6 +130,19 @@ class AgentSettings(BaseSettings):
     gemini_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
     gemini_max_retries: int = Field(default=2, ge=0, le=5)
 
+    # Stage 5F Model Router, bounded Response Cache, and Token Budget configuration.
+    llm_routing_enabled: bool = True
+    llm_primary_provider: Literal["mock", "gemini"] | None = None
+    llm_fallback_enabled: bool = False
+    llm_cache_enabled: bool = True
+    llm_cache_ttl_seconds: float = Field(default=300.0, gt=0.0, le=3600.0)
+    llm_cache_max_entries: int = Field(default=256, ge=1, le=10_000)
+    llm_cache_schema_version: str = "5f-v1"
+    llm_max_tokens_per_request: int = Field(default=4096, ge=1, le=200_000)
+    llm_max_tokens_per_workflow: int = Field(default=16_384, ge=1, le=1_000_000)
+    llm_max_calls_per_workflow: int = Field(default=5, ge=1, le=20)
+    llm_token_estimate_multiplier: float = Field(default=1.25, ge=1.0, le=5.0)
+
     @field_validator("service_name", "service_version", "environment")
     @classmethod
     def _reject_blank_metadata(cls, value: str) -> str:
@@ -160,6 +174,10 @@ class AgentSettings(BaseSettings):
         "max_checkpoint_records",
         "max_trace_events",
         "gemini_max_retries",
+        "llm_cache_max_entries",
+        "llm_max_tokens_per_request",
+        "llm_max_tokens_per_workflow",
+        "llm_max_calls_per_workflow",
         mode="before",
     )
     @classmethod
@@ -311,19 +329,49 @@ class AgentSettings(BaseSettings):
             )
         return stripped
 
+    @field_validator("llm_primary_provider", mode="before")
+    @classmethod
+    def _validate_llm_primary_provider(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if type(value) is not str:
+            raise ValueError("AGENT_LLM_PRIMARY_PROVIDER must be 'mock', 'gemini', or null.")
+        normalized = value.strip().lower()
+        if not normalized:
+            return None
+        if normalized not in _ALLOWED_LLM_PROVIDERS:
+            raise ValueError(
+                f"AGENT_LLM_PRIMARY_PROVIDER must be one of {sorted(_ALLOWED_LLM_PROVIDERS)}."
+            )
+        return normalized
+
+    @field_validator("llm_cache_schema_version", mode="before")
+    @classmethod
+    def _validate_cache_schema_version(cls, value: object) -> str:
+        if type(value) is not str:
+            raise ValueError("AGENT_LLM_CACHE_SCHEMA_VERSION must be a string.")
+        stripped = value.strip()
+        if _CACHE_SCHEMA_VERSION_RE.fullmatch(stripped) is None:
+            raise ValueError(
+                "AGENT_LLM_CACHE_SCHEMA_VERSION contains disallowed characters or exceeds 64 characters."
+            )
+        return stripped
+
     @field_validator(
         "bank_connect_timeout_seconds",
         "bank_request_timeout_seconds",
         "sqlite_busy_timeout_seconds",
         "gemini_timeout_seconds",
+        "llm_cache_ttl_seconds",
+        "llm_token_estimate_multiplier",
         mode="before",
     )
     @classmethod
     def _reject_bool_and_non_finite_timeout(cls, value: object) -> object:
         if isinstance(value, bool):
-            raise ValueError("Timeout value must be numeric, not a boolean.")
+            raise ValueError("Numeric setting must be numeric, not a boolean.")
         if isinstance(value, (int, float)) and not math.isfinite(float(value)):
-            raise ValueError("Timeout value must be finite.")
+            raise ValueError("Numeric setting must be finite.")
         return value
 
     @model_validator(mode="after")
@@ -335,11 +383,25 @@ class AgentSettings(BaseSettings):
             raise ValueError(
                 "AGENT_CALLER_AUTH_PRINCIPALS must be configured outside development/test environments."
             )
-        if self.llm_provider == "gemini" and self.gemini_api_key is None:
+        if self.effective_llm_provider == "gemini" and self.gemini_api_key is None:
             raise ValueError(
                 "AGENT_GEMINI_API_KEY must be configured when AGENT_LLM_PROVIDER is 'gemini'."
             )
+        if self.llm_fallback_enabled:
+            raise ValueError(
+                "AGENT_LLM_FALLBACK_ENABLED is not permitted: automatic fallback from Gemini "
+                "to Mock or unconfigured providers is disabled."
+            )
+        if self.llm_max_tokens_per_request > self.llm_max_tokens_per_workflow:
+            raise ValueError(
+                "AGENT_LLM_MAX_TOKENS_PER_REQUEST must not exceed AGENT_LLM_MAX_TOKENS_PER_WORKFLOW."
+            )
         return self
+
+    @property
+    def effective_llm_provider(self) -> Literal["mock", "gemini"]:
+        """Return the resolved primary provider (defaults to ``llm_provider``)."""
+        return self.llm_primary_provider if self.llm_primary_provider is not None else self.llm_provider
 
     def resolve_checkpoint_db_path(self) -> str:
         """Resolve the Agent-owned SQLite checkpoint path safely."""
