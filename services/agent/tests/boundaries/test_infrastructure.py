@@ -119,6 +119,18 @@ def test_docker_compose_passes_stage_5e_gemini_vars_without_weakening_isolation(
     assert "AGENT_GEMINI_MODEL:" in agent_block
     assert "AGENT_GEMINI_TIMEOUT_SECONDS:" in agent_block
     assert "AGENT_GEMINI_MAX_RETRIES:" in agent_block
+    # Stage 5F router, cache, and budget env passthrough with hardening intact.
+    assert "AGENT_LLM_ROUTING_ENABLED:" in agent_block
+    assert "AGENT_LLM_PRIMARY_PROVIDER:" in agent_block
+    assert "AGENT_LLM_FALLBACK_ENABLED: ${AGENT_LLM_FALLBACK_ENABLED:-false}" in agent_block
+    assert "AGENT_LLM_CACHE_ENABLED:" in agent_block
+    assert "AGENT_LLM_CACHE_TTL_SECONDS:" in agent_block
+    assert "AGENT_LLM_CACHE_MAX_ENTRIES:" in agent_block
+    assert "AGENT_LLM_CACHE_SCHEMA_VERSION:" in agent_block
+    assert "AGENT_LLM_MAX_TOKENS_PER_REQUEST:" in agent_block
+    assert "AGENT_LLM_MAX_TOKENS_PER_WORKFLOW:" in agent_block
+    assert "AGENT_LLM_MAX_CALLS_PER_WORKFLOW:" in agent_block
+    assert "AGENT_LLM_TOKEN_ESTIMATE_MULTIPLIER:" in agent_block
     assert "read_only: true" in agent_block
     assert "no-new-privileges:true" in agent_block
     assert "ALL" in agent_block

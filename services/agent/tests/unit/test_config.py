@@ -26,6 +26,17 @@ def _clear_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENT_GEMINI_MODEL",
         "AGENT_GEMINI_TIMEOUT_SECONDS",
         "AGENT_GEMINI_MAX_RETRIES",
+        "AGENT_LLM_ROUTING_ENABLED",
+        "AGENT_LLM_PRIMARY_PROVIDER",
+        "AGENT_LLM_FALLBACK_ENABLED",
+        "AGENT_LLM_CACHE_ENABLED",
+        "AGENT_LLM_CACHE_TTL_SECONDS",
+        "AGENT_LLM_CACHE_MAX_ENTRIES",
+        "AGENT_LLM_CACHE_SCHEMA_VERSION",
+        "AGENT_LLM_MAX_TOKENS_PER_REQUEST",
+        "AGENT_LLM_MAX_TOKENS_PER_WORKFLOW",
+        "AGENT_LLM_MAX_CALLS_PER_WORKFLOW",
+        "AGENT_LLM_TOKEN_ESTIMATE_MULTIPLIER",
         "BANK_API_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -376,3 +387,94 @@ def test_invalid_gemini_max_retries_rejected(bad_retries: object) -> None:
             gemini_max_retries=bad_retries,  # type: ignore[arg-type]
             _env_file=None,  # type: ignore[call-arg]
         )
+
+
+# ---------------------------------------------------------------------------
+# Stage 5F routing, response cache & token-budget configuration tests
+# ---------------------------------------------------------------------------
+
+
+def test_stage_5f_defaults_keep_mock_primary_and_fallback_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_PRIMARY_PROVIDER", "")
+
+    settings = get_settings()
+
+    assert settings.llm_routing_enabled is True
+    assert settings.llm_primary_provider is None
+    assert settings.effective_llm_provider == "mock"
+    assert settings.llm_fallback_enabled is False
+    assert settings.llm_cache_enabled is True
+    assert settings.llm_cache_ttl_seconds == 300.0
+    assert settings.llm_cache_max_entries == 256
+    assert settings.llm_cache_schema_version == "5f-v1"
+    assert settings.llm_max_tokens_per_request == 4096
+    assert settings.llm_max_tokens_per_workflow == 16_384
+    assert settings.llm_max_calls_per_workflow == 5
+    assert settings.llm_token_estimate_multiplier == 1.25
+
+
+def test_stage_5f_rejects_fallback_and_inconsistent_budgets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+
+    # Fallback is explicitly disabled fail-closed in Stage 5F.
+    monkeypatch.setenv("AGENT_LLM_FALLBACK_ENABLED", "true")
+    with pytest.raises(ValidationError):
+        get_settings()
+
+    # Primary provider Gemini without API key fails closed.
+    monkeypatch.setenv("AGENT_LLM_FALLBACK_ENABLED", "false")
+    monkeypatch.setenv("AGENT_LLM_PRIMARY_PROVIDER", "gemini")
+    with pytest.raises(ValidationError):
+        get_settings()
+
+    # Invalid primary provider rejected.
+    monkeypatch.setenv("AGENT_LLM_PRIMARY_PROVIDER", "openai")
+    with pytest.raises(ValidationError):
+        get_settings()
+
+    # Request token budget cannot exceed workflow token budget.
+    monkeypatch.setenv("AGENT_LLM_PRIMARY_PROVIDER", "mock")
+    monkeypatch.setenv("AGENT_LLM_MAX_TOKENS_PER_REQUEST", "5000")
+    monkeypatch.setenv("AGENT_LLM_MAX_TOKENS_PER_WORKFLOW", "4000")
+    with pytest.raises(ValidationError):
+        get_settings()
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_value"),
+    [
+        ("llm_cache_ttl_seconds", 0),
+        ("llm_cache_ttl_seconds", float("nan")),
+        ("llm_cache_ttl_seconds", True),
+        ("llm_cache_max_entries", 0),
+        ("llm_cache_max_entries", True),
+        ("llm_cache_schema_version", "bad version with spaces"),
+        ("llm_max_tokens_per_request", 0),
+        ("llm_max_tokens_per_workflow", True),
+        ("llm_max_calls_per_workflow", 0),
+        ("llm_token_estimate_multiplier", 0.5),
+        ("llm_token_estimate_multiplier", float("inf")),
+        ("llm_token_estimate_multiplier", False),
+    ],
+)
+def test_stage_5f_invalid_cache_and_budget_values_rejected(
+    field_name: str,
+    bad_value: object,
+) -> None:
+    kwargs: dict[str, object] = {
+        "bank_api_base_url": "http://127.0.0.1:8000",
+        "bank_api_token": "valid-test-token-1234567890",
+        field_name: bad_value,
+        "_env_file": None,
+    }
+    with pytest.raises(ValidationError):
+        AgentSettings(**kwargs)  # type: ignore[arg-type]
