@@ -208,6 +208,42 @@ class ModelRequestRejectedError(ModelAdapterError):
     default_retryable = False
 
 
+class ModelBudgetExceededError(ModelAdapterError):
+    """Raised when a model call would exceed per-request, per-workflow, or call limits."""
+
+    default_code = "MODEL_BUDGET_EXCEEDED"
+    default_retryable = False
+
+
+class ModelBudgetStateError(ModelAdapterError):
+    """Raised fail-closed when persisted token-budget state is corrupt or inconsistent."""
+
+    default_code = "MODEL_BUDGET_STATE_INVALID"
+    default_retryable = False
+
+
+class ProviderTokenUsage(BaseModel):
+    """Normalized token accounting metadata distinguishing reported vs estimated usage."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        hide_input_in_errors=True,
+    )
+
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    total_tokens: int = Field(ge=0)
+    source: Literal["provider_reported", "estimated_conservative"]
+
+    @field_validator("input_tokens", "output_tokens", "total_tokens", mode="before")
+    @classmethod
+    def _reject_bool_token_counts(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Token count must be an integer, not a boolean.")
+        return value
+
+
 class ConversationMessage(BaseModel):
     """Structured conversation message passed to a ``ToolSelectionModel``."""
 
