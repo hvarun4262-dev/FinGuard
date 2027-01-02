@@ -41,12 +41,14 @@ _MAX_FIELD_PATH_LEN = 80
 _MAX_TOOL_NAME_LEN = 64
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(x-goog-api-key\s*[:=]\s*)\S+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     (re.compile(r"(?i)(postgresql(?:\+[a-z0-9_]+)?://)[^@\s]+@"), r"\1[REDACTED]@"),
     (
         re.compile(
-            r"(?i)\b((?:api[_-]?key|password|secret|signing[_-]?key|bank_api_token)\s*[:=]\s*)[^\s,;]+"
+            r"(?i)\b((?:api[_-]?key|gemini_api_key|password|secret|signing[_-]?key|bank_api_token)\s*[:=]\s*)[^\s,;]+"
         ),
         r"\1[REDACTED]",
     ),
