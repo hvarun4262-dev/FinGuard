@@ -142,15 +142,23 @@ def test_tools_and_llm_packages_contain_no_dynamic_exec_or_db_imports() -> None:
         for py_file in sorted(pkg_dir.glob("*.py")):
             source = py_file.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(py_file))
+            # Only app/llm/gemini.py may import the official google-genai SDK,
+            # and strictly lazily inside function bodies (never at module top level).
+            allow_lazy_google = package_name == "llm" and py_file.name == "gemini.py"
+            top_level_nodes = set(tree.body)
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
                         root = alias.name.split(".")[0]
+                        if root == "google" and allow_lazy_google and node not in top_level_nodes:
+                            continue
                         assert root not in forbidden_imports, (
                             f"Forbidden import {alias.name!r} in {py_file}"
                         )
                 elif isinstance(node, ast.ImportFrom) and node.module is not None:
                     root = node.module.split(".")[0]
+                    if root == "google" and allow_lazy_google and node not in top_level_nodes:
+                        continue
                     assert root not in forbidden_imports, (
                         f"Forbidden import {node.module!r} in {py_file}"
                     )

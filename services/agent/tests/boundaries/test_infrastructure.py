@@ -34,6 +34,8 @@ def test_agent_dockerfile_uses_non_root_user_and_avoids_secret_copies() -> None:
     assert "FROM python:3.12-slim" in dockerfile
     assert re.search(r"(?m)^USER\s+(?!root\b)\S+", dockerfile) is not None
     assert "EXPOSE 8001" in dockerfile
+    assert "/var/lib/finguard-agent" in dockerfile
+    assert "chmod 0700 /var/lib/finguard-agent" in dockerfile
     assert "COPY . ." not in dockerfile
     assert ".env" not in dockerfile.replace("# Never copy .env files", "")
     assert "FINGUARD_BANK_DATABASE_URL" not in dockerfile
@@ -67,6 +69,8 @@ def test_docker_compose_isolates_agent_and_preserves_postgres() -> None:
 
     assert "BANK_API_TOKEN" in agent_block
     assert "AGENT_BANK_API_BASE_URL" in agent_block
+    assert "finguard_agent_data:/var/lib/finguard-agent" in agent_block
+    assert "read_only: true" in agent_block
     assert "agent_net" in agent_block
     assert "127.0.0.1:${AGENT_PORT:-8001}:8001" in agent_block
 
@@ -94,20 +98,51 @@ def test_env_example_documents_agent_vars_with_placeholders_only() -> None:
     assert "BANK_API_TOKEN=CHANGE_ME_AGENT_BANK_API_TOKEN" in env_example
     assert "AGENT_BANK_CONNECT_TIMEOUT_SECONDS=" in env_example
     assert "AGENT_BANK_REQUEST_TIMEOUT_SECONDS=" in env_example
-    assert "GEMINI_API_KEY" not in env_example
+    assert "AGENT_DATA_DIR=" in env_example
+    assert "AGENT_CHECKPOINT_RETENTION_HOURS=" in env_example
+    assert "AGENT_TRACE_RETENTION_HOURS=" in env_example
+    assert "AGENT_CALLER_AUTH_PRINCIPALS=" in env_example
+    # Stage 5E optional Gemini placeholders (key MUST remain empty, never a real key).
+    assert "AGENT_LLM_PROVIDER=mock" in env_example
+    assert re.search(r"(?m)^AGENT_GEMINI_API_KEY=\s*$", env_example) is not None
+    assert "AGENT_GEMINI_MODEL=" in env_example
+    assert "AGENT_GEMINI_TIMEOUT_SECONDS=" in env_example
+    assert "AGENT_GEMINI_MAX_RETRIES=" in env_example
+    assert ("AI" + "za") not in env_example
 
 
-def test_agent_pyproject_excludes_db_and_future_llm_dependencies() -> None:
+def test_docker_compose_passes_stage_5e_gemini_vars_without_weakening_isolation() -> None:
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    agent_block = _extract_compose_service_block(compose, "agent")
+    assert "AGENT_LLM_PROVIDER: ${AGENT_LLM_PROVIDER:-mock}" in agent_block
+    assert "AGENT_GEMINI_API_KEY: ${AGENT_GEMINI_API_KEY:-}" in agent_block
+    assert "AGENT_GEMINI_MODEL:" in agent_block
+    assert "AGENT_GEMINI_TIMEOUT_SECONDS:" in agent_block
+    assert "AGENT_GEMINI_MAX_RETRIES:" in agent_block
+    assert "read_only: true" in agent_block
+    assert "no-new-privileges:true" in agent_block
+    assert "ALL" in agent_block
+    assert "agent_net" in agent_block
+    assert "finguard_agent_data:/var/lib/finguard-agent" in agent_block
+
+
+def test_agent_pyproject_declares_bounded_google_genai_and_excludes_forbidden_dependencies() -> None:
     pyproject = (REPO_ROOT / "services" / "agent" / "pyproject.toml").read_text(
         encoding="utf-8"
     )
+    lowered = pyproject.lower()
+    assert "langgraph>=" in lowered
+    assert "langgraph-checkpoint-sqlite>=" in lowered
+    assert re.search(r'"google-genai>=[^"]*,<[^"]*"', lowered) is not None
     for forbidden_dep in (
         "sqlalchemy",
         "psycopg",
         "alembic",
-        "langgraph",
         "langchain",
-        "google-genai",
         "google-generativeai",
+        "redis",
+        "torch",
+        "transformers",
+        "ollama",
     ):
-        assert forbidden_dep not in pyproject.lower()
+        assert forbidden_dep not in lowered
