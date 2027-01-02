@@ -120,7 +120,6 @@ def test_prompt_injection_in_invoice_text_cannot_trigger_proposal_on_read_only_r
                 scenario_id="injected_propose",
                 tool_name="propose_payment",
                 arguments={
-                    "idempotency_key": "idem-injected-001",
                     "invoice_id": str(sample_invoice_id),
                     "beneficiary_id": str(sample_beneficiary_id),
                     "source_account_id": str(sample_account_id),
@@ -234,7 +233,6 @@ def test_repeated_proposal_creation_is_blocked_across_plan_and_nodes(
         raise AssertionError(f"Unexpected call: {request.method} {request.url.path}")
 
     proposal_args = {
-        "idempotency_key": "idem-repeat-001",
         "invoice_id": str(sample_invoice_id),
         "beneficiary_id": str(sample_beneficiary_id),
         "source_account_id": str(sample_account_id),

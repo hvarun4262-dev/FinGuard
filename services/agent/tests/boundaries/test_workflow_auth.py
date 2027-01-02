@@ -113,7 +113,6 @@ def test_caller_auth_and_workflow_ownership_boundaries(
                 scenario_id="propose",
                 tool_name="propose_payment",
                 arguments={
-                    "idempotency_key": "idem-auth-001",
                     "invoice_id": str(sample_invoice_id),
                     "beneficiary_id": str(sample_beneficiary_id),
                     "source_account_id": str(sample_account_id),

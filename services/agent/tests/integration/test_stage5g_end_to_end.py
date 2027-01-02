@@ -72,6 +72,7 @@ class _SimulatedBankBackend:
         beneficiary_id: uuid.UUID,
         invoice_id: uuid.UUID,
         payment_id: uuid.UUID,
+        extra_invoices: tuple[dict[str, Any], ...] = (),
         expected_token: str = TEST_BANK_API_TOKEN,
     ) -> None:
         self._expected_token = expected_token
@@ -84,6 +85,8 @@ class _SimulatedBankBackend:
         self.invoices: dict[str, dict[str, Any]] = {
             str(invoice_id): make_invoice_payload(invoice_id, beneficiary_id)
         }
+        for extra_inv in extra_invoices:
+            self.invoices[str(extra_inv["id"])] = dict(extra_inv)
         self.payments: dict[str, dict[str, Any]] = {}
         self._default_payment_id = payment_id
         self.post_count = 0
@@ -221,8 +224,6 @@ def _proposal_scenarios(
     account_id: uuid.UUID,
     beneficiary_id: uuid.UUID,
     invoice_id: uuid.UUID,
-    *,
-    idempotency_key: str,
 ) -> tuple[MockScenario, ...]:
     return (
         MockScenario(
@@ -244,7 +245,6 @@ def _proposal_scenarios(
             scenario_id="propose_payment",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": idempotency_key,
                 "invoice_id": str(invoice_id),
                 "beneficiary_id": str(beneficiary_id),
                 "source_account_id": str(account_id),
@@ -331,7 +331,6 @@ def test_end_to_end_http_lifecycle_across_app_restart(
         sample_account_id,
         sample_beneficiary_id,
         sample_invoice_id,
-        idempotency_key=f"idem-e2e-{case_name}",
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
     wf_id = f"wf-e2e-{case_name}"
@@ -438,25 +437,32 @@ def test_http_lifecycle_rejects_duplicate_leased_expired_cancelled_and_terminal_
 ) -> None:
     data_dir = tmp_path / "data-lifecycle"
     settings = _make_persistent_settings(data_dir)
+    invoice_id_2 = uuid.UUID("66666666-6666-4666-8666-666666666666")
+    invoice_2 = make_invoice_payload(invoice_id_2, sample_beneficiary_id)
+    invoice_2["invoice_number"] = "INV-SEED-2026-002"
     bank = _SimulatedBankBackend(
         account_id=sample_account_id,
         beneficiary_id=sample_beneficiary_id,
         invoice_id=sample_invoice_id,
         payment_id=sample_payment_id,
+        extra_invoices=(invoice_2,),
     )
     scenarios = (
         *_proposal_scenarios(
             sample_account_id,
             sample_beneficiary_id,
             sample_invoice_id,
-            idempotency_key="idem-lifecycle-001",
+        ),
+        MockScenario(
+            scenario_id="get_invoice_cancel",
+            tool_name="get_invoice",
+            arguments={"invoice_id": str(invoice_id_2)},
         ),
         MockScenario(
             scenario_id="propose_payment_cancel",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": "idem-lifecycle-cancel-002",
-                "invoice_id": str(sample_invoice_id),
+                "invoice_id": str(invoice_id_2),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),
                 "amount_minor": 1_250_000,
@@ -533,15 +539,15 @@ def test_http_lifecycle_rejects_duplicate_leased_expired_cancelled_and_terminal_
         assert expired.json()["code"] == "WORKFLOW_EXPIRED"
 
         # 6. Cancelled workflow cannot be resumed (409).
-        # Use a distinct proposal idempotency key/fingerprint so wf-lc-cancel pauses cleanly.
+        # Use a distinct open invoice so proposal_fingerprint differs from wf-lc-1.
         wf2_res = client.post(
             "/api/v1/workflow/run",
             headers=_ALICE_HEADERS,
             json={
                 "workflow_id": "wf-lc-cancel",
-                "user_request": "Create a payment proposal for invoice INV-SEED-2026-001.",
+                "user_request": "Create a payment proposal for invoice INV-SEED-2026-002.",
                 "scenario_plan": [
-                    "get_invoice",
+                    "get_invoice_cancel",
                     "get_beneficiary",
                     "get_account",
                     "propose_payment_cancel",
@@ -603,7 +609,6 @@ def test_ambiguous_proposal_outcomes_reconcile_without_duplicate_post_across_res
         sample_account_id,
         sample_beneficiary_id,
         sample_invoice_id,
-        idempotency_key=f"idem-ambig-{fault_kind}",
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
     wf_id = f"wf-ambig-{fault_kind}"
@@ -680,7 +685,6 @@ def test_resume_bank_status_check_failure_keeps_paused_releases_lease_and_recove
         sample_account_id,
         sample_beneficiary_id,
         sample_invoice_id,
-        idempotency_key=f"idem-res-err-{fault_name}",
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
     wf_id = f"wf-res-err-{fault_name}"
@@ -836,7 +840,6 @@ def test_checkpoint_intent_failure_blocks_post_and_trace_failure_stays_fail_soft
         sample_account_id,
         sample_beneficiary_id,
         sample_invoice_id,
-        idempotency_key="idem-resilience-001",
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
 
