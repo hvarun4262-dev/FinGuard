@@ -1,6 +1,6 @@
 # Stage 5G Report — Security and End-to-End Integration Verification
 
-> **Execution status:** All Stage 5G test files described in this report have been **implemented on disk only**. Per execution restrictions, **no commands, tests, Docker builds, or migrations were executed** by the assistant. All new tests **require manual execution** by the developer before Stage 5G can be declared passing or complete.
+> **Execution status:** Stage 5G tests have been executed by the project developer and the reported test runs passed. The focused Stage 5G run reported **82 passed, 1,220 deselected**; the broad regression run reported **1,220 passed, 82 deselected**. Additional project test runs reported **156 passed** and **509 passed**. Restricted Agent API contract verification was also reported successful. These are developer-provided terminal results, not executions performed by this documentation update. No live Gemini API test is implied by these offline test results.
 
 ---
 
@@ -54,7 +54,7 @@ Previously verified baseline reported by the developer (prior to Stage 5G additi
 
 ## 4. New Test Files and Test Scenarios
 
-### Implemented (NOT yet executed)
+### Implemented and executed (developer-reported passing results)
 
 1. `services/agent/tests/boundaries/test_stage5g_security_boundaries.py`
    - `test_tool_registry_matches_restricted_openapi_contract_exactly`
@@ -84,13 +84,19 @@ Previously verified baseline reported by the developer (prior to Stage 5G additi
    - `test_build_routed_llm_model_fails_closed_on_fallback_or_missing_gemini_key`
    - `test_unified_trace_and_log_redaction_across_success_and_failure_paths`
 
-### Executed
+### Executed — developer-reported results
 
-- **None.** No tests or commands were run in this session.
+- Focused Stage 5G selection: **82 passed, 1,220 deselected**.
+- Broad regression selection: **1,220 passed, 82 deselected**.
+- Additional reported test runs: **156 passed** and **509 passed**.
+- Restricted Agent API contract verification: **successful**.
 
-### Requiring Manual Execution
+The focused and broad results are recorded as provided in the project's terminal logs. These results were not independently rerun while editing this report.
 
-- All 4 new files above (**54** collected pytest test cases across `35 + 12 + 7` parametrized cases), plus regression run of the full Stage 5A–5F Agent suite, optional Bank permission-matrix check, contract drift check, and optional WSL Docker health verification.
+### Remaining manual checks
+
+- Re-run the commands below locally whenever code changes, and retain the terminal output with the commit/CI record.
+- Run the optional WSL Docker health and live network-isolation checks if the running container state needs re-verification.
 
 ---
 
@@ -183,7 +189,7 @@ Two non-blocking observations were documented during review (intentionally not a
 - Agent-side end-to-end tests use a stateful `httpx.MockTransport` simulator rather than importing `services/bank/app` in-process, due to the shared top-level `app` package name and separate CI virtualenvs.
 - Non-deterministic LLM behavior under real prompt injection is not empirically benchmarked here (that belongs to evaluation harnesses using repeated trials).
 - `test_stage5g_infrastructure_and_whole_package_isolation` validates Compose and Dockerfile statically; it does not run live container network probes (which require manual WSL Docker verification).
-- All Stage 5G tests await manual execution by the developer.
+- The reported offline test suites have passed. Live Gemini-provider behavior and live Docker network probes remain outside the offline test results and should be checked separately when those capabilities are exercised.
 
 ---
 
@@ -229,11 +235,13 @@ docker inspect finguard-bank-postgres --format 'Networks={{range $k, $v := .Netw
 
 ---
 
-## 14. Expected Results and Acceptance Criteria
+## 14. Verification Results and Remaining Acceptance Checks
 
-- Focused Stage 5G suite exits `0` with **54** new tests passing (zero skipped/failed).
-- Full Agent suite exits `0` with all prior **431** Stage 5A–5F tests plus **54** Stage 5G tests passing (**485** total).
-- `scripts\gen-contracts.py --check` exits `0` with zero drift.
-- `test_route_permission_matrix.py` exits `0` confirming Bank-side RBAC denies forbidden routes to `agent_service`.
-- Docker inspection confirms `finguard-agent` runs as non-root `finguard`, `ReadOnly=true`, `CapDrop=[ALL]`, `no-new-privileges:true`, attached only to `agent_net`, while `finguard-bank-postgres` is NOT attached to `agent_net`.
-- Only after the developer manually runs these commands and confirms green results should Stage 5G be considered verified and complete.
+- Developer-reported focused Stage 5G selection: **82 passed, 1,220 deselected**.
+- Developer-reported broad regression selection: **1,220 passed, 82 deselected**.
+- Additional reported test runs: **156 passed** and **509 passed**.
+- Restricted Agent API contract verification: **successful**.
+- The reported test runs establish passing offline test coverage; they do not establish that a live Gemini API request succeeded.
+- Docker static configuration assertions are covered by tests. Live container health and network separation should be rechecked with the WSL commands above when needed.
+
+These results were supplied in the project conversation's terminal output and were not rerun as part of this documentation-only commit.
