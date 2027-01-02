@@ -17,7 +17,9 @@ COPY pyproject.toml ./
 COPY app ./app
 
 RUN pip install --no-cache-dir . \
-    && chown -R finguard:finguard /srv/finguard-agent
+    && mkdir -p /var/lib/finguard-agent \
+    && chown -R finguard:finguard /srv/finguard-agent /var/lib/finguard-agent \
+    && chmod 0700 /var/lib/finguard-agent
 
 USER finguard
 

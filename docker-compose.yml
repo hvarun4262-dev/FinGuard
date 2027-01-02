@@ -54,9 +54,25 @@ services:
       BANK_API_TOKEN: ${BANK_API_TOKEN:-}
       AGENT_BANK_CONNECT_TIMEOUT_SECONDS: ${AGENT_BANK_CONNECT_TIMEOUT_SECONDS:-5.0}
       AGENT_BANK_REQUEST_TIMEOUT_SECONDS: ${AGENT_BANK_REQUEST_TIMEOUT_SECONDS:-15.0}
+      AGENT_DATA_DIR: ${AGENT_DATA_DIR:-/var/lib/finguard-agent}
+      AGENT_WORKFLOW_TTL_HOURS: ${AGENT_WORKFLOW_TTL_HOURS:-72}
+      AGENT_CHECKPOINT_RETENTION_HOURS: ${AGENT_CHECKPOINT_RETENTION_HOURS:-168}
+      AGENT_TRACE_RETENTION_HOURS: ${AGENT_TRACE_RETENTION_HOURS:-336}
+      AGENT_MAX_TRACE_EVENT_BYTES: ${AGENT_MAX_TRACE_EVENT_BYTES:-2048}
+      AGENT_RESUME_LEASE_SECONDS: ${AGENT_RESUME_LEASE_SECONDS:-60}
+      AGENT_CALLER_AUTH_PRINCIPALS: ${AGENT_CALLER_AUTH_PRINCIPALS:-[]}
+      # Stage 5E optional LLM provider (defaults to offline mock; key passed empty unless configured).
+      AGENT_LLM_PROVIDER: ${AGENT_LLM_PROVIDER:-mock}
+      AGENT_GEMINI_API_KEY: ${AGENT_GEMINI_API_KEY:-}
+      AGENT_GEMINI_MODEL: ${AGENT_GEMINI_MODEL:-gemini-3.5-flash-lite}
+      AGENT_GEMINI_TIMEOUT_SECONDS: ${AGENT_GEMINI_TIMEOUT_SECONDS:-30.0}
+      AGENT_GEMINI_MAX_RETRIES: ${AGENT_GEMINI_MAX_RETRIES:-2}
     ports:
       # Bind to localhost only so the Agent Service is not exposed externally.
       - "127.0.0.1:${AGENT_PORT:-8001}:8001"
+    # Dedicated Agent-owned SQLite volume (strictly separate from Bank Postgres volume).
+    volumes:
+      - finguard_agent_data:/var/lib/finguard-agent
     extra_hosts:
       # Allows reaching a host-running Bank Service until a Bank container exists.
       - "host.docker.internal:host-gateway"
@@ -90,3 +106,4 @@ networks:
 
 volumes:
   finguard_postgres_data:
+  finguard_agent_data:
