@@ -41,6 +41,7 @@ from app.llm.base import (
     ModelRequestRejectedError,
     ModelServiceUnavailableError,
     ModelTimeoutError,
+    ProviderTokenUsage,
     ToolDeclaration,
     ToolSelectionRequest,
     ToolSelectionResponse,
@@ -416,6 +417,33 @@ def _extract_finish_reason(response: Any) -> str:
     return str(reason_name).upper()
 
 
+def _extract_non_negative_int(obj: Any, attr: str) -> int | None:
+    raw = getattr(obj, attr, None)
+    if isinstance(raw, bool) or type(raw) is not int or raw < 0:
+        return None
+    return raw
+
+
+def _extract_token_usage(response: Any) -> ProviderTokenUsage | None:
+    """Extract reliable provider-reported token counts, or return None if absent/invalid."""
+    meta = getattr(response, "usage_metadata", None)
+    if meta is None:
+        return None
+    prompt_tokens = _extract_non_negative_int(meta, "prompt_token_count")
+    if prompt_tokens is None:
+        return None
+    output_tokens = _extract_non_negative_int(meta, "candidates_token_count") or 0
+    total_tokens = _extract_non_negative_int(meta, "total_token_count")
+    min_total = prompt_tokens + output_tokens
+    resolved_total = total_tokens if (total_tokens is not None and total_tokens >= min_total) else min_total
+    return ProviderTokenUsage(
+        input_tokens=prompt_tokens,
+        output_tokens=output_tokens,
+        total_tokens=resolved_total,
+        source="provider_reported",
+    )
+
+
 def _parse_gemini_response(
     response: Any,
     *,
@@ -709,6 +737,11 @@ class GeminiToolSelectionModel:
         """Duration in milliseconds of the most recent call on the current thread."""
         return getattr(self._thread_local, "last_duration_ms", None)
 
+    @property
+    def last_token_usage(self) -> ProviderTokenUsage | None:
+        """Reliable provider-reported token usage from the last call, if available."""
+        return getattr(self._thread_local, "last_token_usage", None)
+
     def _acquire_client(self) -> tuple[Any, bool]:
         if self._injected_client is not None:
             return self._injected_client, False
@@ -736,6 +769,7 @@ class GeminiToolSelectionModel:
 
         self._thread_local.last_retry_count = 0
         self._thread_local.last_duration_ms = None
+        self._thread_local.last_token_usage = None
         started = time.perf_counter()
 
         system_instruction = _format_system_instruction(request.available_tools)
@@ -769,6 +803,9 @@ class GeminiToolSelectionModel:
                         ),
                         timeout=self._timeout_seconds,
                     )
+                    # Record reliable usage metadata before parsing so conservative
+                    # budget accounting can still observe consumed tokens if parsing fails.
+                    self._thread_local.last_token_usage = _extract_token_usage(raw_response)
                     parsed = _parse_gemini_response(
                         raw_response,
                         model_name=self._model_name,
@@ -849,9 +886,14 @@ class GeminiToolSelectionModel:
     def _run_in_thread(
         self,
         request: ToolSelectionRequest,
-    ) -> tuple[ToolSelectionResponse, int, float | None]:
+    ) -> tuple[ToolSelectionResponse, int, float | None, ProviderTokenUsage | None]:
         response = asyncio.run(self.aselect_tool(request))
-        return response, self.last_retry_count, self.last_duration_ms
+        return (
+            response,
+            self.last_retry_count,
+            self.last_duration_ms,
+            self.last_token_usage,
+        )
 
     def select_tool(self, request: ToolSelectionRequest) -> ToolSelectionResponse:
         """Synchronously invoke ``aselect_tool`` to satisfy ``ToolSelectionModel``."""
@@ -869,9 +911,10 @@ class GeminiToolSelectionModel:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(self._run_in_thread, request)
             try:
-                response, retries, duration_ms = future.result(timeout=total_wait)
+                response, retries, duration_ms, token_usage = future.result(timeout=total_wait)
             except TimeoutError:
                 self._thread_local.last_retry_count = self._max_retries
+                self._thread_local.last_token_usage = None
                 raise ModelTimeoutError(
                     "Gemini API request timed out.",
                     retryable=False,
@@ -882,6 +925,7 @@ class GeminiToolSelectionModel:
                 ) from None
             self._thread_local.last_retry_count = retries
             self._thread_local.last_duration_ms = duration_ms
+            self._thread_local.last_token_usage = token_usage
             return response
 
     async def aclose(self) -> None:

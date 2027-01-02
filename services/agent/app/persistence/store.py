@@ -29,6 +29,7 @@ from app.persistence.errors import (
     ConcurrentResumeError,
     CorruptCheckpointError,
     InvalidStatusTransitionError,
+    PersistenceError,
     WorkflowAlreadyExistsError,
     WorkflowExpiredError,
     WorkflowNotFoundError,
@@ -169,6 +170,13 @@ class WorkflowStore:
             serializer = FinguardCheckpointSerializer(redacted_secrets=redacted_secrets)
             self._checkpointer = SqliteSaver(self._ckpt_conn, serde=serializer)
             self._checkpointer.setup()
+            if self._is_memory:
+                # On :memory: SQLite both SqliteSaver (running on LangGraph's background
+                # checkpoint thread) and WorkflowStore metadata/budget transactions share
+                # one sqlite3.Connection, so they MUST serialize on the exact same lock.
+                ckpt_lock = getattr(self._checkpointer, "lock", None)
+                if ckpt_lock is not None:
+                    self._meta_lock = ckpt_lock
             self._init_metadata_schema()
         except sqlite3.DatabaseError as exc:
             self.close()
@@ -242,6 +250,52 @@ class WorkflowStore:
                         FOREIGN KEY (workflow_id) REFERENCES workflows(workflow_id)
                             ON DELETE CASCADE
                     )
+                    """
+                )
+                # Stage 5F durable per-workflow LLM token/call budget tables (zero prompts/secrets).
+                self._meta_conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS workflow_budgets (
+                        workflow_id TEXT PRIMARY KEY,
+                        owner_id TEXT NOT NULL,
+                        max_tokens_per_workflow INTEGER NOT NULL,
+                        max_calls_per_workflow INTEGER NOT NULL,
+                        tokens_used INTEGER NOT NULL DEFAULT 0,
+                        tokens_reserved INTEGER NOT NULL DEFAULT 0,
+                        model_calls_used INTEGER NOT NULL DEFAULT 0,
+                        estimated_tokens_total INTEGER NOT NULL DEFAULT 0,
+                        reported_tokens_total INTEGER NOT NULL DEFAULT 0,
+                        last_provider TEXT,
+                        last_model_name TEXT,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (workflow_id) REFERENCES workflows(workflow_id)
+                            ON DELETE CASCADE
+                    )
+                    """
+                )
+                self._meta_conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS budget_ledger (
+                        reservation_id TEXT PRIMARY KEY,
+                        workflow_id TEXT NOT NULL,
+                        owner_id TEXT NOT NULL,
+                        provider TEXT NOT NULL,
+                        model_name TEXT,
+                        estimated_tokens INTEGER NOT NULL,
+                        final_tokens INTEGER,
+                        usage_source TEXT NOT NULL,
+                        state TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        FOREIGN KEY (workflow_id) REFERENCES workflows(workflow_id)
+                            ON DELETE CASCADE
+                    )
+                    """
+                )
+                self._meta_conn.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS idx_budget_ledger_workflow
+                    ON budget_ledger (workflow_id)
                     """
                 )
                 self._meta_conn.execute("COMMIT")
@@ -871,6 +925,437 @@ class WorkflowStore:
             raise
         except sqlite3.DatabaseError as exc:
             raise _classify_sqlite_error(exc, "workflow cancellation") from None
+
+    @staticmethod
+    def _validate_and_dict_budget_row(row: sqlite3.Row) -> dict[str, Any]:
+        max_tokens = row["max_tokens_per_workflow"]
+        max_calls = row["max_calls_per_workflow"]
+        tokens_used = row["tokens_used"]
+        tokens_reserved = row["tokens_reserved"]
+        calls_used = row["model_calls_used"]
+        est_total = row["estimated_tokens_total"]
+        rep_total = row["reported_tokens_total"]
+        for val in (max_tokens, max_calls, tokens_used, tokens_reserved, calls_used, est_total, rep_total):
+            if isinstance(val, bool) or type(val) is not int:
+                raise PersistenceError(
+                    "Persisted token-budget row contains invalid integer types.",
+                    code="MODEL_BUDGET_STATE_INVALID",
+                )
+        if (
+            max_tokens < 1
+            or max_calls < 1
+            or tokens_used < 0
+            or tokens_reserved < 0
+            or calls_used < 0
+            or est_total < 0
+            or rep_total < 0
+            or tokens_used > max_tokens
+            or tokens_used + tokens_reserved > max_tokens
+            or calls_used > max_calls
+        ):
+            raise PersistenceError(
+                "Persisted token-budget invariants failed validation.",
+                code="MODEL_BUDGET_STATE_INVALID",
+            )
+        return {
+            "workflow_id": row["workflow_id"],
+            "owner_id": row["owner_id"],
+            "max_tokens_per_workflow": max_tokens,
+            "max_calls_per_workflow": max_calls,
+            "tokens_used": tokens_used,
+            "tokens_reserved": tokens_reserved,
+            "model_calls_used": calls_used,
+            "estimated_tokens_total": est_total,
+            "reported_tokens_total": rep_total,
+            "last_provider": row["last_provider"],
+            "last_model_name": row["last_model_name"],
+        }
+
+    def get_llm_budget_snapshot(
+        self,
+        *,
+        workflow_id: str,
+        owner_id: str,
+    ) -> dict[str, Any] | None:
+        """Return validated durable budget state scoped to ``owner_id``, or None."""
+        self._ensure_open()
+        try:
+            with self._meta_lock:
+                row = self._meta_conn.execute(
+                    "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                    (workflow_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                if row["owner_id"] != owner_id:
+                    raise PersistenceError(
+                        "Workflow budget owner mismatch.",
+                        code="MODEL_BUDGET_STATE_INVALID",
+                    )
+                return self._validate_and_dict_budget_row(row)
+        except PersistenceError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise _classify_sqlite_error(exc, "budget lookup") from None
+
+    def reserve_llm_budget(
+        self,
+        *,
+        reservation_id: str,
+        workflow_id: str,
+        owner_id: str,
+        provider: str,
+        model_name: str | None,
+        estimated_tokens: int,
+        max_tokens_per_request: int,
+        max_tokens_per_workflow: int,
+        max_calls_per_workflow: int,
+        checkpoint_tokens_used: int = 0,
+        checkpoint_calls_used: int = 0,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Atomically check limits and persist a write-ahead token reservation."""
+        self._ensure_open()
+        if (
+            isinstance(estimated_tokens, bool)
+            or type(estimated_tokens) is not int
+            or estimated_tokens < 1
+        ):
+            raise PersistenceError(
+                "Estimated token count must be a positive integer.",
+                code="MODEL_BUDGET_STATE_INVALID",
+            )
+        reference = now.astimezone(timezone.utc) if now is not None else _utc_now()
+        now_iso = _iso(reference)
+        try:
+            with self._meta_lock:
+                self._meta_conn.execute("BEGIN IMMEDIATE")
+                try:
+                    wf_row = self._meta_conn.execute(
+                        "SELECT owner_id FROM workflows WHERE workflow_id = ?",
+                        (workflow_id,),
+                    ).fetchone()
+                    if wf_row is None or wf_row["owner_id"] != owner_id:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Workflow not found or owner mismatch for budget accounting.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+
+                    existing_res = self._meta_conn.execute(
+                        "SELECT * FROM budget_ledger WHERE reservation_id = ?",
+                        (reservation_id,),
+                    ).fetchone()
+                    if existing_res is not None:
+                        if (
+                            existing_res["workflow_id"] != workflow_id
+                            or existing_res["owner_id"] != owner_id
+                        ):
+                            self._meta_conn.execute("ROLLBACK")
+                            raise PersistenceError(
+                                "Duplicate budget reservation conflicts with another workflow.",
+                                code="MODEL_BUDGET_STATE_INVALID",
+                            )
+                        budget_row = self._meta_conn.execute(
+                            "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                            (workflow_id,),
+                        ).fetchone()
+                        if budget_row is None:
+                            self._meta_conn.execute("ROLLBACK")
+                            raise PersistenceError(
+                                "Missing workflow budget row for existing reservation.",
+                                code="MODEL_BUDGET_STATE_INVALID",
+                            )
+                        snap = self._validate_and_dict_budget_row(budget_row)
+                        self._meta_conn.execute("COMMIT")
+                        return {
+                            "already_existed": True,
+                            "estimated_tokens": int(existing_res["estimated_tokens"]),
+                            "snapshot": snap,
+                        }
+
+                    budget_row = self._meta_conn.execute(
+                        "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                        (workflow_id,),
+                    ).fetchone()
+                    if budget_row is None:
+                        if checkpoint_tokens_used > 0 or checkpoint_calls_used > 0:
+                            self._meta_conn.execute("ROLLBACK")
+                            raise PersistenceError(
+                                "Checkpoint reports prior token usage missing from durable budget store.",
+                                code="MODEL_BUDGET_STATE_INVALID",
+                            )
+                        self._meta_conn.execute(
+                            """
+                            INSERT INTO workflow_budgets (
+                                workflow_id, owner_id, max_tokens_per_workflow,
+                                max_calls_per_workflow, tokens_used, tokens_reserved,
+                                model_calls_used, estimated_tokens_total,
+                                reported_tokens_total, last_provider, last_model_name,
+                                updated_at
+                            ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, NULL, NULL, ?)
+                            """,
+                            (
+                                workflow_id,
+                                owner_id,
+                                max_tokens_per_workflow,
+                                max_calls_per_workflow,
+                                now_iso,
+                            ),
+                        )
+                        budget_row = self._meta_conn.execute(
+                            "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                            (workflow_id,),
+                        ).fetchone()
+
+                    if budget_row["owner_id"] != owner_id:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Workflow budget owner mismatch.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+                    snap = self._validate_and_dict_budget_row(budget_row)
+                    if (
+                        checkpoint_tokens_used > snap["tokens_used"] + snap["tokens_reserved"]
+                        or checkpoint_calls_used > snap["model_calls_used"]
+                    ):
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Durable token-budget state regressed relative to checkpoint snapshot.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+
+                    effective_max_tokens = min(
+                        snap["max_tokens_per_workflow"],
+                        max_tokens_per_workflow,
+                    )
+                    effective_max_calls = min(
+                        snap["max_calls_per_workflow"],
+                        max_calls_per_workflow,
+                    )
+                    if estimated_tokens > max_tokens_per_request:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            f"Estimated request tokens ({estimated_tokens}) exceed per-request limit "
+                            f"({max_tokens_per_request}).",
+                            code="MODEL_BUDGET_EXCEEDED",
+                        )
+                    if snap["model_calls_used"] + 1 > effective_max_calls:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            f"Workflow model call limit ({effective_max_calls}) reached.",
+                            code="MODEL_BUDGET_EXCEEDED",
+                        )
+                    if snap["tokens_used"] + snap["tokens_reserved"] + estimated_tokens > effective_max_tokens:
+                        remaining = max(
+                            0,
+                            effective_max_tokens - snap["tokens_used"] - snap["tokens_reserved"],
+                        )
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            f"Workflow token budget exceeded (estimated {estimated_tokens}, "
+                            f"remaining {remaining}).",
+                            code="MODEL_BUDGET_EXCEEDED",
+                        )
+
+                    self._meta_conn.execute(
+                        """
+                        INSERT INTO budget_ledger (
+                            reservation_id, workflow_id, owner_id, provider,
+                            model_name, estimated_tokens, final_tokens,
+                            usage_source, state, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'estimated_conservative', 'reserved', ?, ?)
+                        """,
+                        (
+                            reservation_id,
+                            workflow_id,
+                            owner_id,
+                            provider,
+                            model_name,
+                            estimated_tokens,
+                            now_iso,
+                            now_iso,
+                        ),
+                    )
+                    self._meta_conn.execute(
+                        """
+                        UPDATE workflow_budgets
+                        SET max_tokens_per_workflow = ?,
+                            max_calls_per_workflow = ?,
+                            tokens_reserved = tokens_reserved + ?,
+                            model_calls_used = model_calls_used + 1,
+                            last_provider = ?,
+                            last_model_name = ?,
+                            updated_at = ?
+                        WHERE workflow_id = ? AND owner_id = ?
+                        """,
+                        (
+                            effective_max_tokens,
+                            effective_max_calls,
+                            estimated_tokens,
+                            provider,
+                            model_name,
+                            now_iso,
+                            workflow_id,
+                            owner_id,
+                        ),
+                    )
+                    updated_row = self._meta_conn.execute(
+                        "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                        (workflow_id,),
+                    ).fetchone()
+                    updated_snap = self._validate_and_dict_budget_row(updated_row)
+                    self._meta_conn.execute("COMMIT")
+                    return {
+                        "already_existed": False,
+                        "estimated_tokens": estimated_tokens,
+                        "snapshot": updated_snap,
+                    }
+                except PersistenceError:
+                    raise
+                except Exception:
+                    if self._meta_conn.in_transaction:
+                        self._meta_conn.execute("ROLLBACK")
+                    raise
+        except PersistenceError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise _classify_sqlite_error(exc, "budget reservation") from None
+
+    def settle_llm_budget(
+        self,
+        *,
+        reservation_id: str,
+        workflow_id: str,
+        owner_id: str,
+        reported_tokens: int | None,
+        usage_source: str,
+        target_state: str = "settled",
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently settle a token reservation using reported or conservative estimate."""
+        self._ensure_open()
+        if usage_source not in {"provider_reported", "estimated_conservative"}:
+            raise PersistenceError(
+                "Invalid token usage_source value.",
+                code="MODEL_BUDGET_STATE_INVALID",
+            )
+        if target_state not in {"settled", "ambiguous"}:
+            raise PersistenceError(
+                "Invalid budget settlement state.",
+                code="MODEL_BUDGET_STATE_INVALID",
+            )
+        if reported_tokens is not None and (
+            isinstance(reported_tokens, bool)
+            or type(reported_tokens) is not int
+            or reported_tokens < 0
+        ):
+            raise PersistenceError(
+                "Reported token count must be a non-negative integer.",
+                code="MODEL_BUDGET_STATE_INVALID",
+            )
+        reference = now.astimezone(timezone.utc) if now is not None else _utc_now()
+        now_iso = _iso(reference)
+        try:
+            with self._meta_lock:
+                self._meta_conn.execute("BEGIN IMMEDIATE")
+                try:
+                    res_row = self._meta_conn.execute(
+                        "SELECT * FROM budget_ledger WHERE reservation_id = ?",
+                        (reservation_id,),
+                    ).fetchone()
+                    if (
+                        res_row is None
+                        or res_row["workflow_id"] != workflow_id
+                        or res_row["owner_id"] != owner_id
+                    ):
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Budget reservation not found for workflow/owner.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+                    budget_row = self._meta_conn.execute(
+                        "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                        (workflow_id,),
+                    ).fetchone()
+                    if budget_row is None or budget_row["owner_id"] != owner_id:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Workflow budget row missing or owner mismatch.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+                    snap = self._validate_and_dict_budget_row(budget_row)
+                    res_state = res_row["state"]
+                    if res_state not in {"reserved", "settled", "ambiguous"}:
+                        self._meta_conn.execute("ROLLBACK")
+                        raise PersistenceError(
+                            "Corrupt budget reservation state detected.",
+                            code="MODEL_BUDGET_STATE_INVALID",
+                        )
+                    # Idempotent duplicate-settlement guard: never charge twice.
+                    if res_state != "reserved":
+                        self._meta_conn.execute("COMMIT")
+                        return snap
+
+                    est_reserved = int(res_row["estimated_tokens"])
+                    charge = reported_tokens if reported_tokens is not None else est_reserved
+                    new_reserved = max(0, snap["tokens_reserved"] - est_reserved)
+                    # Clamp tokens_used at max_tokens_per_workflow so remaining is never negative.
+                    new_used = min(
+                        snap["max_tokens_per_workflow"],
+                        snap["tokens_used"] + charge,
+                    )
+                    est_add = 0 if reported_tokens is not None else est_reserved
+                    rep_add = reported_tokens if reported_tokens is not None else 0
+
+                    self._meta_conn.execute(
+                        """
+                        UPDATE budget_ledger
+                        SET final_tokens = ?,
+                            usage_source = ?,
+                            state = ?,
+                            updated_at = ?
+                        WHERE reservation_id = ?
+                        """,
+                        (charge, usage_source, target_state, now_iso, reservation_id),
+                    )
+                    self._meta_conn.execute(
+                        """
+                        UPDATE workflow_budgets
+                        SET tokens_used = ?,
+                            tokens_reserved = ?,
+                            estimated_tokens_total = estimated_tokens_total + ?,
+                            reported_tokens_total = reported_tokens_total + ?,
+                            updated_at = ?
+                        WHERE workflow_id = ? AND owner_id = ?
+                        """,
+                        (
+                            new_used,
+                            new_reserved,
+                            est_add,
+                            rep_add,
+                            now_iso,
+                            workflow_id,
+                            owner_id,
+                        ),
+                    )
+                    updated_row = self._meta_conn.execute(
+                        "SELECT * FROM workflow_budgets WHERE workflow_id = ?",
+                        (workflow_id,),
+                    ).fetchone()
+                    updated_snap = self._validate_and_dict_budget_row(updated_row)
+                    self._meta_conn.execute("COMMIT")
+                    return updated_snap
+                except PersistenceError:
+                    raise
+                except Exception:
+                    if self._meta_conn.in_transaction:
+                        self._meta_conn.execute("ROLLBACK")
+                    raise
+        except PersistenceError:
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise _classify_sqlite_error(exc, "budget settlement") from None
 
     def verify_checkpoint_tuple(self, workflow_id: str) -> Any:
         """Load and validate the latest LangGraph checkpoint for ``workflow_id``."""
