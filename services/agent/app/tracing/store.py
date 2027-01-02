@@ -85,19 +85,35 @@ class TraceStore:
                     error_category TEXT,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     provider TEXT,
-                    model_name TEXT
+                    model_name TEXT,
+                    cache_status TEXT,
+                    cache_bypass_reason TEXT,
+                    estimated_tokens INTEGER,
+                    reported_tokens INTEGER,
+                    budget_remaining INTEGER,
+                    model_call_count INTEGER
                 )
                 """
             )
-            # Idempotent additive migration for pre-Stage-5E traces.sqlite files.
+            # Idempotent additive migration for pre-Stage-5E/5F traces.sqlite files.
             existing_cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(trace_events)").fetchall()
             }
-            if "provider" not in existing_cols:
-                self._conn.execute("ALTER TABLE trace_events ADD COLUMN provider TEXT")
-            if "model_name" not in existing_cols:
-                self._conn.execute("ALTER TABLE trace_events ADD COLUMN model_name TEXT")
+            for col_name, col_type in (
+                ("provider", "TEXT"),
+                ("model_name", "TEXT"),
+                ("cache_status", "TEXT"),
+                ("cache_bypass_reason", "TEXT"),
+                ("estimated_tokens", "INTEGER"),
+                ("reported_tokens", "INTEGER"),
+                ("budget_remaining", "INTEGER"),
+                ("model_call_count", "INTEGER"),
+            ):
+                if col_name not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE trace_events ADD COLUMN {col_name} {col_type}"
+                    )
             self._conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_trace_workflow_seq
@@ -133,7 +149,7 @@ class TraceStore:
             self._write_failure_count += 1
             return False
 
-        serialized = event.model_dump_json()
+        serialized = event.model_dump_json(exclude_none=True)
         if len(serialized.encode("utf-8")) > self._max_event_bytes:
             self._write_failure_count += 1
             logger.warning(
@@ -162,6 +178,12 @@ class TraceStore:
                 "retry_count": event.retry_count,
                 "provider": event.provider,
                 "model_name": event.model_name,
+                "cache_status": event.cache_status,
+                "cache_bypass_reason": event.cache_bypass_reason,
+                "estimated_tokens": event.estimated_tokens,
+                "reported_tokens": event.reported_tokens,
+                "budget_remaining": event.budget_remaining,
+                "model_call_count": event.model_call_count,
             },
         )
 
@@ -176,8 +198,10 @@ class TraceStore:
                     INSERT INTO trace_events (
                         event_id, workflow_id, run_id, timestamp, node_name,
                         event_type, tool_name, execution_status, duration_ms,
-                        error_category, retry_count, provider, model_name
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        error_category, retry_count, provider, model_name,
+                        cache_status, cache_bypass_reason, estimated_tokens,
+                        reported_tokens, budget_remaining, model_call_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         event.event_id,
@@ -193,6 +217,12 @@ class TraceStore:
                         event.retry_count,
                         event.provider,
                         event.model_name,
+                        event.cache_status,
+                        event.cache_bypass_reason,
+                        event.estimated_tokens,
+                        event.reported_tokens,
+                        event.budget_remaining,
+                        event.model_call_count,
                     ),
                 )
                 self._conn.commit()
@@ -221,7 +251,9 @@ class TraceStore:
                     """
                     SELECT event_id, workflow_id, run_id, timestamp, node_name,
                            event_type, tool_name, execution_status, duration_ms,
-                           error_category, retry_count, provider, model_name
+                           error_category, retry_count, provider, model_name,
+                           cache_status, cache_bypass_reason, estimated_tokens,
+                           reported_tokens, budget_remaining, model_call_count
                     FROM trace_events
                     WHERE workflow_id = ?
                     ORDER BY seq ASC
@@ -255,6 +287,12 @@ class TraceStore:
                 retry_count=row["retry_count"],
                 provider=row["provider"],
                 model_name=row["model_name"],
+                cache_status=row["cache_status"],
+                cache_bypass_reason=row["cache_bypass_reason"],
+                estimated_tokens=row["estimated_tokens"],
+                reported_tokens=row["reported_tokens"],
+                budget_remaining=row["budget_remaining"],
+                model_call_count=row["model_call_count"],
             )
             for row in rows
         ]

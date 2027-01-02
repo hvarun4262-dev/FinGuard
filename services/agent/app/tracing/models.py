@@ -140,6 +140,35 @@ def sanitize_trace_model_name(value: object) -> str | None:
     return stripped
 
 
+TraceCacheStatus = Literal["hit", "miss", "bypass", "error"]
+
+_ALLOWED_CACHE_BYPASS_REASONS: frozenset[str] = frozenset(
+    {
+        "cache_disabled",
+        "proposal_intent",
+        "dynamic_tool_context",
+        "sensitive_financial_content",
+        "potential_secret",
+        "untrusted_or_ambiguous_request",
+        "cache_error",
+    }
+)
+
+
+def sanitize_trace_cache_bypass_reason(value: object) -> str | None:
+    """Allow only explicitly allowlisted cache bypass categories."""
+    if value is None:
+        return None
+    if type(value) is not str:
+        return "untrusted_or_ambiguous_request"
+    lowered = value.strip().lower()
+    if not lowered:
+        return None
+    if lowered in _ALLOWED_CACHE_BYPASS_REASONS:
+        return lowered
+    return "untrusted_or_ambiguous_request"
+
+
 class TraceEvent(BaseModel):
     """Allowlisted, metadata-only execution trace event."""
 
@@ -158,6 +187,12 @@ class TraceEvent(BaseModel):
     retry_count: int = Field(default=0, ge=0, le=100)
     provider: str | None = Field(default=None, max_length=64)
     model_name: str | None = Field(default=None, max_length=128)
+    cache_status: TraceCacheStatus | None = None
+    cache_bypass_reason: str | None = Field(default=None, max_length=64)
+    estimated_tokens: int | None = Field(default=None, ge=0, le=10_000_000)
+    reported_tokens: int | None = Field(default=None, ge=0, le=10_000_000)
+    budget_remaining: int | None = Field(default=None, ge=0, le=10_000_000)
+    model_call_count: int | None = Field(default=None, ge=0, le=1_000)
 
     @field_validator("event_id", "workflow_id", "run_id")
     @classmethod
@@ -198,6 +233,24 @@ class TraceEvent(BaseModel):
     @classmethod
     def _clean_model_name(cls, value: object) -> str | None:
         return sanitize_trace_model_name(value)
+
+    @field_validator("cache_bypass_reason", mode="before")
+    @classmethod
+    def _clean_cache_bypass_reason(cls, value: object) -> str | None:
+        return sanitize_trace_cache_bypass_reason(value)
+
+    @field_validator(
+        "estimated_tokens",
+        "reported_tokens",
+        "budget_remaining",
+        "model_call_count",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_trace_ints(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Trace counter must be an integer, not a boolean.")
+        return value
 
     @field_validator("duration_ms", mode="before")
     @classmethod

@@ -142,6 +142,8 @@ _HUMAN_ACTION_ERROR_CODES: frozenset[str] = frozenset(
         "MODEL_CONNECTION_FAILED",
         "MODEL_UNAVAILABLE",
         "MODEL_CONFIGURATION_ERROR",
+        "MODEL_BUDGET_EXCEEDED",
+        "MODEL_BUDGET_STATE_INVALID",
         "UNSUPPORTED_MODEL",
         "PROPOSAL_OUTCOME_UNCERTAIN",
         "MAX_ITERATIONS_REACHED",
@@ -804,6 +806,12 @@ class WorkflowNodes:
         retry_count: int = 0,
         provider: str | None = None,
         model_name: str | None = None,
+        cache_status: str | None = None,
+        cache_bypass_reason: str | None = None,
+        estimated_tokens: int | None = None,
+        reported_tokens: int | None = None,
+        budget_remaining: int | None = None,
+        model_call_count: int | None = None,
     ) -> None:
         if self._trace_store is None:
             return
@@ -822,6 +830,12 @@ class WorkflowNodes:
                 retry_count=retry_count,
                 provider=provider,
                 model_name=model_name,
+                cache_status=cache_status,  # type: ignore[arg-type]
+                cache_bypass_reason=cache_bypass_reason,
+                estimated_tokens=estimated_tokens,
+                reported_tokens=reported_tokens,
+                budget_remaining=budget_remaining,
+                model_call_count=model_call_count,
             )
             self._trace_store.record(event)
         except Exception as exc:
@@ -1243,14 +1257,31 @@ class WorkflowNodes:
             available_tools=available_tools,
         )
 
+        workflow_id = state.get("workflow_id") or request_id or "default"
+        owner_id = state.get("owner_id") or "local-dev-default"
+        routed_select = getattr(self._llm_model, "select_tool_for_workflow", None)
+
         try:
-            raw_response = self._llm_model.select_tool(selection_request)
+            if callable(routed_select):
+                raw_response = routed_select(
+                    selection_request,
+                    workflow_id=workflow_id,
+                    owner_id=owner_id,
+                    run_id=run_id or workflow_id,
+                    step_id=next_iteration,
+                    explicit_proposal_intent=bool(state.get("explicit_proposal_intent", False)),
+                    has_tool_results=bool(state.get("tool_results")),
+                    persisted_budget_snapshot=state.get("budget_snapshot"),
+                )
+            else:
+                raw_response = self._llm_model.select_tool(selection_request)
             response = (
                 raw_response
                 if isinstance(raw_response, ToolSelectionResponse)
                 else parse_tool_selection_response(raw_response)
             )
         except MalformedModelResponseError as exc:
+            rm = getattr(self._llm_model, "last_routing_metadata", None)
             err_provider = exc.provider or (
                 configured_provider if isinstance(configured_provider, str) else None
             )
@@ -1277,17 +1308,30 @@ class WorkflowNodes:
                 retry_count=exc.retry_count,
                 provider=err_provider,
                 model_name=err_model,
+                cache_status=getattr(rm, "cache_status", None),
+                cache_bypass_reason=getattr(rm, "cache_bypass_reason", None),
+                estimated_tokens=getattr(rm, "estimated_tokens", None),
+                reported_tokens=getattr(rm, "reported_tokens", None),
+                budget_remaining=getattr(rm, "budget_remaining", None),
+                model_call_count=getattr(rm, "model_call_count", None),
             )
+            snap_obj = getattr(rm, "budget_snapshot", None)
             return {
                 "iteration_count": next_iteration,
                 "current_plan": None,
                 "pending_proposal_plan": None,
                 "provider": err_provider,
+                "budget_snapshot": (
+                    snap_obj.model_dump(mode="json")
+                    if snap_obj is not None
+                    else state.get("budget_snapshot")
+                ),
                 "errors": tuple(errors),
                 "last_error_category": exc.code,
                 "status": "failed",
             }
         except UnknownScenarioError as exc:
+            rm = getattr(self._llm_model, "last_routing_metadata", None)
             err = WorkflowError(
                 code=exc.code,
                 message=_redact_text(exc.message, self._secrets)
@@ -1302,16 +1346,29 @@ class WorkflowNodes:
                 node_name="plan",
                 duration_ms=(time.perf_counter() - started) * 1000.0,
                 error_category=exc.code,
+                cache_status=getattr(rm, "cache_status", None),
+                cache_bypass_reason=getattr(rm, "cache_bypass_reason", None),
+                estimated_tokens=getattr(rm, "estimated_tokens", None),
+                reported_tokens=getattr(rm, "reported_tokens", None),
+                budget_remaining=getattr(rm, "budget_remaining", None),
+                model_call_count=getattr(rm, "model_call_count", None),
             )
+            snap_obj = getattr(rm, "budget_snapshot", None)
             return {
                 "iteration_count": next_iteration,
                 "current_plan": None,
                 "pending_proposal_plan": None,
+                "budget_snapshot": (
+                    snap_obj.model_dump(mode="json")
+                    if snap_obj is not None
+                    else state.get("budget_snapshot")
+                ),
                 "errors": tuple(errors),
                 "last_error_category": exc.code,
                 "status": "failed",
             }
         except ModelAdapterError as exc:
+            rm = getattr(self._llm_model, "last_routing_metadata", None)
             err_provider = exc.provider or (
                 configured_provider if isinstance(configured_provider, str) else None
             )
@@ -1338,17 +1395,30 @@ class WorkflowNodes:
                 retry_count=exc.retry_count,
                 provider=err_provider,
                 model_name=err_model,
+                cache_status=getattr(rm, "cache_status", None),
+                cache_bypass_reason=getattr(rm, "cache_bypass_reason", None),
+                estimated_tokens=getattr(rm, "estimated_tokens", None),
+                reported_tokens=getattr(rm, "reported_tokens", None),
+                budget_remaining=getattr(rm, "budget_remaining", None),
+                model_call_count=getattr(rm, "model_call_count", None),
             )
+            snap_obj = getattr(rm, "budget_snapshot", None)
             return {
                 "iteration_count": next_iteration,
                 "current_plan": None,
                 "pending_proposal_plan": None,
                 "provider": err_provider,
+                "budget_snapshot": (
+                    snap_obj.model_dump(mode="json")
+                    if snap_obj is not None
+                    else state.get("budget_snapshot")
+                ),
                 "errors": tuple(errors),
                 "last_error_category": exc.code,
                 "status": "failed",
             }
         except Exception as exc:
+            rm = getattr(self._llm_model, "last_routing_metadata", None)
             logger.error(
                 "Planning model raised an unexpected exception.",
                 extra={"request_id": request_id, "error_type": type(exc).__name__},
@@ -1374,16 +1444,44 @@ class WorkflowNodes:
                 retry_count=safe_retries,
                 provider=err_provider,
                 model_name=err_model,
+                cache_status=getattr(rm, "cache_status", None),
+                cache_bypass_reason=getattr(rm, "cache_bypass_reason", None),
+                estimated_tokens=getattr(rm, "estimated_tokens", None),
+                reported_tokens=getattr(rm, "reported_tokens", None),
+                budget_remaining=getattr(rm, "budget_remaining", None),
+                model_call_count=getattr(rm, "model_call_count", None),
             )
+            snap_obj = getattr(rm, "budget_snapshot", None)
             return {
                 "iteration_count": next_iteration,
                 "current_plan": None,
                 "pending_proposal_plan": None,
                 "provider": err_provider,
+                "budget_snapshot": (
+                    snap_obj.model_dump(mode="json")
+                    if snap_obj is not None
+                    else state.get("budget_snapshot")
+                ),
                 "errors": tuple(errors),
                 "last_error_category": "MODEL_ADAPTER_ERROR",
                 "status": "failed",
             }
+
+        rm = getattr(self._llm_model, "last_routing_metadata", None)
+        trace_routing_kwargs: dict[str, Any] = {
+            "cache_status": getattr(rm, "cache_status", None),
+            "cache_bypass_reason": getattr(rm, "cache_bypass_reason", None),
+            "estimated_tokens": getattr(rm, "estimated_tokens", None),
+            "reported_tokens": getattr(rm, "reported_tokens", None),
+            "budget_remaining": getattr(rm, "budget_remaining", None),
+            "model_call_count": getattr(rm, "model_call_count", None),
+        }
+        snap_obj = getattr(rm, "budget_snapshot", None)
+        next_budget_snapshot = (
+            snap_obj.model_dump(mode="json")
+            if snap_obj is not None
+            else state.get("budget_snapshot")
+        )
 
         raw_call_retries = getattr(self._llm_model, "last_retry_count", 0)
         call_retry_count = (
@@ -1421,6 +1519,7 @@ class WorkflowNodes:
                 retry_count=call_retry_count,
                 provider=response.provider,
                 model_name=response.model_name,
+                **trace_routing_kwargs,
             )
             return {
                 "iteration_count": next_iteration,
@@ -1429,6 +1528,7 @@ class WorkflowNodes:
                 "plan_history": tuple(plan_history),
                 "is_simulated": response.is_simulated,
                 "provider": response.provider,
+                "budget_snapshot": next_budget_snapshot,
                 "last_assistant_message": safe_assistant_msg,
                 "last_completed_operation": "planning_completed",
                 "status": "running",
@@ -1470,6 +1570,7 @@ class WorkflowNodes:
                 retry_count=call_retry_count,
                 provider=response.provider,
                 model_name=response.model_name,
+                **trace_routing_kwargs,
             )
             return {
                 "iteration_count": next_iteration,
@@ -1478,6 +1579,7 @@ class WorkflowNodes:
                 "plan_history": tuple(plan_history),
                 "is_simulated": response.is_simulated,
                 "provider": response.provider,
+                "budget_snapshot": next_budget_snapshot,
                 "last_assistant_message": safe_assistant_msg,
                 "errors": tuple(errors),
                 "last_error_category": "UNKNOWN_TOOL",
@@ -1521,6 +1623,7 @@ class WorkflowNodes:
                 retry_count=call_retry_count,
                 provider=response.provider,
                 model_name=response.model_name,
+                **trace_routing_kwargs,
             )
             return {
                 "iteration_count": next_iteration,
@@ -1529,6 +1632,7 @@ class WorkflowNodes:
                 "plan_history": tuple(plan_history),
                 "is_simulated": response.is_simulated,
                 "provider": response.provider,
+                "budget_snapshot": next_budget_snapshot,
                 "last_assistant_message": safe_assistant_msg,
                 "errors": tuple(errors),
                 "last_error_category": "DISALLOWED_OPERATION",
@@ -1573,6 +1677,7 @@ class WorkflowNodes:
                 retry_count=call_retry_count,
                 provider=response.provider,
                 model_name=response.model_name,
+                **trace_routing_kwargs,
             )
             return {
                 "iteration_count": next_iteration,
@@ -1581,6 +1686,7 @@ class WorkflowNodes:
                 "plan_history": tuple(plan_history),
                 "is_simulated": response.is_simulated,
                 "provider": response.provider,
+                "budget_snapshot": next_budget_snapshot,
                 "last_assistant_message": safe_assistant_msg,
                 "errors": tuple(errors),
                 "last_error_category": resolved_error.code,
@@ -1625,6 +1731,7 @@ class WorkflowNodes:
                     retry_count=call_retry_count,
                     provider=response.provider,
                     model_name=response.model_name,
+                    **trace_routing_kwargs,
                 )
                 return {
                     "iteration_count": next_iteration,
@@ -1639,6 +1746,7 @@ class WorkflowNodes:
                     ),
                     "is_simulated": response.is_simulated,
                     "provider": response.provider,
+                    "budget_snapshot": next_budget_snapshot,
                     "last_assistant_message": safe_assistant_msg,
                     "errors": tuple(errors),
                     "last_error_category": "DUPLICATE_PROPOSAL_BLOCKED",
@@ -1669,6 +1777,7 @@ class WorkflowNodes:
             retry_count=call_retry_count,
             provider=response.provider,
             model_name=response.model_name,
+            **trace_routing_kwargs,
         )
         return {
             "iteration_count": next_iteration,
@@ -1679,6 +1788,7 @@ class WorkflowNodes:
             "plan_history": tuple(plan_history),
             "is_simulated": response.is_simulated,
             "provider": response.provider,
+            "budget_snapshot": next_budget_snapshot,
             "last_assistant_message": safe_assistant_msg,
             "last_completed_operation": "planning_completed",
             "status": "running",

@@ -74,9 +74,10 @@ class AgentWorkflowState(TypedDict, total=False):
     last_completed_operation: str | None
     last_error_category: str | None
 
-    # Model provenance, sanitized errors, and terminal output
+    # Model provenance, budget mirror, sanitized errors, and terminal output
     is_simulated: bool | None
     provider: str | None
+    budget_snapshot: dict[str, Any] | None
     last_assistant_message: str | None
     errors: tuple[WorkflowError, ...]
     status: WorkflowStatus
