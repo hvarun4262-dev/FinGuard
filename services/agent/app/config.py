@@ -7,21 +7,56 @@ database passwords, or approval signing keys.
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
+import re
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
+from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings.sources import EnvSettingsSource, PydanticBaseSettingsSource
+
+from app.auth import CallerPrincipalConfig
 
 _ALLOWED_LOG_LEVELS: frozenset[str] = frozenset(
     {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
 )
 _ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _PLACEHOLDER_PREFIX: str = "CHANGE_ME_"
+_DEV_OR_TEST_ENVIRONMENTS: frozenset[str] = frozenset(
+    {"development", "dev", "test", "local"}
+)
+DEFAULT_GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+_ALLOWED_LLM_PROVIDERS: frozenset[str] = frozenset({"mock", "gemini"})
+_GEMINI_MODEL_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+class _AgentEnvSettingsSource(EnvSettingsSource):
+    """Defer ``caller_auth_principals`` decoding to the model field validator.
+
+    ``pydantic-settings`` runs ``json.loads()`` on complex env fields inside
+    ``EnvSettingsSource`` before ``mode="before"`` validators execute, which
+    crashes with ``SettingsError``/``JSONDecodeError`` on an empty string ``""``.
+    Returning the raw string lets ``_parse_caller_principals`` handle empty
+    values and malformed JSON consistently with explicit validation errors.
+    """
+
+    def decode_complex_value(
+        self,
+        field_name: str,
+        field: FieldInfo,
+        value: Any,
+    ) -> Any:
+        if field_name == "caller_auth_principals" and isinstance(value, str):
+            return value
+        return super().decode_complex_value(field_name, field, value)
 
 
 class AgentSettings(BaseSettings):
-    """Typed runtime settings for the Stage 5A Agent Service foundation."""
+    """Typed runtime settings for the Stage 5A-5E Agent Service."""
 
     model_config = SettingsConfigDict(
         env_prefix="AGENT_",
@@ -29,6 +64,22 @@ class AgentSettings(BaseSettings):
         extra="ignore",
         hide_input_in_errors=True,
     )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return (
+            init_settings,
+            _AgentEnvSettingsSource(settings_cls),
+            dotenv_settings,
+            file_secret_settings,
+        )
 
     service_name: str = "FinGuard Agent Service"
     service_version: str = "0.1.0"
@@ -49,6 +100,35 @@ class AgentSettings(BaseSettings):
     bank_connect_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
     bank_request_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
 
+    # Stage 5C bounded workflow execution defaults (no new env vars required).
+    max_request_length: int = Field(default=4000, ge=1, le=16000)
+    max_workflow_iterations: int = Field(default=5, ge=1, le=20)
+    max_tool_calls: int = Field(default=5, ge=1, le=20)
+
+    # Stage 5D Agent-owned SQLite checkpointing, pause/resume, tracing, and retention.
+    data_dir: str | None = None
+    checkpoint_db_path: str | None = None
+    trace_db_path: str | None = None
+    workflow_ttl_hours: int = Field(default=72, ge=1, le=720)
+    checkpoint_retention_hours: int = Field(default=168, ge=1, le=8760)
+    trace_retention_hours: int = Field(default=336, ge=1, le=8760)
+    max_trace_event_bytes: int = Field(default=2048, ge=256, le=16384)
+    resume_lease_seconds: int = Field(default=60, ge=5, le=600)
+    sqlite_busy_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
+    max_checkpoint_records: int = Field(default=10_000, ge=10, le=1_000_000)
+    max_trace_events: int = Field(default=50_000, ge=100, le=5_000_000)
+
+    # Opaque SHA-256 Bearer caller principals for workflow ownership isolation.
+    # Required in non-dev/test environments; optional only for local dev/test.
+    caller_auth_principals: tuple[CallerPrincipalConfig, ...] = ()
+
+    # Stage 5E optional LLM provider configuration (Mock remains default).
+    llm_provider: Literal["mock", "gemini"] = "mock"
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_timeout_seconds: float = Field(default=30.0, gt=0.0, le=120.0)
+    gemini_max_retries: int = Field(default=2, ge=0, le=5)
+
     @field_validator("service_name", "service_version", "environment")
     @classmethod
     def _reject_blank_metadata(cls, value: str) -> str:
@@ -67,11 +147,59 @@ class AgentSettings(BaseSettings):
             )
         return normalized
 
-    @field_validator("port", mode="before")
+    @field_validator(
+        "port",
+        "max_request_length",
+        "max_workflow_iterations",
+        "max_tool_calls",
+        "workflow_ttl_hours",
+        "checkpoint_retention_hours",
+        "trace_retention_hours",
+        "max_trace_event_bytes",
+        "resume_lease_seconds",
+        "max_checkpoint_records",
+        "max_trace_events",
+        "gemini_max_retries",
+        mode="before",
+    )
     @classmethod
-    def _reject_bool_port(cls, value: object) -> object:
+    def _reject_bool_int_settings(cls, value: object) -> object:
         if isinstance(value, bool):
-            raise ValueError("port must be an integer, not a boolean.")
+            raise ValueError("Integer setting must be an integer, not a boolean.")
+        return value
+
+    @field_validator("data_dir", "checkpoint_db_path", "trace_db_path", mode="before")
+    @classmethod
+    def _normalize_optional_path(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, Path):
+            return str(value)
+        if type(value) is not str:
+            raise ValueError("Storage path setting must be a string or null.")
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if "\x00" in stripped or any(not ch.isprintable() for ch in stripped):
+            raise ValueError("Storage path setting contains invalid characters.")
+        return stripped
+
+    @field_validator("caller_auth_principals", mode="before")
+    @classmethod
+    def _parse_caller_principals(cls, value: object) -> object:
+        if value is None:
+            return ()
+        if isinstance(value, str):
+            stripped = value.strip()
+            if not stripped:
+                return ()
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                raise ValueError("AGENT_CALLER_AUTH_PRINCIPALS must be valid JSON.") from None
+            if not isinstance(parsed, list):
+                raise ValueError("AGENT_CALLER_AUTH_PRINCIPALS must be a JSON array.")
+            return parsed
         return value
 
     @field_validator("bank_api_base_url")
@@ -123,9 +251,71 @@ class AgentSettings(BaseSettings):
             )
         return value
 
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _validate_llm_provider(cls, value: object) -> str:
+        if type(value) is not str:
+            raise ValueError("AGENT_LLM_PROVIDER must be 'mock' or 'gemini'.")
+        normalized = value.strip().lower()
+        if normalized not in _ALLOWED_LLM_PROVIDERS:
+            raise ValueError(
+                f"AGENT_LLM_PROVIDER must be one of {sorted(_ALLOWED_LLM_PROVIDERS)}."
+            )
+        return normalized
+
+    @field_validator("gemini_api_key", mode="before")
+    @classmethod
+    def _normalize_optional_gemini_key(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, SecretStr):
+            return None if value.get_secret_value() == "" else value
+        if type(value) is not str:
+            raise ValueError("AGENT_GEMINI_API_KEY must be a string or null.")
+        if value == "":
+            return None
+        return value
+
+    @field_validator("gemini_api_key", mode="after")
+    @classmethod
+    def _validate_gemini_api_key(cls, value: SecretStr | None) -> SecretStr | None:
+        """Validate AGENT_GEMINI_API_KEY without ever echoing its value in errors."""
+        if value is None:
+            return None
+        key = value.get_secret_value()
+        if not key:
+            return None
+        if any(ch.isspace() for ch in key):
+            raise ValueError("AGENT_GEMINI_API_KEY must not contain whitespace.")
+        if not key.isascii() or not key.isprintable():
+            raise ValueError(
+                "AGENT_GEMINI_API_KEY must contain only printable ASCII characters."
+            )
+        if key.startswith(_PLACEHOLDER_PREFIX):
+            raise ValueError(
+                "AGENT_GEMINI_API_KEY must be replaced with a real local credential."
+            )
+        return value
+
+    @field_validator("gemini_model", mode="before")
+    @classmethod
+    def _validate_gemini_model(cls, value: object) -> str:
+        if type(value) is not str:
+            raise ValueError("AGENT_GEMINI_MODEL must be a string.")
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("AGENT_GEMINI_MODEL must not be blank.")
+        if _GEMINI_MODEL_RE.fullmatch(stripped) is None:
+            raise ValueError(
+                "AGENT_GEMINI_MODEL contains disallowed characters or exceeds 128 characters."
+            )
+        return stripped
+
     @field_validator(
         "bank_connect_timeout_seconds",
         "bank_request_timeout_seconds",
+        "sqlite_busy_timeout_seconds",
+        "gemini_timeout_seconds",
         mode="before",
     )
     @classmethod
@@ -135,6 +325,49 @@ class AgentSettings(BaseSettings):
         if isinstance(value, (int, float)) and not math.isfinite(float(value)):
             raise ValueError("Timeout value must be finite.")
         return value
+
+    @model_validator(mode="after")
+    def _validate_cross_field_settings(self) -> "AgentSettings":
+        if (
+            self.environment.lower() not in _DEV_OR_TEST_ENVIRONMENTS
+            and not self.caller_auth_principals
+        ):
+            raise ValueError(
+                "AGENT_CALLER_AUTH_PRINCIPALS must be configured outside development/test environments."
+            )
+        if self.llm_provider == "gemini" and self.gemini_api_key is None:
+            raise ValueError(
+                "AGENT_GEMINI_API_KEY must be configured when AGENT_LLM_PROVIDER is 'gemini'."
+            )
+        return self
+
+    def resolve_checkpoint_db_path(self) -> str:
+        """Resolve the Agent-owned SQLite checkpoint path safely."""
+        if self.checkpoint_db_path is not None:
+            return self.checkpoint_db_path
+        if self.data_dir is not None:
+            return str(Path(self.data_dir) / "checkpoints.sqlite")
+        if self.environment.lower() == "test":
+            return ":memory:"
+        return str(Path(".finguard_agent_data") / "checkpoints.sqlite")
+
+    def resolve_trace_db_path(self) -> str:
+        """Resolve the Agent-owned SQLite trace path (separate from checkpoints)."""
+        if self.trace_db_path is not None:
+            return self.trace_db_path
+        if self.data_dir is not None:
+            return str(Path(self.data_dir) / "traces.sqlite")
+        if self.environment.lower() == "test":
+            return ":memory:"
+        return str(Path(".finguard_agent_data") / "traces.sqlite")
+
+    @property
+    def allow_unauthenticated_local_dev(self) -> bool:
+        """Allow unauthenticated caller fallback only in dev/test with no principals configured."""
+        return (
+            self.environment.lower() in _DEV_OR_TEST_ENVIRONMENTS
+            and not self.caller_auth_principals
+        )
 
 
 def get_settings() -> AgentSettings:
