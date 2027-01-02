@@ -1212,6 +1212,8 @@ class WorkflowStore:
                         "snapshot": updated_snap,
                     }
                 except PersistenceError:
+                    if self._meta_conn.in_transaction:
+                        self._meta_conn.execute("ROLLBACK")
                     raise
                 except Exception:
                     if self._meta_conn.in_transaction:
@@ -1347,6 +1349,8 @@ class WorkflowStore:
                     self._meta_conn.execute("COMMIT")
                     return updated_snap
                 except PersistenceError:
+                    if self._meta_conn.in_transaction:
+                        self._meta_conn.execute("ROLLBACK")
                     raise
                 except Exception:
                     if self._meta_conn.in_transaction:
