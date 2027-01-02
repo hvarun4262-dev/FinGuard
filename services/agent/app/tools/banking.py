@@ -34,8 +34,10 @@ from app.bank_client.generated import (
     AccountType,
     BeneficiaryStatus,
     BeneficiarySummaryRead,
+    ExactPositiveInt64,
     InvoiceRead,
     InvoiceStatus,
+    OptionalTrimmedStr,
     PaymentPropose,
     PaymentRead,
     PaymentStatus,
@@ -270,22 +272,38 @@ class GetPaymentArgs(ToolArgumentsModel):
     payment_id: CanonicalUUID
 
 
+def _validate_required_currency(value: object) -> str:
+    if type(value) is not str or value not in SUPPORTED_CURRENCIES:
+        raise ValueError(
+            f"Unsupported currency; supported: {SUPPORTED_CURRENCIES}."
+        )
+    return value
+
+
+StrictCurrency = Annotated[str, BeforeValidator(_validate_required_currency)]
+
+
+class ProposePaymentToolArgs(ToolArgumentsModel):
+    """Model-facing arguments for ``propose_payment`` (POST /api/v1/payments).
+
+    Excludes ``idempotency_key`` intentionally: idempotency keys are generated,
+    persisted, and injected strictly by the deterministic application layer, so
+    untrusted model output can never choose or override an idempotency key.
+    """
+
+    invoice_id: CanonicalUUID
+    beneficiary_id: CanonicalUUID
+    source_account_id: CanonicalUUID
+    amount_minor: ExactPositiveInt64
+    currency: StrictCurrency = "INR"
+    purpose: OptionalTrimmedStr = Field(default=None, max_length=255)
+
+
 def _validate_raw_propose_payment_args(raw_args: Mapping[str, Any]) -> None:
     """Enforce canonical UUID formatting, raw string lengths, and printable characters."""
     for field_name in ("invoice_id", "beneficiary_id", "source_account_id"):
         if field_name in raw_args:
             _validate_canonical_uuid(raw_args[field_name])
-
-    if "idempotency_key" in raw_args:
-        raw_key = raw_args["idempotency_key"]
-        if type(raw_key) is not str:
-            raise ValueError("idempotency_key must be a string.")
-        if len(raw_key) > 128:
-            raise ValueError("idempotency_key must be at most 128 characters.")
-        if any(not ch.isprintable() for ch in raw_key):
-            raise ValueError("idempotency_key must contain only printable characters.")
-        if not raw_key.strip():
-            raise ValueError("idempotency_key must not be empty or whitespace-only.")
 
     if "purpose" in raw_args and raw_args["purpose"] is not None:
         raw_purpose = raw_args["purpose"]
@@ -373,8 +391,21 @@ def build_banking_tools(bank_client: BankApiClient) -> tuple[ToolDefinition, ...
     def _get_payment(args: GetPaymentArgs) -> PaymentRead:
         return bank_client.get_payment(args.payment_id)
 
-    def _propose_payment(args: PaymentPropose) -> PaymentRead:
-        return bank_client.submit_payment_proposal(args)
+    def _propose_payment(
+        args: ProposePaymentToolArgs,
+        *,
+        idempotency_key: str,
+    ) -> PaymentRead:
+        proposal = PaymentPropose(
+            idempotency_key=idempotency_key,
+            invoice_id=args.invoice_id,
+            beneficiary_id=args.beneficiary_id,
+            source_account_id=args.source_account_id,
+            amount_minor=args.amount_minor,
+            currency=args.currency,
+            purpose=args.purpose,
+        )
+        return bank_client.submit_payment_proposal(proposal)
 
     return (
         ToolDefinition(
@@ -485,9 +516,10 @@ def build_banking_tools(bank_client: BankApiClient) -> tuple[ToolDefinition, ...
             name="propose_payment",
             description=(
                 "Submit a payment proposal to the Bank Service Security Gateway for "
-                "deterministic evaluation. Never approves or executes a payment."
+                "deterministic evaluation. Never approves or executes a payment. "
+                "Idempotency keys are generated and managed exclusively by the application."
             ),
-            args_schema=PaymentPropose,
+            args_schema=ProposePaymentToolArgs,
             handler=_propose_payment,
             raw_validator=_validate_raw_propose_payment_args,
             metadata=ToolMetadata(
@@ -498,6 +530,7 @@ def build_banking_tools(bank_client: BankApiClient) -> tuple[ToolDefinition, ...
                 path_template="/api/v1/payments",
                 produces_financial_proposal=True,
             ),
+            requires_application_idempotency_key=True,
         ),
     )
 

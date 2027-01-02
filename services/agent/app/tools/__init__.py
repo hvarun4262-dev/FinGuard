@@ -10,6 +10,7 @@ from app.tools.banking import (
     ListBeneficiariesArgs,
     ListInvoicesArgs,
     ListPaymentsArgs,
+    ProposePaymentToolArgs,
     build_banking_tool_registry,
     build_banking_tools,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "ListBeneficiariesArgs",
     "ListInvoicesArgs",
     "ListPaymentsArgs",
+    "ProposePaymentToolArgs",
     "RegistrySealedError",
     "TOOL_NAME_PATTERN",
     "ToolArgumentsModel",

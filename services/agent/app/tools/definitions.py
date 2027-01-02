@@ -30,7 +30,7 @@ _CATEGORY_PATTERN: re.Pattern[str] = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*
 _MAX_TOOL_NAME_LENGTH = 64
 _MAX_DESCRIPTION_LENGTH = 500
 
-ToolHandler = Callable[[Any], Any]
+ToolHandler = Callable[..., Any]
 RawArgsValidator = Callable[[Mapping[str, Any]], None]
 
 
@@ -191,6 +191,7 @@ class ToolDefinition:
     handler: ToolHandler
     metadata: ToolMetadata
     raw_validator: RawArgsValidator | None = None
+    requires_application_idempotency_key: bool = False
     _cached_schema_json: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -203,6 +204,14 @@ class ToolDefinition:
         if not isinstance(self.metadata, ToolMetadata):
             raise InvalidToolDefinitionError(
                 "metadata must be a ToolMetadata instance."
+            )
+        if type(self.requires_application_idempotency_key) is not bool:
+            raise InvalidToolDefinitionError(
+                "requires_application_idempotency_key must be a boolean."
+            )
+        if self.requires_application_idempotency_key and self.metadata.read_only:
+            raise InvalidToolDefinitionError(
+                "A read-only tool cannot require an application idempotency key."
             )
 
         object.__setattr__(self, "name", validated_name)

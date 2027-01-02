@@ -274,8 +274,15 @@ class ToolExecutor:
         self,
         tool_name: object,
         arguments: Mapping[str, Any] | None = None,
+        *,
+        application_idempotency_key: str | None = None,
     ) -> ToolExecutionResult:
-        """Resolve, validate, and execute an explicitly registered tool."""
+        """Resolve, validate, and execute an explicitly registered tool.
+
+        For tools with ``requires_application_idempotency_key=True``, callers
+        MUST supply ``application_idempotency_key`` out-of-band (never via untrusted
+        model ``arguments``).
+        """
         try:
             tool = self._registry.get(tool_name)
         except UnknownToolError:
@@ -361,8 +368,39 @@ class ToolExecutor:
                 details=issues,
             )
 
+        validated_idem_key: str | None = None
+        if tool.requires_application_idempotency_key:
+            if application_idempotency_key is None:
+                return self._build_validation_error(
+                    tool_name=tool.name,
+                    error_code="MISSING_IDEMPOTENCY_KEY",
+                    message="Application-owned idempotency key is required for proposal submission.",
+                )
+            if (
+                type(application_idempotency_key) is not str
+                or len(application_idempotency_key) > 128
+                or any(not ch.isprintable() for ch in application_idempotency_key)
+                or not application_idempotency_key.strip()
+            ):
+                return self._build_validation_error(
+                    tool_name=tool.name,
+                    error_code="INVALID_IDEMPOTENCY_KEY",
+                    message="Application-owned idempotency key is invalid.",
+                )
+            validated_idem_key = application_idempotency_key.strip()
+        elif application_idempotency_key is not None:
+            return self._build_validation_error(
+                tool_name=tool.name,
+                error_code="INVALID_TOOL_ARGUMENTS",
+                message="Idempotency key is not accepted for this tool.",
+            )
+
         try:
-            raw_result = tool.handler(validated_args)
+            raw_result = (
+                tool.handler(validated_args, idempotency_key=validated_idem_key)
+                if tool.requires_application_idempotency_key
+                else tool.handler(validated_args)
+            )
             normalized_data = _normalize_result_data(raw_result)
         except BankClientError as exc:
             safe_message = (
