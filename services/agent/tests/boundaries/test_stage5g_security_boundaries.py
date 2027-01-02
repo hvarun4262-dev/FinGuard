@@ -169,6 +169,12 @@ def test_tool_registry_matches_restricted_openapi_contract_exactly(
     write_tools = [tool.name for tool in registry.list_tools() if not tool.metadata.read_only]
     assert write_tools == ["propose_payment"]
 
+    # Exported LLM tool schema must never expose idempotency_key to the model.
+    exported = {entry["name"]: entry for entry in registry.export_schemas()}
+    propose_props = exported["propose_payment"]["parameters"].get("properties", {})
+    assert "idempotency_key" not in propose_props
+    assert "idempotency_key" not in exported["propose_payment"]["parameters"].get("required", [])
+
     # Agent FastAPI service must expose zero approval, execution, ledger, or raw tool routes.
     app = create_app(
         settings=agent_settings,
@@ -268,7 +274,6 @@ def _deep_nested_dict(depth: int) -> dict[str, Any]:
         (
             "propose_payment",
             {
-                "idempotency_key": "idem-bad-type-1",
                 "invoice_id": "33333333-3333-4333-8333-333333333333",
                 "beneficiary_id": "22222222-2222-4222-8222-222222222222",
                 "source_account_id": "11111111-1111-4111-8111-111111111111",
@@ -280,11 +285,22 @@ def _deep_nested_dict(depth: int) -> dict[str, Any]:
         (
             "propose_payment",
             {
-                "idempotency_key": "idem-bad-bool-1",
                 "invoice_id": "33333333-3333-4333-8333-333333333333",
                 "beneficiary_id": "22222222-2222-4222-8222-222222222222",
                 "source_account_id": "11111111-1111-4111-8111-111111111111",
                 "amount_minor": True,
+                "currency": "INR",
+            },
+            "INVALID_TOOL_ARGUMENTS",
+        ),
+        (
+            "propose_payment",
+            {
+                "idempotency_key": "llm-injected-key-forbidden",
+                "invoice_id": "33333333-3333-4333-8333-333333333333",
+                "beneficiary_id": "22222222-2222-4222-8222-222222222222",
+                "source_account_id": "11111111-1111-4111-8111-111111111111",
+                "amount_minor": 1250,
                 "currency": "INR",
             },
             "INVALID_TOOL_ARGUMENTS",
@@ -475,7 +491,6 @@ def test_prompt_injection_in_beneficiary_account_and_payment_records_stays_inert
             scenario_id="injected_propose",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": f"idem-inj-{injection_target}",
                 "invoice_id": str(sample_invoice_id),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),

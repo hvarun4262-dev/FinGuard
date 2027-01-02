@@ -412,10 +412,25 @@ def test_stage_5f_defaults_keep_mock_primary_and_fallback_disabled(
     assert settings.llm_cache_ttl_seconds == 300.0
     assert settings.llm_cache_max_entries == 256
     assert settings.llm_cache_schema_version == "5f-v1"
-    assert settings.llm_max_tokens_per_request == 4096
-    assert settings.llm_max_tokens_per_workflow == 16_384
+    assert settings.llm_max_tokens_per_request == 8192
+    assert settings.llm_max_tokens_per_workflow == 32_768
     assert settings.llm_max_calls_per_workflow == 5
     assert settings.llm_token_estimate_multiplier == 1.25
+
+
+def test_stage_5f_budget_limits_support_explicit_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_MAX_TOKENS_PER_REQUEST", "4096")
+    monkeypatch.setenv("AGENT_LLM_MAX_TOKENS_PER_WORKFLOW", "16384")
+
+    settings = get_settings()
+
+    assert settings.llm_max_tokens_per_request == 4096
+    assert settings.llm_max_tokens_per_workflow == 16_384
 
 
 def test_stage_5f_rejects_fallback_and_inconsistent_budgets(

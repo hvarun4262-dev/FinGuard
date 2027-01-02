@@ -27,6 +27,13 @@ def _req(text: str = "Hello world") -> ToolSelectionRequest:
     )
 
 
+def test_token_budget_manager_defaults_match_hardened_limits() -> None:
+    mgr = TokenBudgetManager()
+    assert mgr.max_tokens_per_request == 8192
+    assert mgr.max_tokens_per_workflow == 32_768
+    assert mgr.max_calls_per_workflow == 5
+
+
 def test_request_and_workflow_budget_and_call_count_limits() -> None:
     est = estimate_input_tokens(_req("Hello world"), multiplier=1.25)
     assert est >= 1

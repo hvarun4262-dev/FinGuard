@@ -38,8 +38,6 @@ def _scenarios(
     account_id: uuid.UUID,
     beneficiary_id: uuid.UUID,
     invoice_id: uuid.UUID,
-    *,
-    idempotency_key: str = "idem-pr-001",
 ) -> tuple[MockScenario, ...]:
     return (
         MockScenario(scenario_id="get_invoice", tool_name="get_invoice", arguments={"invoice_id": str(invoice_id)}),
@@ -49,7 +47,6 @@ def _scenarios(
             scenario_id="propose",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": idempotency_key,
                 "invoice_id": str(invoice_id),
                 "beneficiary_id": str(beneficiary_id),
                 "source_account_id": str(account_id),
@@ -195,9 +192,10 @@ def test_scenario_c_timeout_and_scenario_d_crash_reconcile_without_duplicate_pos
 ) -> None:
     post_count = 0
     bank_created = False
+    captured_idem_key: str | None = None
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal post_count, bank_created
+        nonlocal post_count, bank_created, captured_idem_key
         path = request.url.path
         if request.method == "GET" and path == f"/api/v1/invoices/{sample_invoice_id}":
             return httpx.Response(200, json=make_invoice_payload(sample_invoice_id, sample_beneficiary_id))
@@ -207,6 +205,8 @@ def test_scenario_c_timeout_and_scenario_d_crash_reconcile_without_duplicate_pos
             return httpx.Response(200, json=make_account_payload(sample_account_id))
         if request.method == "POST" and path == "/api/v1/payments":
             post_count += 1
+            body = json.loads(request.content.decode("utf-8"))
+            captured_idem_key = body["idempotency_key"]
             bank_created = True
             raise httpx.ReadTimeout("timeout after bank committed proposal")
         if request.method == "GET" and path == "/api/v1/payments":
@@ -217,7 +217,7 @@ def test_scenario_c_timeout_and_scenario_d_crash_reconcile_without_duplicate_pos
                         invoice_id=sample_invoice_id,
                         beneficiary_id=sample_beneficiary_id,
                         source_account_id=sample_account_id,
-                        idempotency_key="idem-ambig-001",
+                        idempotency_key=captured_idem_key or "unused",
                         status="pending_review",
                     )
                 ]
@@ -230,7 +230,7 @@ def test_scenario_c_timeout_and_scenario_d_crash_reconcile_without_duplicate_pos
     store = WorkflowStore(tmp_path / "ambig.sqlite")
     traces = TraceStore(tmp_path / "ambig_traces.sqlite")
     llm = MockToolSelectionModel(
-        _scenarios(sample_account_id, sample_beneficiary_id, sample_invoice_id, idempotency_key="idem-ambig-001")
+        _scenarios(sample_account_id, sample_beneficiary_id, sample_invoice_id)
     )
     with BankApiClient(agent_settings, transport=httpx.MockTransport(handler)) as client:
         wf = _build_durable_wf(client, llm, store, traces)

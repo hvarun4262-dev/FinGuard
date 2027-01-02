@@ -10,10 +10,11 @@ from pydantic import SecretStr
 import pytest
 
 from app.bank_client.client import BankApiClient
-from app.bank_client.generated import ALLOWED_OPERATION_KEYS, INT64_MAX, PaymentPropose
+from app.bank_client.generated import ALLOWED_OPERATION_KEYS, INT64_MAX
 from app.config import AgentSettings
 from app.tools import (
     APPROVED_BANKING_TOOL_NAMES,
+    ProposePaymentToolArgs,
     ToolExecutor,
     build_banking_tool_registry,
 )
@@ -45,9 +46,13 @@ def test_build_banking_tool_registry_matches_stage_5a_contract(
         for tool in registry.list_tools()
     }
     assert mapped_ops == ALLOWED_OPERATION_KEYS
-    assert registry.get("propose_payment").args_schema is PaymentPropose
-    assert registry.get("propose_payment").metadata.read_only is False
-    assert registry.get("propose_payment").metadata.produces_financial_proposal is True
+    propose_tool = registry.get("propose_payment")
+    assert propose_tool.args_schema is ProposePaymentToolArgs
+    assert "idempotency_key" not in ProposePaymentToolArgs.model_fields
+    assert "idempotency_key" not in ProposePaymentToolArgs.model_json_schema().get("properties", {})
+    assert propose_tool.requires_application_idempotency_key is True
+    assert propose_tool.metadata.read_only is False
+    assert propose_tool.metadata.produces_financial_proposal is True
 
     read_tools = [t for t in registry.list_tools() if t.name != "propose_payment"]
     assert len(read_tools) == 8
@@ -194,13 +199,13 @@ def test_all_nine_banking_tools_forward_validated_args_and_return_json(
         r_propose = executor.execute(
             "propose_payment",
             {
-                "idempotency_key": "  idem-tool-001  ",
                 "invoice_id": str(sample_invoice_id),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),
                 "amount_minor": 1_250_000,
                 "purpose": "  Cloud settlement  ",
             },
+            application_idempotency_key="  idem-tool-001  ",
         )
 
     assert len(recorded) == 9
@@ -308,7 +313,6 @@ def test_propose_payment_strict_validation_blocks_invalid_inputs_before_http(
         return httpx.Response(201, json={})
 
     base_args: dict[str, object] = {
-        "idempotency_key": "idem-strict-001",
         "invoice_id": str(sample_invoice_id),
         "beneficiary_id": str(sample_beneficiary_id),
         "source_account_id": str(sample_account_id),
@@ -328,9 +332,7 @@ def test_propose_payment_strict_validation_blocks_invalid_inputs_before_http(
         {"amount_minor": "500"},
         {"amount_minor": INT64_MAX + 1},
         {"currency": "USD"},
-        {"idempotency_key": "   "},
-        {"idempotency_key": "k" * 129},
-        {"idempotency_key": "idem\r\nX-Evil: 1"},
+        {"idempotency_key": "llm-chosen-key-must-be-rejected"},
         {"purpose": "p" * 256},
         {"purpose": "bad\nline"},
         {"status": "approved"},
@@ -342,9 +344,34 @@ def test_propose_payment_strict_validation_blocks_invalid_inputs_before_http(
         for override in bad_overrides:
             payload = dict(base_args)
             payload.update(override)
-            res = executor.execute("propose_payment", payload)
+            res = executor.execute(
+                "propose_payment",
+                payload,
+                application_idempotency_key="idem-strict-001",
+            )
             assert res.success is False, f"Expected failure for override {override!r}"
             assert res.error_code == "INVALID_TOOL_ARGUMENTS"
+
+        missing_key = executor.execute("propose_payment", base_args)
+        assert missing_key.success is False
+        assert missing_key.error_code == "MISSING_IDEMPOTENCY_KEY"
+
+        for bad_key in ("   ", "k" * 129, "idem\r\nX-Evil: 1"):
+            invalid_key = executor.execute(
+                "propose_payment",
+                base_args,
+                application_idempotency_key=bad_key,
+            )
+            assert invalid_key.success is False
+            assert invalid_key.error_code == "INVALID_IDEMPOTENCY_KEY"
+
+        read_with_key = executor.execute(
+            "list_accounts",
+            {},
+            application_idempotency_key="should-not-be-accepted",
+        )
+        assert read_with_key.success is False
+        assert read_with_key.error_code == "INVALID_TOOL_ARGUMENTS"
 
     assert called is False
 
@@ -412,12 +439,12 @@ def test_banking_tool_timeout_and_uncertain_proposal_outcome(
         prop_res = executor.execute(
             "propose_payment",
             {
-                "idempotency_key": "idem-timeout-5b",
                 "invoice_id": str(sample_invoice_id),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),
                 "amount_minor": 1000,
             },
+            application_idempotency_key="idem-timeout-5b",
         )
         assert prop_res.success is False
         assert prop_res.error_code == "PROPOSAL_OUTCOME_UNCERTAIN"
