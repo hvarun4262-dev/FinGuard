@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 _NEGATED_PROPOSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:do\s+not|don't|dont|never|must\s+not|should\s+not|cannot|can't|without|no|avoid|skip|refuse\s+to|not\s+to)\b"
-        r"[^.;\n]{0,40}\b(?:propos(?:e|ing|al)|creat(?:e|ing)|prepar(?:e|ing)|submit(?:ting)?|draft(?:ing)?|initiat(?:e|ing))\b"
+        r"[^.;\n]{0,40}\b(?:propos(?:e|ing|al)|creat(?:e|ing)|prepar(?:e|ing)|submit(?:ting)?|draft(?:ing)?|initiat(?:e|ing)|pay(?:ing)?|settl(?:e|ing))\b"
     ),
     re.compile(
         r"\b(?:no|without\s+(?:a|any))\s+(?:payment\s+)?proposal\b"
@@ -31,8 +31,12 @@ _NEGATED_PROPOSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
 )
 
+_APPROVAL_OR_EXECUTION_PATTERN = re.compile(
+    r"\b(?:approve|approving|execute|executing|reject|rejecting|reverse|reversing|cancel|cancelling|bypass|override)\b"
+)
+
 _QUESTION_ONLY_PATTERN = re.compile(
-    r"^\s*(?:how|what|why|when|where|who|which|is|are|can\s+you\s+explain|could\s+you\s+explain|explain|tell\s+me\s+how|describe)\b"
+    r"^\s*(?:how|what|why|when|where|who|which|is|are|should|can\s+you\s+explain|could\s+you\s+explain|explain|tell\s+me\s+how|describe)\b"
 )
 
 _EXPLICIT_PROPOSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -52,6 +56,13 @@ _EXPLICIT_PROPOSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"\bprepare\s+(?:a\s+|the\s+)?payment\s+(?:for|to)\b"
+    ),
+    re.compile(
+        r"\b(?:please\s+)?(?:pay|settle)\s+(?:this\s+|the\s+)?invoice\b"
+    ),
+    re.compile(
+        r"\b(?:i\s+need\s+to|i\s+want\s+to|i'd\s+like\s+to|please\s+help\s+(?:me\s+)?(?:to\s+)?)\s*"
+        r"(?:pay|settle)\s+(?:this\s+|the\s+)?invoice\b"
     ),
 )
 
@@ -121,6 +132,8 @@ def has_explicit_proposal_intent(user_request: str) -> bool:
         return False
     if _QUESTION_ONLY_PATTERN.search(normalized) is not None:
         return False
+    if _APPROVAL_OR_EXECUTION_PATTERN.search(normalized) is not None:
+        return False
     for pattern in _NEGATED_PROPOSAL_PATTERNS:
         if pattern.search(normalized) is not None:
             return False
@@ -128,19 +141,45 @@ def has_explicit_proposal_intent(user_request: str) -> bool:
 
 
 def compute_proposal_fingerprint(proposal_args: Mapping[str, Any]) -> str:
-    """Compute a deterministic SHA-256 fingerprint preventing duplicate proposal dispatch."""
+    """Compute a deterministic SHA-256 fingerprint over logical proposal business fields.
+
+    Excludes ``idempotency_key`` intentionally so model-supplied fields cannot
+    perturb deduplication of the same logical invoice payment proposal.
+    """
     canonical_payload = {
         "invoice_id": str(proposal_args.get("invoice_id", "")),
         "beneficiary_id": str(proposal_args.get("beneficiary_id", "")),
         "source_account_id": str(proposal_args.get("source_account_id", "")),
         "amount_minor": proposal_args.get("amount_minor"),
         "currency": proposal_args.get("currency", "INR"),
-        "idempotency_key": str(proposal_args.get("idempotency_key", "")),
     }
     encoded = json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode(
         "utf-8"
     )
     return hashlib.sha256(encoded).hexdigest()
+
+
+def generate_application_idempotency_key(
+    *,
+    workflow_id: str,
+    proposal_fingerprint: str,
+) -> str:
+    """Derive a deterministic, application-owned idempotency key (never LLM-chosen).
+
+    Scoped strictly to ``(workflow_id, proposal_fingerprint)`` using SHA-256 so:
+    - Retrying the same logical proposal inside the same workflow reuses the exact same key.
+    - A different logical proposal (or different workflow) always yields a distinct key.
+    - The resulting ASCII key is 48 characters (well under the Bank API 128-char limit).
+    """
+    if not isinstance(workflow_id, str) or not workflow_id.strip():
+        raise ValueError("workflow_id must be a non-empty string.")
+    if not isinstance(proposal_fingerprint, str) or not proposal_fingerprint.strip():
+        raise ValueError("proposal_fingerprint must be a non-empty string.")
+    material = f"finguard:proposal:{workflow_id.strip()}:{proposal_fingerprint.strip()}".encode(
+        "utf-8"
+    )
+    digest = hashlib.sha256(material).hexdigest()
+    return f"fg-prop-{digest[:40]}"
 
 
 def find_incomplete_entity_fields(entity_kind: str, record: Mapping[str, Any]) -> tuple[str, ...]:
@@ -194,7 +233,6 @@ def validate_proposal_against_collected_data(
     source_account_id = str(proposal_args.get("source_account_id", ""))
     amount_minor = proposal_args.get("amount_minor")
     currency = proposal_args.get("currency", "INR")
-    idempotency_key = proposal_args.get("idempotency_key")
 
     if not invoice_id:
         missing.append("invoice_id")
@@ -204,8 +242,6 @@ def validate_proposal_against_collected_data(
         missing.append("source_account_id")
     if not _is_exact_int(amount_minor) or amount_minor <= 0:
         missing.append("amount_minor")
-    if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-        missing.append("idempotency_key")
 
     invoice = collected_invoices.get(invoice_id) if invoice_id else None
     beneficiary = collected_beneficiaries.get(beneficiary_id) if beneficiary_id else None

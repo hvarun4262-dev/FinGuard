@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from app.workflow.intent import (
     ProposalEvidenceCheck,
     compute_proposal_fingerprint,
+    generate_application_idempotency_key,
     has_explicit_proposal_intent,
     validate_proposal_against_collected_data,
 )
@@ -57,6 +58,7 @@ __all__ = [
     "WorkflowStatusSummary",
     "build_agent_workflow_graph",
     "compute_proposal_fingerprint",
+    "generate_application_idempotency_key",
     "has_explicit_proposal_intent",
     "validate_proposal_against_collected_data",
 ]

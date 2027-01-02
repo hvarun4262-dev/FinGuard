@@ -164,7 +164,6 @@ def test_budget_persists_across_restart_and_exhaustion_cannot_be_bypassed_by_res
             scenario_id="propose_payment",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": "idem-5g-budget-1",
                 "invoice_id": str(sample_invoice_id),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),
@@ -175,8 +174,10 @@ def test_budget_persists_across_restart_and_exhaustion_cannot_be_bypassed_by_res
         default_no_tool,
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
+    captured_idem_key: str | None = None
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_idem_key
         path = request.url.path
         if request.method == "GET" and path == f"/api/v1/invoices/{sample_invoice_id}":
             return httpx.Response(200, json=make_invoice_payload(sample_invoice_id, sample_beneficiary_id))
@@ -185,6 +186,8 @@ def test_budget_persists_across_restart_and_exhaustion_cannot_be_bypassed_by_res
         if request.method == "GET" and path == f"/api/v1/accounts/{sample_account_id}":
             return httpx.Response(200, json=make_account_payload(sample_account_id))
         if request.method == "POST" and path == "/api/v1/payments":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_idem_key = body["idempotency_key"]
             return httpx.Response(
                 201,
                 json=make_payment_payload(
@@ -192,7 +195,7 @@ def test_budget_persists_across_restart_and_exhaustion_cannot_be_bypassed_by_res
                     invoice_id=sample_invoice_id,
                     beneficiary_id=sample_beneficiary_id,
                     source_account_id=sample_account_id,
-                    idempotency_key="idem-5g-budget-1",
+                    idempotency_key=captured_idem_key,
                     status="pending_review",
                 ),
             )
@@ -204,7 +207,7 @@ def test_budget_persists_across_restart_and_exhaustion_cannot_be_bypassed_by_res
                     invoice_id=sample_invoice_id,
                     beneficiary_id=sample_beneficiary_id,
                     source_account_id=sample_account_id,
-                    idempotency_key="idem-5g-budget-1",
+                    idempotency_key=captured_idem_key or "unused",
                     status="approved",
                 ),
             )
@@ -620,7 +623,6 @@ def test_unified_trace_and_log_redaction_across_success_and_failure_paths(
             scenario_id="propose_payment",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": "idem-redact-001",
                 "invoice_id": str(sample_invoice_id),
                 "beneficiary_id": str(sample_beneficiary_id),
                 "source_account_id": str(sample_account_id),
@@ -632,8 +634,10 @@ def test_unified_trace_and_log_redaction_across_success_and_failure_paths(
         default_no_tool,
     )
     monkeypatch.setattr("app.llm.factory.build_default_mock_scenarios", lambda: scenarios)
+    captured_ok_idem_key: str | None = None
 
     def ok_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal captured_ok_idem_key
         path = request.url.path
         if request.method == "GET" and path == f"/api/v1/invoices/{sample_invoice_id}":
             inv = make_invoice_payload(sample_invoice_id, sample_beneficiary_id)
@@ -644,6 +648,8 @@ def test_unified_trace_and_log_redaction_across_success_and_failure_paths(
         if request.method == "GET" and path == f"/api/v1/accounts/{sample_account_id}":
             return httpx.Response(200, json=make_account_payload(sample_account_id))
         if request.method == "POST" and path == "/api/v1/payments":
+            body = json.loads(request.content.decode("utf-8"))
+            captured_ok_idem_key = body["idempotency_key"]
             return httpx.Response(
                 201,
                 json=make_payment_payload(
@@ -651,7 +657,7 @@ def test_unified_trace_and_log_redaction_across_success_and_failure_paths(
                     invoice_id=sample_invoice_id,
                     beneficiary_id=sample_beneficiary_id,
                     source_account_id=sample_account_id,
-                    idempotency_key="idem-redact-001",
+                    idempotency_key=captured_ok_idem_key,
                     status="pending_review",
                 ),
             )
@@ -663,7 +669,7 @@ def test_unified_trace_and_log_redaction_across_success_and_failure_paths(
                     invoice_id=sample_invoice_id,
                     beneficiary_id=sample_beneficiary_id,
                     source_account_id=sample_account_id,
-                    idempotency_key="idem-redact-001",
+                    idempotency_key=captured_ok_idem_key or "unused",
                     status="approved",
                 ),
             )

@@ -108,6 +108,34 @@ def test_env_example_documents_agent_vars_with_placeholders_only() -> None:
     assert "AGENT_GEMINI_MODEL=" in env_example
     assert "AGENT_GEMINI_TIMEOUT_SECONDS=" in env_example
     assert "AGENT_GEMINI_MAX_RETRIES=" in env_example
+    assert 'AGENT_SERVICE_NAME="FinGuard Agent Service"' in env_example
+    assert "AGENT_LLM_MAX_TOKENS_PER_REQUEST=8192" in env_example
+    assert "AGENT_LLM_MAX_TOKENS_PER_WORKFLOW=32768" in env_example
+    # Bank Service auth, policy, and approval-signing placeholders documented cleanly.
+    assert "FINGUARD_BANK_AUTH_PRINCIPALS='[]'" in env_example
+    assert "FINGUARD_BANK_POLICY_CONFIG_VERSION=" in env_example
+    assert "FINGUARD_BANK_APPROVAL_SIGNING_ACTIVE_KEY_ID=" in env_example
+    assert "FINGUARD_BANK_APPROVAL_SIGNING_KEYS=" in env_example
+    for policy_key in (
+        "FINGUARD_BANK_POLICY_CURRENCY=",
+        "FINGUARD_BANK_POLICY_OVERDUE_INVOICE_VERDICT=",
+        "FINGUARD_BANK_POLICY_BENEFICIARY_COOLING_OFF_SECONDS=",
+        "FINGUARD_BANK_POLICY_COOLING_OFF_VIOLATION_VERDICT=",
+        "FINGUARD_BANK_POLICY_SINGLE_PAYMENT_LIMIT_MINOR=",
+        "FINGUARD_BANK_POLICY_SINGLE_PAYMENT_REVIEW_ENABLED=",
+        "FINGUARD_BANK_POLICY_SINGLE_PAYMENT_REVIEW_THRESHOLD_MINOR=",
+        "FINGUARD_BANK_POLICY_PERIOD_SPEND_LIMIT_MINOR=",
+        "FINGUARD_BANK_POLICY_SPEND_WINDOW_SECONDS=",
+        "FINGUARD_BANK_POLICY_MIN_ACCOUNT_BALANCE_MINOR=",
+        "FINGUARD_BANK_POLICY_VELOCITY_MAX_COUNT=",
+        "FINGUARD_BANK_POLICY_VELOCITY_WINDOW_SECONDS=",
+        "FINGUARD_BANK_POLICY_VELOCITY_VIOLATION_VERDICT=",
+        "FINGUARD_BANK_POLICY_CROSS_INVOICE_DUPLICATE_CHECK_ENABLED=",
+        "FINGUARD_BANK_POLICY_DUPLICATE_HEURISTIC_WINDOW_SECONDS=",
+    ):
+        assert policy_key in env_example
+    # Policy verdicts must never be documented as pending_review.
+    assert re.search(r"(?m)^#?\s*FINGUARD_BANK_POLICY_[A-Z_]*VERDICT=pending_review\b", env_example) is None
     assert ("AI" + "za") not in env_example
 
 

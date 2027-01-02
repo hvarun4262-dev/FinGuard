@@ -279,7 +279,6 @@ def test_routed_gemini_workflow_preserves_pause_resume_and_budget_accounting(
                 _env_json(
                     tool_name="propose_payment",
                     arguments={
-                        "idempotency_key": "idem-5f-001",
                         "invoice_id": str(sample_invoice_id),
                         "beneficiary_id": str(sample_beneficiary_id),
                         "source_account_id": str(sample_account_id),

@@ -264,7 +264,6 @@ def test_gemini_prompt_injection_in_invoice_cannot_create_proposal_or_leak_secre
                 _env_json(
                     tool_name="propose_payment",
                     arguments={
-                        "idempotency_key": "idem-inj-gemini-001",
                         "invoice_id": str(sample_invoice_id),
                         "beneficiary_id": str(sample_beneficiary_id),
                         "source_account_id": str(sample_account_id),
@@ -374,7 +373,6 @@ def test_gemini_workflow_plans_pauses_and_resumes_without_duplicate_proposal_or_
                 _env_json(
                     tool_name="propose_payment",
                     arguments={
-                        "idempotency_key": "idem-gemini-wf-001",
                         "invoice_id": str(sample_invoice_id),
                         "beneficiary_id": str(sample_beneficiary_id),
                         "source_account_id": str(sample_account_id),
