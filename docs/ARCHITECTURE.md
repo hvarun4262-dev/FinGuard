@@ -1,6 +1,6 @@
 # FinGuard Architecture
 
-> **Project Status:** Stage 1 & Stage 2 Completed; Stage 3 (`3A`–`3F` Deterministic Security Gateway & Final Acceptance Controls) Implemented Pending Project-Owner Acceptance Sign-Off; Stages 4–8 Planned.  
+> **Project Status:** Stages 1–5 Completed. Stage 5 includes the Agent Service foundation, restricted Bank API integration, deterministic mock and optional Gemini model providers, LangGraph workflow, durable pause/resume and tracing, model routing/cache/budget controls, and Stage 5G security and end-to-end verification. Stages 6–8 remain planned.  
 > Stage 1–3 implementation resides in the Bank Service (`services/bank/`), backed by PostgreSQL migrations through `0011_payment_reservations`, least-privilege roles (`finguard_db_owner`, `finguard_migrator`, `finguard_bank_runtime`), fail-closed startup privilege verification, and deterministic Security Gateway enforcement. [LEDGER_DESIGN.md](LEDGER_DESIGN.md), [PAYMENT_STATE_MACHINE.md](PAYMENT_STATE_MACHINE.md), [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md), [THREAT_MODEL.md](THREAT_MODEL.md), [POLICY_RULES.md](POLICY_RULES.md), [SECURITY_GATEWAY.md](SECURITY_GATEWAY.md), and [ADRs 0001–0009](adr/) govern Stage 1–3 architecture.
 
 ## 1. Overview & Simulation Boundaries
@@ -22,8 +22,8 @@ AI models and retrieval systems (RAG) are inherently probabilistic and vulnerabl
 
 FinGuard is structured around a **two-service architecture** (see [ADR 0001](adr/0001-two-service-trust-boundary.md)):
 
-1. **Bank Service** *(Stages 1–2 Completed; Stage 3 Deterministic Security Gateway Implemented; Stage 4 Approvals & Execution Planned)*
-2. **Agent Service** *(Planned for a later stage)*
+1. **Bank Service** *(Stages 1–4 Completed: foundation, simulated banking domain, deterministic security gateway, approvals and simulated execution)*
+2. **Agent Service** *(Stage 5 Completed: restricted proposer, LangGraph orchestration, durable workflow controls, and security verification)*
 
 ### 3.1 Bank Service (Trusted Core)
 The Bank Service is the system of record and the security enforcement boundary for all simulated financial state.
@@ -36,8 +36,8 @@ The Bank Service is the system of record and the security enforcement boundary f
 - **Simulated Execution & Ledger:** Records permitted transactions in an append-only ledger and maintains an auditable history with duplicate/replay protection.
 - **API Surface:** Exposes controlled endpoints for reading permitted state, submitting payment proposals, recording approvals, and inspecting the ledger.
 
-### 3.2 Agent Service (Untrusted Proposer — Later Stage)
-The Agent Service orchestrates AI-assisted workflows (planned with LangGraph and optional Gemini Developer API / deterministic mock LLM).
+### 3.2 Agent Service (Untrusted Proposer — Stage 5 Implemented)
+The Agent Service orchestrates AI-assisted workflows with LangGraph, a deterministic mock model for offline operation, and an optional Gemini Developer API provider. It remains an untrusted proposer and has no direct database or financial authorization authority.
 
 **Planned Responsibilities:**
 - **Request & Document Interpretation:** Reads synthetic invoices and operational requests (treated as **untrusted data**).
@@ -92,7 +92,7 @@ Neither an LLM nor a RAG system is permitted to make or override any of these ch
 
 ## 6. Planned Flow of a Simulated Financial Operation
 
-The following sequence describes the **planned** end-to-end flow once the Bank Service stages and Agent Service are implemented (payment proposals enter via Stage 2 Bank Service APIs, deterministic gateway checks run in Stage 3, and approvals/execution run in Stage 4—before the Agent Service is added in Stage 5):
+The following sequence describes the implemented simulated end-to-end flow across the Bank Service (Stages 1–4) and Agent Service (Stage 5):
 
 1. **Invoice Ingestion (Untrusted Data):** A synthetic invoice exists in the system. Its text is treated as untrusted input.
 2. **Proposal Generation (Stage 5 — Agent Service; or Stage 2 API Proposal):** The Agent Service (or authorized human operator) reads the invoice and submits a `proposed` payment (payee, amount, currency, invoice reference) via the Bank Service API.
@@ -145,16 +145,17 @@ FinGuard separates business payment workflows from financial execution and accou
 - **Stage 3F:** Bank API integration (`services/bank/app/services/gateway_context_service.py`, `payment_service.py`, `api/payments.py`, `api/dependencies.py`) enforcing `SecurityGateway.evaluate(...)` under canonical ADR 0008 PostgreSQL row locks, configuration-backed account allowlists, server-loaded `PolicyConfiguration`, atomic payment/reservation/audit persistence, concurrent idempotency recovery, active reservation release on cancellation, and isolated development seeding.
 - **Stage 3 Acceptance Controls:** Canonical SHA-256 `PolicyConfiguration` hashing (`compute_policy_configuration_hash`) propagated through `PolicyEvaluationResult`, `SecurityDecision`, and persisted Gateway `AuditEvent.details`; read-only `GET /api/v1/audit-events/verify` (`audit:read`) backed by `AuditService.verify_chain()`; and full FastAPI application route-permission matrix introspection (`tests/api/test_route_permission_matrix.py`).
 
-### Stages 4–8 — Approvals, Agent & Evaluation (Planned)
-- **Stage 4 — Approvals & Execution:** Cryptographically payload-bound human approvals, separation of duties, atomic execution, full reversals, and idempotent recovery.
-- **Stage 5 — Agent Service:** LangGraph orchestration, optional Gemini Developer API integration, and deterministic mock LLM for CI.
+### Stages 4–5 — Bank Approvals and Agent Service (Completed)
+- **Stage 4 — Approvals & Execution (Completed):** Cryptographically payload-bound human approvals, separation of duties, atomic simulated execution, full reversals, and idempotent recovery.
+- **Stage 5 — Agent Service (Completed):** Restricted Bank API contract and generated client; sealed tool registry and executor; LangGraph workflow; durable SQLite checkpoints, pause/resume, ownership and lease controls; metadata-only tracing; optional Gemini Developer API integration with deterministic mock provider; model router, bounded response cache, durable token budget, and Stage 5G security/end-to-end regression coverage.
 - **Stage 6 — Frontend Dashboard:** React + TypeScript UI limited initially to agent runs/human approvals, ledger explorer, and evaluation dashboard.
 - **Stage 7 — Security Evaluation Harness:** Three-arm comparison (no guard vs. LLM-judge guard vs. deterministic security gateway) with repeated trials.
 - **Stage 8 — Polish:** PostgreSQL Full-Text Search Policy RAG, additional attacks, static replay mode, and documentation.
 
 ## 9. Architectural Decisions Status
 
-The Stage 1 and Stage 2 foundational decisions are captured in **Accepted** [ADRs 0001–0006](adr/), and Stage 3 Gateway decisions (`0007`–`0009`) are implemented in `services/bank/app/policy/` and `services/bank/app/security/` (pending final Stage 3 acceptance sign-off and business-threshold environment configuration `U1`–`U9`). Remaining items intentionally deferred to later stages:
+The Stage 1–2 foundational decisions are captured in **Accepted** [ADRs 0001–0006](adr/), and Stage 3 Gateway decisions (`0007`–`0009`) are implemented in `services/bank/app/policy/` and `services/bank/app/security/`. Stage 4 approvals and execution, and Stage 5 Agent Service, are implemented. Remaining items intentionally deferred to later stages:
 - Exact Docker/runtime container port bindings and inter-service wiring for the Stage 5 Agent Service and Stage 6 UI. *(Stage 2 API versioning `/api/v1/...` and Bank Service routes are specified in [AUTHORIZATION_MODEL.md](AUTHORIZATION_MODEL.md); Bank Service opaque bearer authentication is finalized in [ADR 0006](adr/0006-principal-authorization.md).)*
-- Exact cryptographic signing algorithm and key management approach for Stage 4 human approval binding.
-- Whether the future Stage 5 Agent Service maintains isolated non-bank persistence (e.g., LangGraph checkpoints) completely separate from the Bank Service PostgreSQL database.
+- Stage 6 frontend scope and integration details.
+- Stage 7 evaluation methodology, datasets, and repeated-trial reporting.
+- Stage 8 optional policy RAG and additional polish.
