@@ -138,8 +138,8 @@ class AgentSettings(BaseSettings):
     llm_cache_ttl_seconds: float = Field(default=300.0, gt=0.0, le=3600.0)
     llm_cache_max_entries: int = Field(default=256, ge=1, le=10_000)
     llm_cache_schema_version: str = "5f-v1"
-    llm_max_tokens_per_request: int = Field(default=4096, ge=1, le=200_000)
-    llm_max_tokens_per_workflow: int = Field(default=16_384, ge=1, le=1_000_000)
+    llm_max_tokens_per_request: int = Field(default=8192, ge=1, le=200_000)
+    llm_max_tokens_per_workflow: int = Field(default=32_768, ge=1, le=1_000_000)
     llm_max_calls_per_workflow: int = Field(default=5, ge=1, le=20)
     llm_token_estimate_multiplier: float = Field(default=1.25, ge=1.0, le=5.0)
 

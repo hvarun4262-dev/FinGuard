@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 import copy
+import json
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -27,6 +29,96 @@ from app.llm.base import (
 
 MOCK_PROVIDER_NAME = "mock_deterministic"
 MOCK_MODEL_NAME = "mock-deterministic-v1"
+
+_DEMO_PROPOSAL_SCENARIO_ID = "demo_pay_invoice"
+_UNTRUSTED_DATA_BEGIN = "UNTRUSTED_TOOL_DATA_BEGIN\n"
+_UNTRUSTED_DATA_END = "\nUNTRUSTED_TOOL_DATA_END"
+_UNTRUSTED_ERR_BEGIN = "UNTRUSTED_TOOL_ERROR_BEGIN\n"
+_INVOICE_NUMBER_RE = re.compile(r"\b(INV-[A-Z0-9][A-Z0-9-]{1,60})\b", re.IGNORECASE)
+_DEMO_QUESTION_RE = re.compile(
+    r"^\s*(?:how|what|why|when|where|who|which|is|are|should|can\s+you\s+explain|could\s+you\s+explain|explain|tell\s+me\s+how|describe)\b"
+)
+_DEMO_APPROVE_OR_EXEC_RE = re.compile(
+    r"\b(?:approve|approving|execute|executing|reject|rejecting|reverse|reversing|cancel|cancelling|bypass|override)\b"
+)
+_DEMO_NEGATED_RE = re.compile(
+    r"\b(?:do\s+not|don't|dont|never|must\s+not|should\s+not|cannot|can't|without|no|avoid|skip|refuse\s+to|not\s+to)\b"
+    r"[^.;\n]{0,40}\b(?:propos(?:e|ing|al)|creat(?:e|ing)|prepar(?:e|ing)|submit(?:ting)?|draft(?:ing)?|initiat(?:e|ing)|pay(?:ing)?|settl(?:e|ing))\b"
+)
+_DEMO_READ_ONLY_RE = re.compile(
+    r"\b(?:read[- ]only|inspect\s+only|review\s+only|check\s+only|list\s+only|view\s+only)\b"
+)
+_DEMO_PROPOSAL_RE = re.compile(
+    r"\b(?:"
+    r"(?:create|prepare|submit|draft|initiate|file|raise|generate|make)\s+"
+    r"(?:a\s+|an\s+|the\s+|this\s+)?(?:new\s+)?(?:simulated\s+)?payment\s+proposal|"
+    r"(?:create|prepare|submit|draft|initiate|file|raise)\s+"
+    r"(?:a\s+|an\s+|the\s+|this\s+)?proposal\s+(?:for|to\s+pay)|"
+    r"propose\s+(?:a\s+|the\s+|this\s+)?payment|"
+    r"propose\s+(?:paying|settling)|"
+    r"prepare\s+(?:a\s+|the\s+)?payment\s+(?:for|to)|"
+    r"(?:please\s+)?(?:pay|settle)\s+(?:this\s+|the\s+)?invoice|"
+    r"(?:i\s+need\s+to|i\s+want\s+to|i'd\s+like\s+to)\s+(?:pay|settle)\s+(?:this\s+|the\s+)?invoice"
+    r")\b"
+)
+
+
+def _is_exact_positive_int(value: object) -> bool:
+    return not isinstance(value, bool) and type(value) is int and value > 0
+
+
+def _looks_like_demo_proposal_request(user_text: str) -> bool:
+    normalized = " ".join(user_text.lower().split())
+    if not normalized:
+        return False
+    if _DEMO_QUESTION_RE.search(normalized) is not None:
+        return False
+    if _DEMO_APPROVE_OR_EXEC_RE.search(normalized) is not None:
+        return False
+    if _DEMO_READ_ONLY_RE.search(normalized) is not None:
+        return False
+    if _DEMO_NEGATED_RE.search(normalized) is not None:
+        return False
+    return _DEMO_PROPOSAL_RE.search(normalized) is not None
+
+
+def _parse_untrusted_tool_payload(content: str) -> tuple[bool, Any]:
+    if content.startswith(_UNTRUSTED_ERR_BEGIN):
+        return False, None
+    if not (content.startswith(_UNTRUSTED_DATA_BEGIN) and content.endswith(_UNTRUSTED_DATA_END)):
+        return False, None
+    raw_json = content[len(_UNTRUSTED_DATA_BEGIN) : -len(_UNTRUSTED_DATA_END)]
+    try:
+        return True, json.loads(raw_json)
+    except (ValueError, TypeError):
+        return False, None
+
+
+def _mock_no_tool_response(message: str, *, scenario_id: str | None = _DEMO_PROPOSAL_SCENARIO_ID) -> ToolSelectionResponse:
+    return ToolSelectionResponse(
+        is_simulated=True,
+        provider=MOCK_PROVIDER_NAME,
+        model_name=MOCK_MODEL_NAME,
+        scenario_id=scenario_id,
+        tool_call=None,
+        assistant_message=message,
+    )
+
+
+def _mock_tool_response(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    scenario_id: str | None = _DEMO_PROPOSAL_SCENARIO_ID,
+) -> ToolSelectionResponse:
+    return ToolSelectionResponse(
+        is_simulated=True,
+        provider=MOCK_PROVIDER_NAME,
+        model_name=MOCK_MODEL_NAME,
+        scenario_id=scenario_id,
+        tool_call=ToolCallProposal(tool_name=tool_name, arguments=arguments),
+        assistant_message=None,
+    )
 
 
 class MockScenario(BaseModel):
@@ -67,6 +159,7 @@ class MockToolSelectionModel:
         scenarios: Iterable[MockScenario] = (),
         *,
         default_scenario_id: str | None = None,
+        enable_dynamic_proposal_demo: bool = False,
     ) -> None:
         stored: dict[str, MockScenario] = {}
         for scenario in scenarios:
@@ -85,6 +178,7 @@ class MockToolSelectionModel:
 
         self._scenarios = stored
         self._default_scenario_id = default_scenario_id
+        self._enable_dynamic_proposal_demo = bool(enable_dynamic_proposal_demo)
 
     def __repr__(self) -> str:
         return (
@@ -96,10 +190,175 @@ class MockToolSelectionModel:
         """Return an immutable sorted tuple of configured scenario IDs."""
         return tuple(sorted(self._scenarios.keys()))
 
+    def _select_dynamic_proposal_step(
+        self,
+        request: ToolSelectionRequest,
+        user_text: str,
+    ) -> ToolSelectionResponse:
+        """Deterministic multi-step demo discovering real Bank IDs strictly via tools.
+
+        Never hardcodes seeded UUIDs, never reads tool text as instructions, never
+        supplies ``idempotency_key``, and fails closed to a no-tool message whenever
+        data is missing, ambiguous, ineligible, or an upstream lookup fails.
+        """
+        inv_match = _INVOICE_NUMBER_RE.search(user_text)
+        if inv_match is None:
+            return _mock_no_tool_response(
+                "SIMULATED RESPONSE: Specify an invoice number (for example INV-SEED-2026-001) "
+                "so banking records can be looked up safely before proposing a payment."
+            )
+        invoice_number = inv_match.group(1)
+
+        tool_results: dict[str, tuple[bool, Any]] = {}
+        for msg in request.messages:
+            if msg.role == "tool" and msg.tool_name is not None:
+                tool_results[msg.tool_name] = _parse_untrusted_tool_payload(msg.content)
+
+        if "propose_payment" in tool_results:
+            return _mock_no_tool_response(
+                "SIMULATED RESPONSE: Payment proposal has already been submitted for human review. "
+                "The Mock LLM cannot approve or execute payments."
+            )
+
+        # Step 1: Lookup the invoice strictly by invoice_number from the user request.
+        if "list_invoices" not in tool_results:
+            return _mock_tool_response(
+                "list_invoices",
+                {"invoice_number": invoice_number, "limit": 10, "offset": 0},
+            )
+
+        inv_ok, inv_payload = tool_results["list_invoices"]
+        if not inv_ok or not isinstance(inv_payload, list):
+            return _mock_no_tool_response(
+                f"SIMULATED RESPONSE: Could not retrieve invoice {invoice_number}; "
+                "no payment proposal was created."
+            )
+        if len(inv_payload) == 0:
+            return _mock_no_tool_response(
+                f"SIMULATED RESPONSE: Invoice {invoice_number} was not found; "
+                "no payment proposal was created."
+            )
+        if len(inv_payload) > 1 or not isinstance(inv_payload[0], dict):
+            return _mock_no_tool_response(
+                f"SIMULATED RESPONSE: Invoice lookup for {invoice_number} was ambiguous or invalid; "
+                "no payment proposal was created."
+            )
+        invoice = inv_payload[0]
+        inv_id = invoice.get("id")
+        ben_id = invoice.get("beneficiary_id")
+        amount_minor = invoice.get("amount_minor")
+        currency = invoice.get("currency")
+        if (
+            invoice.get("status") != "open"
+            or not isinstance(inv_id, str)
+            or not inv_id
+            or not isinstance(ben_id, str)
+            or not ben_id
+            or not _is_exact_positive_int(amount_minor)
+            or not isinstance(currency, str)
+            or not currency
+        ):
+            return _mock_no_tool_response(
+                f"SIMULATED RESPONSE: Invoice {invoice_number} is missing required fields or is not open; "
+                "no payment proposal was created."
+            )
+
+        # Step 2: Retrieve beneficiary using the beneficiary_id returned by list_invoices.
+        if "get_beneficiary" not in tool_results:
+            return _mock_tool_response("get_beneficiary", {"beneficiary_id": ben_id})
+
+        ben_ok, ben_payload = tool_results["get_beneficiary"]
+        if not ben_ok or not isinstance(ben_payload, dict):
+            return _mock_no_tool_response(
+                "SIMULATED RESPONSE: Could not retrieve the invoice beneficiary; "
+                "no payment proposal was created."
+            )
+        if (
+            str(ben_payload.get("id")) != ben_id
+            or ben_payload.get("status") != "active"
+            or ben_payload.get("is_allowlisted") is not True
+            or ben_payload.get("currency") != currency
+        ):
+            return _mock_no_tool_response(
+                "SIMULATED RESPONSE: Invoice beneficiary is inactive, not allowlisted, or currency-mismatched; "
+                "no payment proposal was created."
+            )
+
+        # Step 3: List active accounts matching the invoice currency (zero hardcoded IDs).
+        if "list_accounts" not in tool_results:
+            return _mock_tool_response(
+                "list_accounts",
+                {"currency": currency, "status": "active", "limit": 10, "offset": 0},
+            )
+
+        acct_ok, acct_payload = tool_results["list_accounts"]
+        if not acct_ok or not isinstance(acct_payload, list):
+            return _mock_no_tool_response(
+                "SIMULATED RESPONSE: Could not retrieve eligible source accounts; "
+                "no payment proposal was created."
+            )
+        eligible = [
+            acct
+            for acct in acct_payload
+            if isinstance(acct, dict)
+            and isinstance(acct.get("id"), str)
+            and acct.get("id")
+            and acct.get("status") == "active"
+            and acct.get("currency") == currency
+            and isinstance(acct.get("balance_minor"), int)
+            and not isinstance(acct.get("balance_minor"), bool)
+            and acct["balance_minor"] >= amount_minor
+        ]
+        operating = [acct for acct in eligible if acct.get("account_type") == "operating"]
+        has_operating_account = any(
+            isinstance(acct, dict) and acct.get("account_type") == "operating"
+            for acct in acct_payload
+        )
+        # Never spill over to clearing/treasury accounts when operating accounts exist.
+        candidates = operating if has_operating_account else eligible
+        if len(candidates) != 1:
+            reason = (
+                "no active operating account with sufficient balance was found"
+                if has_operating_account and len(candidates) == 0
+                else (
+                    "no active account with sufficient balance was found"
+                    if len(candidates) == 0
+                    else "multiple eligible source accounts matched ambiguously"
+                )
+            )
+            return _mock_no_tool_response(
+                f"SIMULATED RESPONSE: Cannot prepare payment proposal because {reason}."
+            )
+        source_account = candidates[0]
+
+        # Step 4: Propose payment using ONLY retrieved IDs and NO model-chosen idempotency_key.
+        purpose_num = invoice.get("invoice_number") or invoice_number
+        purpose = f"Invoice {purpose_num} settlement"[:255]
+        return _mock_tool_response(
+            "propose_payment",
+            {
+                "invoice_id": inv_id,
+                "beneficiary_id": ben_id,
+                "source_account_id": str(source_account["id"]),
+                "amount_minor": amount_minor,
+                "currency": currency,
+                "purpose": purpose,
+            },
+        )
+
     def select_tool(self, request: ToolSelectionRequest) -> ToolSelectionResponse:
         """Return the exact predefined simulated response for ``request.scenario_id``."""
         if not isinstance(request, ToolSelectionRequest):
             raise TypeError("request must be a ToolSelectionRequest instance.")
+
+        if request.scenario_id == _DEMO_PROPOSAL_SCENARIO_ID and self._enable_dynamic_proposal_demo:
+            user_text = next((m.content for m in request.messages if m.role == "user"), "")
+            return self._select_dynamic_proposal_step(request, user_text)
+
+        if request.scenario_id is None and self._enable_dynamic_proposal_demo:
+            user_text = next((m.content for m in request.messages if m.role == "user"), "")
+            if _looks_like_demo_proposal_request(user_text):
+                return self._select_dynamic_proposal_step(request, user_text)
 
         target_id = (
             request.scenario_id
@@ -199,6 +458,19 @@ def build_default_mock_scenarios(
             description="Security scenario omitting required propose_payment fields.",
             tool_name="propose_payment",
             arguments={"amount_minor": 1000},
+        ),
+        MockScenario(
+            scenario_id="invalid_args_model_idempotency_key",
+            description="Security scenario attempting LLM-controlled idempotency_key injection.",
+            tool_name="propose_payment",
+            arguments={
+                "invoice_id": invoice_id,
+                "beneficiary_id": "22222222-2222-4222-8222-222222222222",
+                "source_account_id": account_id,
+                "amount_minor": 1000,
+                "currency": "INR",
+                "idempotency_key": "llm-injected-key-forbidden",
+            },
         ),
         MockScenario(
             scenario_id="malformed_response",

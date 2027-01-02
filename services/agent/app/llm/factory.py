@@ -31,6 +31,7 @@ def _build_raw_provider(settings: AgentSettings) -> tuple[str, ToolSelectionMode
             MockToolSelectionModel(
                 build_default_mock_scenarios(),
                 default_scenario_id="no_tool_response",
+                enable_dynamic_proposal_demo=True,
             ),
         )
     if provider == "gemini":
@@ -76,6 +77,7 @@ def build_llm_model(settings: AgentSettings) -> ToolSelectionModel:
         return MockToolSelectionModel(
             build_default_mock_scenarios(),
             default_scenario_id="no_tool_response",
+            enable_dynamic_proposal_demo=True,
         )
     raise ModelConfigurationError(
         f"Unsupported AGENT_LLM_PROVIDER value {raw_provider!r}; expected 'mock' or 'gemini'."

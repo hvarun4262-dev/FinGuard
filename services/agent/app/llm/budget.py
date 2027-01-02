@@ -252,8 +252,8 @@ class TokenBudgetManager:
     def __init__(
         self,
         *,
-        max_tokens_per_request: int = 4096,
-        max_tokens_per_workflow: int = 16_384,
+        max_tokens_per_request: int = 8192,
+        max_tokens_per_workflow: int = 32_768,
         max_calls_per_workflow: int = 5,
         estimate_multiplier: float = 1.25,
         workflow_store: Any = None,
