@@ -20,6 +20,12 @@ def _clear_agent_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENT_BANK_API_TOKEN",
         "AGENT_BANK_CONNECT_TIMEOUT_SECONDS",
         "AGENT_BANK_REQUEST_TIMEOUT_SECONDS",
+        "AGENT_CALLER_AUTH_PRINCIPALS",
+        "AGENT_LLM_PROVIDER",
+        "AGENT_GEMINI_API_KEY",
+        "AGENT_GEMINI_MODEL",
+        "AGENT_GEMINI_TIMEOUT_SECONDS",
+        "AGENT_GEMINI_MAX_RETRIES",
         "BANK_API_TOKEN",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -154,3 +160,219 @@ def test_agent_settings_ignores_bank_db_and_signing_env_vars(
     assert not hasattr(settings, "migration_database_url")
     assert not hasattr(settings, "approval_signing_keys")
     assert not hasattr(settings, "approval_signing_active_key_id")
+
+
+def test_caller_auth_principals_accepts_valid_json_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    digest = "a" * 64
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv(
+        "AGENT_CALLER_AUTH_PRINCIPALS",
+        f'[{{"principal_id": "alice", "token_sha256_digests": ["{digest}"]}}]',
+    )
+
+    settings = get_settings()
+
+    assert len(settings.caller_auth_principals) == 1
+    assert settings.caller_auth_principals[0].principal_id == "alice"
+    assert settings.caller_auth_principals[0].token_sha256_digests == (digest,)
+    assert settings.allow_unauthenticated_local_dev is False
+
+
+@pytest.mark.parametrize("empty_value", [None, "", "   ", "[]"])
+def test_caller_auth_principals_empty_defaults_only_in_dev_or_test(
+    monkeypatch: pytest.MonkeyPatch,
+    empty_value: str | None,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    if empty_value is not None:
+        monkeypatch.setenv("AGENT_CALLER_AUTH_PRINCIPALS", empty_value)
+
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    dev_settings = get_settings()
+    assert dev_settings.caller_auth_principals == ()
+    assert dev_settings.allow_unauthenticated_local_dev is True
+
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "production")
+    with pytest.raises(ValidationError):
+        get_settings()
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        "not-json",
+        "{unclosed",
+        '{"principal_id": "alice"}',
+        "123",
+        '[{"principal_id": "alice"}]',
+        '[{"principal_id": "alice", "token_sha256_digests": ["not-a-sha256"]}]',
+        '[{"principal_id": "alice", "token_sha256_digests": ["' + ("b" * 64) + '"], "extra": 1}]',
+    ],
+)
+def test_caller_auth_principals_rejects_malformed_json_and_schema(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_value: str,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_ENVIRONMENT", "development")
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_CALLER_AUTH_PRINCIPALS", bad_value)
+
+    with pytest.raises(ValidationError) as exc_info:
+        get_settings()
+
+    if bad_value not in ("123",):
+        assert bad_value not in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Stage 5E LLM provider & Gemini configuration tests
+# ---------------------------------------------------------------------------
+
+
+def test_llm_provider_defaults_to_mock_and_ignores_empty_gemini_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_GEMINI_API_KEY", "")
+
+    settings = get_settings()
+
+    assert settings.llm_provider == "mock"
+    assert settings.gemini_api_key is None
+    assert settings.gemini_model == "gemini-3.5-flash-lite"
+    assert settings.gemini_timeout_seconds == 30.0
+    assert settings.gemini_max_retries == 2
+
+
+def test_valid_gemini_configuration_loads_and_masks_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    fake_gemini_key = "fake-gemini-key-for-unit-tests-0123456789"
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_PROVIDER", " GEMINI ")
+    monkeypatch.setenv("AGENT_GEMINI_API_KEY", fake_gemini_key)
+    monkeypatch.setenv("AGENT_GEMINI_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("AGENT_GEMINI_TIMEOUT_SECONDS", "20.5")
+    monkeypatch.setenv("AGENT_GEMINI_MAX_RETRIES", "3")
+
+    settings = get_settings()
+
+    assert settings.llm_provider == "gemini"
+    assert settings.gemini_api_key is not None
+    assert settings.gemini_api_key.get_secret_value() == fake_gemini_key
+    assert settings.gemini_model == "gemini-3.8-flash"
+    assert settings.gemini_timeout_seconds == 20.5
+    assert settings.gemini_max_retries == 3
+    assert fake_gemini_key not in repr(settings)
+    assert fake_gemini_key not in str(settings)
+    assert fake_gemini_key not in settings.model_dump_json()
+
+
+@pytest.mark.parametrize("missing_key", [None, ""])
+def test_gemini_provider_requires_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    missing_key: str | None,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_PROVIDER", "gemini")
+    if missing_key is not None:
+        monkeypatch.setenv("AGENT_GEMINI_API_KEY", missing_key)
+
+    with pytest.raises(ValidationError) as exc_info:
+        get_settings()
+
+    assert "AGENT_GEMINI_API_KEY" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        "   ",
+        "key with spaces",
+        "key\nnewline",
+        "CHANGE_ME_GEMINI_API_KEY",
+        "non-ascii-\u00e9-key",
+    ],
+)
+def test_invalid_gemini_api_key_rejected_without_echoing(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_key: str,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("AGENT_GEMINI_API_KEY", bad_key)
+
+    with pytest.raises(ValidationError) as exc_info:
+        get_settings()
+
+    if bad_key.strip():
+        assert bad_key not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("bad_provider", ["", "openai", "anthropic", "mock2", "auto"])
+def test_invalid_llm_provider_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_provider: str,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_LLM_PROVIDER", bad_provider)
+
+    with pytest.raises(ValidationError):
+        get_settings()
+
+
+@pytest.mark.parametrize(
+    "bad_model",
+    ["", "   ", "models/bad-slash", "model with space", "bad?key=1", "m" * 129],
+)
+def test_invalid_gemini_model_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_model: str,
+) -> None:
+    _clear_agent_env(monkeypatch)
+    monkeypatch.setenv("AGENT_BANK_API_BASE_URL", "http://127.0.0.1:8000")
+    monkeypatch.setenv("BANK_API_TOKEN", "valid-test-token-1234567890")
+    monkeypatch.setenv("AGENT_GEMINI_MODEL", bad_model)
+
+    with pytest.raises(ValidationError):
+        get_settings()
+
+
+@pytest.mark.parametrize("bad_timeout", [0, -1, 121, float("nan"), float("inf"), True])
+def test_invalid_gemini_timeout_rejected(bad_timeout: object) -> None:
+    with pytest.raises(ValidationError):
+        AgentSettings(
+            bank_api_base_url="http://127.0.0.1:8000",
+            bank_api_token="valid-test-token-1234567890",  # type: ignore[arg-type]
+            gemini_timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+            _env_file=None,  # type: ignore[call-arg]
+        )
+
+
+@pytest.mark.parametrize("bad_retries", [-1, 6, True, False, 1.5])
+def test_invalid_gemini_max_retries_rejected(bad_retries: object) -> None:
+    with pytest.raises(ValidationError):
+        AgentSettings(
+            bank_api_base_url="http://127.0.0.1:8000",
+            bank_api_token="valid-test-token-1234567890",  # type: ignore[arg-type]
+            gemini_max_retries=bad_retries,  # type: ignore[arg-type]
+            _env_file=None,  # type: ignore[call-arg]
+        )
