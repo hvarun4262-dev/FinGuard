@@ -39,8 +39,6 @@ def _proposal_scenarios(
     account_id: uuid.UUID,
     beneficiary_id: uuid.UUID,
     invoice_id: uuid.UUID,
-    *,
-    idempotency_key: str = "idem-durable-001",
 ) -> tuple[MockScenario, ...]:
     return (
         MockScenario(
@@ -62,7 +60,6 @@ def _proposal_scenarios(
             scenario_id="propose",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": idempotency_key,
                 "invoice_id": str(invoice_id),
                 "beneficiary_id": str(beneficiary_id),
                 "source_account_id": str(account_id),
@@ -187,6 +184,8 @@ def test_checkpoint_survives_simulated_restart_and_minimizes_persisted_data(
         )
         assert status_after_restart.status == "awaiting_human_review"
         assert status_after_restart.proposal_payment_id == str(sample_payment_id)
+        assert status_after_restart.proposal_idempotency_key is not None
+        assert status_after_restart.proposal_idempotency_key.startswith("fg-prop-")
         assert status_after_restart.resume_eligible is True
         ckpt = store2.verify_checkpoint_tuple("wf-restart-1")
         assert ckpt is not None

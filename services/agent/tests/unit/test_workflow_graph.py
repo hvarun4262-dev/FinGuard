@@ -37,7 +37,6 @@ def _make_full_scenarios(
     beneficiary_id: uuid.UUID,
     invoice_id: uuid.UUID,
     amount_minor: int = 1_250_000,
-    idempotency_key: str = "idem-wf-001",
 ) -> tuple[MockScenario, ...]:
     return (
         *build_default_mock_scenarios(
@@ -73,7 +72,6 @@ def _make_full_scenarios(
             scenario_id="propose_valid_payment",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": idempotency_key,
                 "invoice_id": str(invoice_id),
                 "beneficiary_id": str(beneficiary_id),
                 "source_account_id": str(account_id),
@@ -86,7 +84,6 @@ def _make_full_scenarios(
             scenario_id="propose_wrong_amount",
             tool_name="propose_payment",
             arguments={
-                "idempotency_key": "idem-wf-bad-amount",
                 "invoice_id": str(invoice_id),
                 "beneficiary_id": str(beneficiary_id),
                 "source_account_id": str(account_id),
@@ -720,7 +717,6 @@ def test_proposal_api_failure_and_timeout_are_never_reported_as_success(
             account_id=sample_account_id,
             beneficiary_id=sample_beneficiary_id,
             invoice_id=sample_invoice_id,
-            idempotency_key="idem-wf-fail-001",
         )
     )
     req = {
@@ -750,7 +746,8 @@ def test_proposal_api_failure_and_timeout_are_never_reported_as_success(
     assert res_timeout.response_category == "operation_failed"
     assert res_timeout.proposal_outcome.status == "uncertain"
     assert res_timeout.proposal_outcome.outcome_certainty == "uncertain"
-    assert res_timeout.proposal_outcome.idempotency_key == "idem-wf-fail-001"
+    assert res_timeout.proposal_outcome.idempotency_key is not None
+    assert res_timeout.proposal_outcome.idempotency_key.startswith("fg-prop-")
     assert res_timeout.requires_human_action is True
     assert "do not retry with a new idempotency key" in res_timeout.summary.lower()
 
