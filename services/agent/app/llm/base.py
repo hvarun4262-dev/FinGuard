@@ -11,50 +11,201 @@ must be independently validated and executed via ``ToolExecutor``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 import copy
 import json
+import re
 from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 
 from app.failures import redact_secret
 
 _MAX_ERROR_CODE_LEN = 64
+
+_MODEL_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"(?i)(x-goog-api-key\s*[:=]\s*)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
+    (re.compile(r"(?i)(postgresql(?:\+[a-z0-9_]+)?://)[^@\s]+@"), r"\1[REDACTED]@"),
+    (
+        re.compile(
+            r"(?i)\b((?:api[_-]?key|gemini_api_key|key|password|secret|signing[_-]?key|bank_api_token)\s*[:=]\s*)[^\s&;,\"']+"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def sanitize_model_text(
+    text: str,
+    *,
+    secret_to_redact: str | None = None,
+    redacted_secrets: Iterable[SecretStr] = (),
+    single_line: bool = True,
+    max_length: int = 300,
+) -> str:
+    """Scrub explicit secrets and credential/API-key patterns from model text/errors."""
+    cleaned = text.replace("\r", " ").replace("\n", " ").strip() if single_line else text.strip()
+    if secret_to_redact:
+        cleaned = cleaned.replace(secret_to_redact, "[REDACTED]")
+    for secret in redacted_secrets:
+        raw = secret.get_secret_value()
+        if raw:
+            cleaned = cleaned.replace(raw, "[REDACTED]")
+    for pattern, replacement in _MODEL_SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    if max_length == 300:
+        return redact_secret(cleaned)
+    if len(cleaned) > max_length:
+        return f"{cleaned[: max_length - 3]}..."
+    return cleaned
 
 
 class ModelAdapterError(Exception):
     """Base exception for LLM adapter failures (never exposes credentials)."""
 
     default_code: str = "MODEL_ADAPTER_ERROR"
+    default_retryable: bool = False
 
     def __init__(
         self,
         message: str,
         *,
         code: str | None = None,
+        status_code: int | None = None,
+        retryable: bool | None = None,
+        retry_after_seconds: int | None = None,
+        retry_count: int = 0,
+        provider: str | None = None,
+        model_name: str | None = None,
         secret_to_redact: str | None = None,
+        redacted_secrets: Iterable[SecretStr] = (),
     ) -> None:
-        safe_message = redact_secret(message, secret_to_redact)
+        safe_message = sanitize_model_text(
+            message,
+            secret_to_redact=secret_to_redact,
+            redacted_secrets=redacted_secrets,
+        )
         super().__init__(safe_message)
         self.message = safe_message
         self.code = (code if code is not None else self.default_code)[:_MAX_ERROR_CODE_LEN]
+        self.status_code = status_code
+        self.retryable = self.default_retryable if retryable is None else bool(retryable)
+        self.retry_after_seconds = retry_after_seconds
+        self.retry_count = max(0, int(retry_count)) if not isinstance(retry_count, bool) else 0
+        self.provider = provider
+        self.model_name = model_name
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, object]:
         """Return a sanitized JSON-safe error dictionary."""
-        return {"code": self.code, "message": self.message}
+        payload: dict[str, object] = {
+            "code": self.code,
+            "message": self.message,
+            "retryable": self.retryable,
+            "retry_count": self.retry_count,
+        }
+        if self.status_code is not None:
+            payload["status_code"] = self.status_code
+        if self.retry_after_seconds is not None:
+            payload["retry_after_seconds"] = self.retry_after_seconds
+        if self.provider is not None:
+            payload["provider"] = self.provider
+        if self.model_name is not None:
+            payload["model_name"] = self.model_name
+        return payload
 
 
 class UnknownScenarioError(ModelAdapterError):
     """Raised when a Mock LLM request references an unconfigured scenario."""
 
     default_code = "UNKNOWN_MOCK_SCENARIO"
+    default_retryable = False
 
 
 class MalformedModelResponseError(ModelAdapterError):
     """Raised when a model response cannot be parsed as a valid ``ToolSelectionResponse``."""
 
     default_code = "MALFORMED_MODEL_RESPONSE"
+    default_retryable = False
+
+
+class ModelConfigurationError(ModelAdapterError):
+    """Raised when an LLM provider is misconfigured (e.g., missing key or unknown provider)."""
+
+    default_code = "MODEL_CONFIGURATION_ERROR"
+    default_retryable = False
+
+
+class ModelAuthenticationError(ModelAdapterError):
+    """Raised when provider authentication fails (invalid/rejected API key)."""
+
+    default_code = "MODEL_AUTH_FAILED"
+    default_retryable = False
+
+
+class ModelPermissionError(ModelAdapterError):
+    """Raised when the provider denies access/permissions for the requested model."""
+
+    default_code = "MODEL_ACCESS_DENIED"
+    default_retryable = False
+
+
+class ModelRateLimitError(ModelAdapterError):
+    """Raised on transient HTTP 429 rate-limit responses from the model provider."""
+
+    default_code = "MODEL_RATE_LIMITED"
+    default_retryable = True
+
+
+class ModelQuotaExhaustedError(ModelAdapterError):
+    """Raised when free-tier daily or billing quota is exhausted (do not retry)."""
+
+    default_code = "MODEL_QUOTA_EXHAUSTED"
+    default_retryable = False
+
+
+class ModelTimeoutError(ModelAdapterError):
+    """Raised when a model provider request times out."""
+
+    default_code = "MODEL_TIMEOUT"
+    default_retryable = True
+
+
+class ModelConnectionError(ModelAdapterError):
+    """Raised when connecting to the model provider fails."""
+
+    default_code = "MODEL_CONNECTION_FAILED"
+    default_retryable = True
+
+
+class ModelServiceUnavailableError(ModelAdapterError):
+    """Raised on HTTP 5xx temporary outage/error from the model provider."""
+
+    default_code = "MODEL_UNAVAILABLE"
+    default_retryable = True
+
+
+class UnsupportedModelError(ModelAdapterError):
+    """Raised when the configured model ID is unavailable or unsupported (HTTP 404)."""
+
+    default_code = "UNSUPPORTED_MODEL"
+    default_retryable = False
+
+
+class EmptyModelResponseError(ModelAdapterError):
+    """Raised when the model returns an empty, blank, or blocked response."""
+
+    default_code = "EMPTY_MODEL_RESPONSE"
+    default_retryable = False
+
+
+class ModelRequestRejectedError(ModelAdapterError):
+    """Raised on non-retryable HTTP 4xx invalid-request rejections from the provider."""
+
+    default_code = "MODEL_REQUEST_REJECTED"
+    default_retryable = False
 
 
 class ConversationMessage(BaseModel):
