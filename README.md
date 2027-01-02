@@ -308,7 +308,7 @@ The replay demo should be usable publicly without requiring a running backend.
 
 ## Current Project Structure
 
-The repository currently implements **Stage 1 (Foundation)**, **Stage 2 (Simulated Bank Domain)**, and **Stage 3 (`3A`–`3F` Deterministic Security Gateway & Acceptance Controls)** in the Bank Service (pending final Stage 3 acceptance review; Stages 4–8 remain future roadmap stages).
+The repository currently implements **Stage 1 (Foundation)**, **Stage 2 (Simulated Bank Domain)**, **Stage 3 (Deterministic Security Gateway)**, **Stage 4 (Signed Human Approvals, Execution & Recovery)** in the Bank Service, and **Stage 5 (`5A`–`5G` Isolated LangGraph Agent Service, Mock Demo, Optional Gemini Adapter, Model Router, Response Cache, Token Budgets, Durable Checkpoints & Verification Tests)** in the Agent Service. Stages 6–8 remain future roadmap stages.
 
 ```text
 FinGuard/
@@ -317,37 +317,50 @@ FinGuard/
 ├── .gitignore
 ├── Makefile
 ├── docker-compose.yml
+├── contracts/
+│   └── openapi/agent_api.json
 ├── docs/
 ├── infra/
 │   └── db/
+├── scripts/
+│   └── gen-contracts.py
 └── services/
-    └── bank/
-        ├── alembic/
+    ├── bank/
+    │   ├── alembic/
+    │   ├── app/
+    │   ├── scripts/
+    │   ├── tests/
+    │   └── pyproject.toml
+    └── agent/
+        ├── Dockerfile
         ├── app/
-        │   ├── api/
-        │   ├── models/
-        │   ├── policy/
-        │   ├── schemas/
-        │   ├── security/
-        │   ├── services/
         │   ├── auth.py
-        │   ├── clock.py
+        │   ├── bank_client/
         │   ├── config.py
-        │   ├── db.py
-        │   ├── db_security.py
-        │   ├── exceptions.py
+        │   ├── failures.py
+        │   ├── llm/
         │   ├── main.py
-        │   ├── money.py
-        │   └── seed.py
+        │   ├── persistence/
+        │   ├── tools/
+        │   ├── tracing/
+        │   └── workflow/
         ├── tests/
         └── pyproject.toml
 ```
+
+### Agent / Bank Boundary Highlights (Stage 5)
+
+- **Restricted tools & contract:** The Agent communicates exclusively through the 9 allowlisted HTTP endpoints in `contracts/openapi/agent_api.json` (8 read-only + `propose_payment`). It has no Bank PostgreSQL credentials, no signing keys, and no approval/execution/reversal/beneficiary-mutation tools.
+- **Deterministic Gateway & human review:** The Bank Security Gateway remains the sole authority for financial authorization. Payment requests (such as `"Create a payment proposal for invoice INV-..."` or `"Pay invoice INV-..."`) prepare a proposal and pause at human review; approval and execution requests never execute inside the Agent.
+- **Application-owned idempotency:** The LLM cannot supply or override `idempotency_key`. The Agent application layer derives and persists a deterministic `idempotency_key` (`fg-prop-...`) in `proposal_intents` before dispatching `POST /api/v1/payments`, and reconciles ambiguous outcomes read-only on resume.
+- **Mock default & optional Gemini:** `AGENT_LLM_PROVIDER=mock` runs fully offline without any API key and includes a dynamic invoice-lookup → beneficiary → account → proposal demonstration (no hardcoded seeded IDs). `AGENT_LLM_PROVIDER=gemini` uses Google's official `google-genai` SDK with explicit opt-in, bounded timeouts/retries, and zero silent Mock fallback (live verification for `gemini-3.5-flash-lite` is pending).
+- **Budgets & cache:** Deterministic model routing enforces bounded in-memory caching (financial/proposal/dynamic turns always bypass) and durable SQLite token budgets defaulting to `AGENT_LLM_MAX_TOKENS_PER_REQUEST=8192`, `AGENT_LLM_MAX_TOKENS_PER_WORKFLOW=32768`, and `AGENT_LLM_MAX_CALLS_PER_WORKFLOW=5`.
 
 ## Running the Current Project
 
 ### Prerequisites
 
-- Python 3.10 or later.
+- Python 3.12+ (recommended; Bank/Agent virtual environments kept separate).
 - Docker Engine or Docker Desktop with WSL integration.
 - Docker Compose v2.
 - Git.
@@ -365,38 +378,68 @@ cd FinGuard
 cp .env.example .env
 ```
 
-Configure distinct local database passwords in `.env`. Never commit credentials.
+Edit `.env` locally and **never commit `.env` or any real secrets to Git**:
 
-### Start PostgreSQL
+1. Set distinct local PostgreSQL passwords (`FINGUARD_DB_ADMIN_PASSWORD`, `FINGUARD_MIGRATOR_PASSWORD`, `FINGUARD_BANK_RUNTIME_PASSWORD`).
+2. Configure `FINGUARD_BANK_AUTH_PRINCIPALS` with SHA-256 hex digests (never raw tokens) for your local `agent_service`, `operator`, and `approver` principals, plus explicit `authorized_account_ids`.
+3. Configure `FINGUARD_BANK_POLICY_*` rules if activating policy enforcement (`FINGUARD_BANK_POLICY_CONFIG_VERSION=dev-policy-v1`; valid verdict values are `allow`, `deny`, or `review` — never `pending_review`).
+4. Configure `FINGUARD_BANK_APPROVAL_SIGNING_ACTIVE_KEY_ID` and `FINGUARD_BANK_APPROVAL_SIGNING_KEYS` (32+ decoded bytes via `hex:` or `base64url:`) for Stage 4 signed approvals.
+5. Set `BANK_API_TOKEN` to the raw bearer token whose SHA-256 digest matches the `agent_service` entry in `FINGUARD_BANK_AUTH_PRINCIPALS`.
+6. Optionally configure `AGENT_CALLER_AUTH_PRINCIPALS` (required outside `development`/`test` environments).
+7. Leave `AGENT_LLM_PROVIDER=mock` and `AGENT_GEMINI_API_KEY=` blank for zero-cost offline mode.
+
+### Start PostgreSQL (and optional Agent container)
 
 ```bash
 docker compose up -d postgres
+docker compose ps postgres
 ```
 
-Check its status:
+To run the isolated Agent container via Docker Compose (non-root, read-only rootfs, `agent_net` separated from `postgres`):
 
 ```bash
-docker compose ps postgres
+docker compose --profile agent up -d --build agent
+curl -fsS http://127.0.0.1:8001/health
+```
+
+### Run the Agent Service locally in WSL (`make agent-run`)
+
+The `Makefile` `agent-run` target does **not** automatically source the root `.env` file (unlike `test-bank-postgres`), so load `.env` into your WSL shell before invoking it:
+
+```bash
+set -a
+. ./.env
+set +a
+make agent-run
 ```
 
 ### Run tests
 
-From the repository root:
+From the repository root in Windows PowerShell (separate virtual environments for Agent and Bank):
 
-```bash
-make test-bank
+```powershell
+# Agent Service (Stages 5A–5G)
+services\agent\.venv\Scripts\python.exe -m pytest services\agent\tests -v
+
+# Bank Service non-PostgreSQL tests
+services\bank\.venv\Scripts\python.exe -m pytest services\bank\tests -m "not postgres" -v
+
+# Bank Service route permission matrix
+services\bank\.venv\Scripts\python.exe -m pytest services\bank\tests\api\test_route_permission_matrix.py -v
+
+# Restricted Agent API contract drift check
+python scripts\gen-contracts.py --check
 ```
 
-Or:
+In WSL (live PostgreSQL tests against disposable `finguard_bank_test`):
 
 ```bash
-cd services/bank
-pytest -v
+make test-bank-postgres
 ```
 
 ### Seed synthetic Stage 2 development data
 
-Stage 2 includes an explicit, idempotent seed loader (`services/bank/app/seed.py`) that populates fictional accounts, opening/allocation ledger entries, beneficiaries, invoices, and Stage 2 payment proposals (`proposed` and `cancelled` only). It never runs automatically during application startup and refuses to target `finguard_bank_test`, non-development environments, or privileged database roles.
+Stage 2 includes an explicit, idempotent seed loader (`services/bank/app/seed.py`) that populates fictional accounts, opening/allocation ledger entries, beneficiaries, invoices, and initial payment proposals. It never runs automatically during application startup and refuses to target `finguard_bank_test`, non-development environments, or privileged database roles.
 
 Ensure PostgreSQL is running, Alembic migrations are applied (`alembic upgrade head`), and `FINGUARD_BANK_DATABASE_URL` points to `finguard_bank` as `finguard_bank_runtime` with `FINGUARD_BANK_ENVIRONMENT=development`, then run from `services/bank`:
 
@@ -404,15 +447,15 @@ Ensure PostgreSQL is running, Alembic migrations are applied (`alembic upgrade h
 python -m app.seed
 ```
 
-To verify the seeded data without executing future-stage payment settlement (Stage 3 gateway evaluation runs automatically on runtime `POST /api/v1/payments`; Stage 4 human approvals and payment execution are not yet implemented), query the Bank Service API with a configured read-capable principal (for example `GET /api/v1/accounts`, `GET /api/v1/beneficiaries`, `GET /api/v1/invoices`, `GET /api/v1/payments`, `GET /api/v1/ledger-entries`, `GET /api/v1/audit-events`, and `GET /api/v1/audit-events/verify`). Repeated runs skip existing seed records by deterministic unique keys (`account_number`, `idempotency_key`, `beneficiary_code`, `invoice_number`) without modifying non-seed data.
+To inspect seeded records and exercise the Bank Service API, query with a configured principal (for example `GET /api/v1/accounts`, `GET /api/v1/beneficiaries`, `GET /api/v1/invoices`, `GET /api/v1/payments`, `GET /api/v1/ledger-entries`, `GET /api/v1/audit-events`, and `GET /api/v1/audit-events/verify`). Runtime `POST /api/v1/payments` triggers deterministic Security Gateway evaluation and moves eligible proposals to human review before any authorized Stage 4 approval and execution. Repeated seed runs skip existing records by deterministic unique keys (`account_number`, `idempotency_key`, `beneficiary_code`, `invoice_number`).
 
-### Stop PostgreSQL
+### Stop containers
 
 ```bash
-docker compose down
+docker compose --profile agent down
 ```
 
-The PostgreSQL data volume is retained unless explicitly removed.
+Named data volumes (`finguard_postgres_data`, `finguard_agent_data`) are retained unless explicitly removed.
 
 ---
 

@@ -168,8 +168,8 @@ All variables follow existing `AgentSettings` (`env_prefix="AGENT_"`) validation
 | `AGENT_LLM_CACHE_TTL_SECONDS` | `float` | `300.0` | `> 0.0` and `<= 3600.0`; finite, non-bool. |
 | `AGENT_LLM_CACHE_MAX_ENTRIES` | `int` | `256` | `1..10_000`; exact non-bool int. |
 | `AGENT_LLM_CACHE_SCHEMA_VERSION` | `str` | `"5f-v1"` | Matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`. |
-| `AGENT_LLM_MAX_TOKENS_PER_REQUEST` | `int` | `4096` | `1..200_000`; must be `<= AGENT_LLM_MAX_TOKENS_PER_WORKFLOW`. |
-| `AGENT_LLM_MAX_TOKENS_PER_WORKFLOW` | `int` | `16384` | `1..1_000_000`; exact non-bool int. |
+| `AGENT_LLM_MAX_TOKENS_PER_REQUEST` | `int` | `8192` | `1..200_000`; must be `<= AGENT_LLM_MAX_TOKENS_PER_WORKFLOW`. Raised from `4096` post-Stage 5G validation. |
+| `AGENT_LLM_MAX_TOKENS_PER_WORKFLOW` | `int` | `32768` | `1..1_000_000`; exact non-bool int. Raised from `16384` post-Stage 5G validation. |
 | `AGENT_LLM_MAX_CALLS_PER_WORKFLOW` | `int` | `5` | `1..20`; exact non-bool int. |
 | `AGENT_LLM_TOKEN_ESTIMATE_MULTIPLIER` | `float` | `1.25` | `1.0..5.0`; finite, non-bool. |
 
